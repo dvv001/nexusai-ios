@@ -79,7 +79,10 @@ jobs:
           # ninja/llvm/libarchive/pkg-config mirror BUILDING.md's brew list.
           # NOT installed (verified unnecessary for these two scripts):
           # FFmpeg, LAME, Metal toolchain, Go/rclone, proot.
-          brew install meson ninja llvm libarchive pkg-config
+          # lld is a separate formula now (llvm no longer bundles it);
+          # the vdso link needs ld.lld on PATH for clang -fuse-ld=lld.
+          brew install meson ninja llvm lld libarchive pkg-config
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           echo "== toolchain evidence =="
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
