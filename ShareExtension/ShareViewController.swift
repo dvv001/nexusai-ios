@@ -320,6 +320,17 @@ final class ShareViewController: UIViewController {
         return (try readFile(at: url), url.lastPathComponent)
     }
 
+    /// NSItemProvider has no async loadDataRepresentation; bridge it.
+    private func loadData(_ provider: NSItemProvider,
+                          forTypeIdentifier typeID: String) async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, error in
+                if let data { cont.resume(returning: data) }
+                else { cont.resume(throwing: error ?? ShareError.message("无法读取分享的内容。")) }
+            }
+        }
+    }
+
     private func loadImage(_ provider: NSItemProvider) async throws
         -> (data: Data, fileName: String) {
         // Prefer the encoded bytes (JPEG/HEIC/PNG) over a decoded UIImage:
@@ -328,7 +339,7 @@ final class ShareViewController: UIViewController {
             $0 != TypeID.image && UTType($0)?.conforms(to: .image) == true
         }
         if let concreteType,
-           let data = try? await provider.loadDataRepresentation(
+           let data = try? await loadData(provider,
                forTypeIdentifier: concreteType) {
             try checkSize(data.count)
             let ext = UTType(concreteType)?.preferredFilenameExtension
@@ -367,7 +378,7 @@ final class ShareViewController: UIViewController {
             UTType($0)?.conforms(to: .data) == true
         } ?? TypeID.data
         let data: Data
-        if let loaded = try? await provider.loadDataRepresentation(
+        if let loaded = try? await loadData(provider,
             forTypeIdentifier: typeID) {
             data = loaded
         } else if let item = try? await provider.loadItem(
