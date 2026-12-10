@@ -94,7 +94,10 @@ void noff_av_log_redirect_stop(void);
 // the symbol and its size matter for zeroing. If the 6.1.2 build turns
 // out not to export one of these, the link fails loudly and that line
 // must be dropped after checking the framework's symbol table — do not
-// "fix" it by guessing a different name.
+// "fix" it by guessing a different name. (2026-12-11 link evidence:
+// nb_input_streams/input_streams/nb_output_streams/output_streams/
+// received_sigterm are NOT exported; dropped, ffmpeg_reset_statics
+// owns them.)
 //
 // Pointers are nulled without freeing: ffmpeg_main's own cleanup frees
 // the arrays but does not reliably clear the globals, so what remains
@@ -107,13 +110,8 @@ extern int nb_output_files;
 extern void **output_files;
 extern int nb_filtergraphs;
 extern void **filtergraphs;
-extern int nb_input_streams;
-extern void **input_streams;
-extern int nb_output_streams;
-extern void **output_streams;
 extern void *vstats_file;   // FILE* in fftools
 extern void *progress_avio; // AVIOContext* in fftools
-extern volatile int received_sigterm;
 
 // Option globals restored to fresh-process defaults (except
 // stdin_interaction, deliberately forced off: there is no interactive
@@ -137,13 +135,8 @@ static void nexus_ffmpeg_reset_globals(void) {
     output_files = NULL;
     nb_filtergraphs = 0;
     filtergraphs = NULL;
-    nb_input_streams = 0;
-    input_streams = NULL;
-    nb_output_streams = 0;
-    output_streams = NULL;
     vstats_file = NULL;
     progress_avio = NULL;
-    received_sigterm = 0;
 
     stdin_interaction = 0; // forced off, see above (fresh default is 1)
     hide_banner = 0;
