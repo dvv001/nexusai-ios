@@ -17,6 +17,23 @@ targets:
           - WebApp/**
       - path: NexusAI/WebApp
         type: folder
+      # iSH runtime payloads (phase 1). vendor/ is populated in CI by
+      # .github/workflows/build.yml (staged from the pinned OpenMinis
+      # checkout / shared deps cache); it is not committed to the repo.
+      # vendor/ sits OUTSIDE NexusAI/ on purpose: the group source above
+      # must never sweep it in. These two entries are explicit, so only
+      # exactly these payloads ship.
+      # Traps (build 7 lesson): only WebApp may be a folder source over
+      # code — a folder source over sources ships no executable.
+      # RootfsPatch.bundle is safe as a folder resource: it contains no
+      # sources, only patch files copied verbatim into the .app.
+      # libvdso.so.elf is deliberately NOT listed here: it is incbin'ed
+      # into libish at compile time, not a runtime resource.
+      - path: vendor/ish/resources/alpine-rootfs.zip
+        buildPhase: resources
+      - path: vendor/ish/resources/RootfsPatch.bundle
+        type: folder
+        buildPhase: resources
     info:
       path: NexusAI/Info.plist
       properties:
@@ -33,10 +50,29 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # No new usage strings for the shell, and no ATS exception:
+        # guest networking is raw sockets, not URLSession.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "1.1"
-        CURRENT_PROJECT_VERSION: "8"
+        MARKETING_VERSION: "1.2"
+        CURRENT_PROJECT_VERSION: "12"
+        # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
+        # the engine-facing glue in NexusAI/.
+        SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: "YES"
+        GCC_C_LANGUAGE_STANDARD: gnu17
+        # Macros are mandatory, not optional: ISH_INTERNAL exposes the
+        # engine internals the glue compiles against; GUEST_ARM64 selects
+        # the arm64 guest arch headers. Device-arm64 only — there is no
+        # simulator slice of these libs.
+        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", "ISH_INTERNAL=1", "GUEST_ARM64=1"]
+        LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/libs"]
+        HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/include", "$(SRCROOT)/vendor/ish/include/ish"]
+        # Link order emu -> ish -> fakefs mirrors the Minis pbxproj.
+        # Only libish_aot.a is force-loaded (AOT self-registration; it is
+        # a stub when no AOT images are present). sqlite3 backs fakefs's
+        # meta.db; resolv + SystemConfiguration serve guest DNS.
+        OTHER_LDFLAGS: ["$(inherited)", "-lish_emu", "-lish", "-lfakefs", "-force_load", "$(SRCROOT)/vendor/ish/libs/libish_aot.a", "-lsqlite3", "-lresolv", "-framework", "SystemConfiguration"]

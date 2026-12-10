@@ -1,8 +1,9 @@
 /* ============================================================================
    Native Bridge Client (Nexus.native) — bundled-app only.
-   Exposes iOS Calendar / Reminders / Notifications / Speech to the agent
-   engine as a pseudo MCP server named 「本机能力」. On the open web (no
-   nativeBridge handler injected) `available` is false and nothing changes.
+   Exposes iOS Calendar / Reminders / Notifications / Speech / Alpine
+   Linux shell (iSH sandbox) to the agent engine as a pseudo MCP server
+   named 「本机能力」. On the open web (no nativeBridge handler injected)
+   `available` is false and nothing changes.
    Contract: postMessage({api, action, params}) → reply {ok:true, data} or
    {ok:false, error}; malformed payloads reject the promise instead.
    ============================================================================ */
@@ -76,6 +77,21 @@
         },
         required: ['text']
       }
+    },
+    {
+      // NOTE: only name + description (truncated to 120 chars) reach the
+      // model; inputSchema is never shown. The description must carry the
+      // calling convention and a concrete example within 120 chars.
+      name: 'shell_exec', api: 'shell', action: 'exec',
+      description: 'Alpine Linux 沙盒串行执行shell命令，apk装包持久保留，默认超时60秒。例[[MCP:本机能力:shell_exec:{"command":"uname -a"}]]返回stdout/stderr/exitCode',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: '要执行的 shell 命令（cwd=/root，stdin=/dev/null）' },
+          timeoutSeconds: { type: 'number', description: '超时秒数（可选，默认 60，上限 300）' }
+        },
+        required: ['command']
+      }
     }
   ];
 
@@ -121,7 +137,7 @@
     const paint = () => {
       const el = document.getElementById('nativeBridgeStatus');
       if (el) {
-        el.textContent = '本机能力已启用：日历 · 提醒事项 · 通知 · 语音朗读（智能体可通过「本机能力」工具调用）';
+        el.textContent = '本机能力已启用：日历 · 提醒事项 · 通知 · 语音朗读 · Alpine 沙盒 shell（智能体可通过「本机能力」工具调用）';
       }
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', paint);

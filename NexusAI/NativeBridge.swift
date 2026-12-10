@@ -6,7 +6,7 @@ import AVFoundation
 /// Native capability bridge for the bundled web app (handler name "nativeBridge").
 ///
 /// Fixed contract with js/native.js:
-///   request  { "api": "calendar"|"reminders"|"notify"|"speak",
+///   request  { "api": "calendar"|"reminders"|"notify"|"speak"|"shell",
 ///              "action": String, "params": { ... } }
 ///   success  reply value { "ok": true,  "data": ... }
 ///   failure  reply value { "ok": false, "error": "<message>" }
@@ -63,6 +63,8 @@ final class NativeBridge {
             speak(text: params["text"] as? String,
                   lang: params["lang"] as? String,
                   replyHandler)
+        case ("shell", "exec"):
+            shellExec(params: params, replyHandler)
         default:
             replyFail(replyHandler, "unsupported: \(api)/\(action)")
         }
@@ -302,6 +304,40 @@ final class NativeBridge {
             synthesizer.speak(utterance)
         }
         replyOK(replyHandler, ["speaking": true])
+    }
+
+    // MARK: - Shell (iSH Alpine sandbox)
+
+    private func shellExec(params: [String: Any],
+                           _ replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let command = params["command"] as? String,
+              !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            replyFail(replyHandler, "invalid_params")
+            return
+        }
+        // Clamp natively regardless of what the model asks for: short
+        // commands only, the sandbox shares the app's jetsam budget.
+        // ISHSandbox clamps again (defense in depth).
+        let requested = (params["timeoutSeconds"] as? NSNumber)?.doubleValue ?? 60
+        let timeout = min(max(requested, 1), 300)
+        ISHSandbox.shared.exec(command: command, timeout: timeout) { [self] result in
+            switch result {
+            case .success(let shell):
+                // Non-zero exit is data, not a bridge failure: the model
+                // must see stdout/stderr/exitCode to react. Only sandbox
+                // engine failures (install/boot) replyFail below.
+                replyOK(replyHandler, [
+                    "stdout": shell.stdout,
+                    "stderr": shell.stderr,
+                    "exitCode": shell.exitCode,
+                    "timedOut": shell.timedOut,
+                    "durationMs": shell.durationMs,
+                    "truncated": shell.truncated
+                ])
+            case .failure(let error):
+                replyFail(replyHandler, error.localizedDescription)
+            }
+        }
     }
 
     // MARK: - Helpers
