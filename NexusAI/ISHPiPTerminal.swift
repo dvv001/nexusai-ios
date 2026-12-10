@@ -156,7 +156,6 @@ final class ISHPiPTerminal: NSObject {
         let layer = AVSampleBufferDisplayLayer()
         layer.videoGravity = .resizeAspectFill
         layer.backgroundColor = Self.backgroundColor.cgColor
-        layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         configureTimebase(for: layer)
 
         let anchor = makeAnchorView(displayLayer: layer)
@@ -190,10 +189,7 @@ final class ISHPiPTerminal: NSObject {
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: layer,
             playbackDelegate: self)
-        guard let pip = AVPictureInPictureController(contentSource: source) else {
-            NSLog("[ISHPiPTerminal] 创建画中画控制器失败，保留应用内预览")
-            return
-        }
+        let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
         pip.canStartPictureInPictureAutomaticallyFromInline = false
         controller = pip

@@ -411,7 +411,7 @@ final class NativeBridge {
                 let bookmark: Data
                 do {
                     bookmark = try url.bookmarkData(
-                        options: .withSecurityScope,
+                        options: .minimalBookmark,
                         includingResourceValuesForKeys: nil, relativeTo: nil)
                 } catch {
                     // Some providers reject security-scope bookmark

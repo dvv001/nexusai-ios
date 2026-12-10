@@ -243,7 +243,7 @@ import Foundation
 
     private static func complete(args: ISHOffload.Args,
                                  deadline: Date) throws -> [String: Any] {
-        let reminder = try lookup(args: args, deadline: deadline)
+        let (store, reminder) = try lookup(args: args, deadline: deadline)
         let title = reminder.title ?? "（无标题）"
         if reminder.isCompleted {
             var data = reminderDict(reminder)
@@ -253,7 +253,7 @@ import Foundation
         }
         reminder.isCompleted = true
         do {
-            try reminder.eventStore.save(reminder, commit: true)
+            try store.save(reminder, commit: true)
         } catch {
             throw CommandError.failed("完成提醒失败：\(error.localizedDescription)")
         }
@@ -264,11 +264,11 @@ import Foundation
 
     private static func delete(args: ISHOffload.Args,
                                deadline: Date) throws -> [String: Any] {
-        let reminder = try lookup(args: args, deadline: deadline)
+        let (store, reminder) = try lookup(args: args, deadline: deadline)
         let title = reminder.title ?? "（无标题）"
         let id = reminder.calendarItemIdentifier
         do {
-            try reminder.eventStore.remove(reminder, commit: true)
+            try store.remove(reminder, commit: true)
         } catch {
             throw CommandError.failed("删除提醒失败：\(error.localizedDescription)")
         }
@@ -304,7 +304,7 @@ import Foundation
     }
 
     private static func lookup(args: ISHOffload.Args,
-                               deadline: Date) throws -> EKReminder {
+                               deadline: Date) throws -> (EKEventStore, EKReminder) {
         guard let id = args.value("--id"), !id.isEmpty else {
             throw CommandError.invalidArgs("需要 --id <提醒 id>（先用 list 查）。")
         }
@@ -313,7 +313,7 @@ import Foundation
               let reminder = item as? EKReminder else {
             throw CommandError.notFound("找不到 id 为 '\(id)' 的提醒。")
         }
-        return reminder
+        return (store, reminder)
     }
 
     // MARK: - Shaping / helpers
