@@ -161,8 +161,8 @@ jobs:
           done
           test -d Rclone.xcframework || { echo "::error::missing Rclone.xcframework"; exit 1; }
           test -f FFmpeg.framework/Headers/FFmpeg.h || { echo "::error::missing FFmpeg.h umbrella header"; exit 1; }
-          nm FFmpeg.framework/FFmpeg | grep -q ffmpeg_main || { echo "::error::ffmpeg_main symbol missing"; exit 1; }
-          nm libavcodec.framework/libavcodec | grep -qi mp3lame || { echo "::error::libmp3lame encoder missing (LAME not linked)"; exit 1; }
+          nm FFmpeg.framework/FFmpeg | grep ffmpeg_main >/dev/null || { echo "::error::ffmpeg_main symbol missing"; exit 1; }
+          nm libavcodec.framework/libavcodec | grep -i mp3lame >/dev/null || { echo "::error::libmp3lame encoder missing (LAME not linked)"; exit 1; }
           du -sh *.xcframework
 
       - name: Stage vendor/ffmpeg + vendor/rclone
