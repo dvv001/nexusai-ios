@@ -95,6 +95,11 @@ final class ISHPiPTerminal: NSObject {
 
     private var currentCommand: String?
     private var currentStartedAt: Date?
+    /// Set when the user manually closes the terminal while a command
+    /// is running: auto-start stays off for the rest of that command
+    /// and re-arms on the next .started event (Minis-style auto popup,
+    /// manual close respected).
+    private var suppressAutoStart = false
     private var lastExitInfo: String?
     private var historyLines: [TerminalLine] = []
     private var elapsedTimer: Timer?
@@ -163,8 +168,8 @@ final class ISHPiPTerminal: NSObject {
         NSLayoutConstraint.activate([
             anchor.widthAnchor.constraint(equalToConstant: 240),
             anchor.heightAnchor.constraint(equalToConstant: 135),
-            anchor.trailingAnchor.constraint(
-                equalTo: window.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            anchor.leadingAnchor.constraint(
+                equalTo: window.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             anchor.bottomAnchor.constraint(
                 equalTo: window.safeAreaLayoutGuide.bottomAnchor, constant: -12),
         ])
@@ -206,6 +211,7 @@ final class ISHPiPTerminal: NSObject {
 
     /// Stops PiP (if running) and removes the in-app preview.
     func stop() {
+        if currentCommand != nil { suppressAutoStart = true }
         guard anchorView != nil || controller != nil else { return }
         keepPreviewAfterStop = false
         if pipHasStarted, let controller {
@@ -295,12 +301,20 @@ final class ISHPiPTerminal: NSObject {
         case .started:
             currentCommand = event.command
             currentStartedAt = Date()
+            // Minis-style: pop the terminal window automatically when
+            // a sandbox command starts (foreground only; start()
+            // itself guards PiP support and key window).
+            if !suppressAutoStart, !isActive,
+               UIApplication.shared.applicationState == .active {
+                start()
+            }
             startElapsedTimerIfNeeded()
         case .finished:
             // Executor is serial, so a finish always belongs to the
             // running command even if the strings differ cosmetically.
             currentCommand = nil
             currentStartedAt = nil
+            suppressAutoStart = false
             stopElapsedTimer()
             appendHistory(for: event)
             if let exitCode = event.exitCode {
@@ -704,6 +718,7 @@ extension ISHPiPTerminal: AVPictureInPictureControllerDelegate {
             renderFrame()
             startElapsedTimerIfNeeded()
         } else {
+            if currentCommand != nil { suppressAutoStart = true }
             cleanupSession()
         }
     }

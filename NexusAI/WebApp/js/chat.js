@@ -146,33 +146,55 @@ tail
 } catch (_) { return null;}
 }
 
+const COMMAND_LABELS = {
+'apple-weather': '获取当前天气', 'apple-calendar': '日历',
+'apple-reminders': '提醒事项', 'apple-contacts': '通讯录',
+'apple-clipboard': '剪贴板', 'apple-photos': '照片',
+'apple-location': '定位', 'apple-maps': '地图', 'apple-music': '音乐',
+'apple-speak': '朗读', 'apple-listen': '语音识别',
+'apple-vision': '视觉识别', 'apple-alarm': '闹钟',
+'apple-bluetooth': '蓝牙', 'apple-health': '健康',
+'apple-home': '家庭', 'apple-nfc': 'NFC', 'ffmpeg': '视频处理',
+'minis-browser-use': '浏览器', 'apple-drive': '网盘',
+'nexus-proxy': '代理'
+};
+
 function toolCardHtml(kindLabel, serverTool, body) {
 const kind = toolKind(serverTool);
 const name = String(serverTool || '').trim() || kindLabel;
-let head = '';
+let label = '';
+let meta = '';
 let tail = '';
 if (kind === 'terminal') {
 const s = shellSummary(body);
 if (s) {
+const token = String(s.command || '').trim().split(/\s+/)[0];
+label = COMMAND_LABELS[token] || '';
 const bits = [];
-if (s.command) bits.push('$ ' + s.command);
-if (s.exitCode!= null) bits.push('exit ' + s.exitCode);
 if (s.durationMs!= null) bits.push((s.durationMs / 1000).toFixed(1) + 's');
+if (s.exitCode!= null && s.exitCode!== 0) bits.push('exit ' + s.exitCode);
 if (s.timedOut) bits.push('超时');
-head = bits.join(' · ');
-tail = s.tail;
+meta = bits.join(' · ');
+tail = (s.command? '$ ' + s.command + '\n': '') + s.tail;
+if (!label) label = s.command? '$ ' + s.command: name;
 }
 }
+if (!label) label = name;
 if (!tail) {
 tail = String(body || '').trim().split('\n').slice(-4).join('\n').slice(0, 600);
 }
 const icon = { terminal: '终端', browser: '浏览器', calendar: '日历', voice: '语音', tool: '工具'}[kind];
-return `<details class="tool-card tool-${kind}">` +
+// Minis-style: pill head + output tail always visible inline in the
+// chat stream; verbatim evidence body expands via <details>.
+return `<div class="tool-card tool-${kind}">` +
+`<details class="tool-card-details">` +
 `<summary class="tool-card-head"><span class="tool-card-kind">${icon}</span>` +
-`<span class="tool-card-name truncate">${util.escHtml(head || name)}</span>` +
+`<span class="tool-card-label truncate">${util.escHtml(label)}</span>` +
+(meta? `<span class="tool-card-meta">${util.escHtml(meta)}</span>`: '') +
 `<span class="tool-card-expand">证据</span></summary>` +
+`<pre class="tool-card-body">${util.escHtml(String(body || '').trim())}</pre></details>` +
 (tail? `<pre class="tool-card-tail">${util.escHtml(tail)}</pre>`: '') +
-`<pre class="tool-card-body">${util.escHtml(String(body || '').trim())}</pre></details>`;
+`</div>`;
 }
 
 function renderAgentBody(output) {
