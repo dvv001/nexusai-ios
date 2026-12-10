@@ -114,7 +114,7 @@ import Foundation
             }
             if granted { return store }
             // User may have granted write-only; re-check for create.
-            if writeOnlyOK,
+            if writeOnlyOK, #available(iOS 17, *),
                EKEventStore.authorizationStatus(for: .event) == .writeOnly {
                 return store
             }

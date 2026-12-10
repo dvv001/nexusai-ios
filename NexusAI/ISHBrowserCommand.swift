@@ -455,7 +455,7 @@ extension ISHBrowserCommand {
 
     /// Evaluate JS that returns a JSON string; parse it back.
     /// The script body must `return` a JSON-serializable value.
-    fileprivate static func evalJSON(
+    private static func evalJSON(
         tab: ISHBrowserTab, body: String, deadline: Date,
         done: @escaping (Result<Any, CommandError>) -> Void
     ) {
@@ -497,7 +497,7 @@ extension ISHBrowserCommand {
         }
     }
 
-    fileprivate static func jsString(_ s: String) -> String {
+    private static func jsString(_ s: String) -> String {
         let data = try? JSONSerialization.data(
             withJSONObject: [s], options: [])
         let text = data.flatMap { String(data: $0, encoding: .utf8) }
@@ -506,7 +506,7 @@ extension ISHBrowserCommand {
     }
 
     /// Selector expression honouring --ref (snapshot refs) first.
-    fileprivate static func elementExpr(_ params: [String: Any]) throws
+    private static func elementExpr(_ params: [String: Any]) throws
         -> String {
         if let ref = str(params, "ref") {
             return "document.querySelector('[data-nexus-ref=\"\(ref)\"]')"
@@ -518,7 +518,7 @@ extension ISHBrowserCommand {
             "缺少 --selector 或 --ref（ref 来自 snapshot）。")
     }
 
-    fileprivate static func pageAction(
+    private static func pageAction(
         action: String, tab: ISHBrowserTab, params: [String: Any],
         deadline: Date,
         done: @escaping (Result<[String: Any], CommandError>) -> Void
@@ -767,7 +767,7 @@ extension ISHBrowserCommand {
         }
     }
 
-    fileprivate static let snapshotJS = """
+    private static let snapshotJS = """
         var sel = 'a[href], button, input, textarea, select, ' +
           '[role=button], [role=link], [onclick], summary, ' +
           '[contenteditable=true]';
@@ -797,7 +797,7 @@ extension ISHBrowserCommand {
             ? document.body.innerText : '').slice(0, 2000)};
         """
 
-    fileprivate static func waitStable(
+    private static func waitStable(
         tab: ISHBrowserTab, timeoutMs: Double, deadline: Date,
         done: @escaping (Result<Any, CommandError>) -> Void
     ) {
@@ -842,7 +842,7 @@ extension ISHBrowserCommand {
         poll()
     }
 
-    fileprivate static func scrollAndCollect(
+    private static func scrollAndCollect(
         tab: ISHBrowserTab, params: [String: Any], deadline: Date,
         done: @escaping (Result<Any, CommandError>) -> Void
     ) throws {
@@ -904,7 +904,7 @@ extension ISHBrowserCommand {
 
 extension ISHBrowserCommand {
 
-    fileprivate static func browserDir() -> URL {
+    private static func browserDir() -> URL {
         let dir = ISHOffload.workspaceHostURL
             .appendingPathComponent("browser", isDirectory: true)
         try? FileManager.default.createDirectory(
@@ -912,7 +912,7 @@ extension ISHBrowserCommand {
         return dir
     }
 
-    fileprivate static func screenshot(
+    private static func screenshot(
         tab: ISHBrowserTab, params: [String: Any], deadline: Date,
         done: @escaping (Result<[String: Any], CommandError>) -> Void
     ) {
@@ -995,7 +995,7 @@ extension ISHBrowserCommand {
         }
     }
 
-    fileprivate static func fetch(
+    private static func fetch(
         url: URL, deadline: Date,
         done: @escaping (Result<[String: Any], CommandError>) -> Void
     ) {
@@ -1048,7 +1048,7 @@ extension ISHBrowserCommand {
         task.resume()
     }
 
-    fileprivate static func getCookies(
+    private static func getCookies(
         params: [String: Any], deadline: Date,
         done: @escaping (Result<[String: Any], CommandError>) -> Void
     ) {
@@ -1088,7 +1088,7 @@ extension ISHBrowserCommand {
         }
     }
 
-    fileprivate static func setCookies(
+    private static func setCookies(
         tab: ISHBrowserTab, params: [String: Any], deadline: Date,
         done: @escaping (Result<[String: Any], CommandError>) -> Void
     ) {
@@ -1172,7 +1172,7 @@ extension ISHBrowserCommand {
     }
 
     /// JSON array of cookie objects, or Netscape cookies.txt.
-    fileprivate static func parseCookieEntries(
+    private static func parseCookieEntries(
         _ raw: String
     ) -> [[String: Any]]? {
         if let data = raw.data(using: .utf8),
@@ -1209,7 +1209,7 @@ extension ISHBrowserCommand {
         return entries.isEmpty ? nil : entries
     }
 
-    fileprivate static let helpText = """
+    private static let helpText = """
     minis-browser-use - 驱动 App 内置浏览器（本地 WKWebView，多标签）
 
     USAGE:

@@ -89,8 +89,7 @@ struct RunShellIntent: AppIntent {
 
     static var title: LocalizedStringResource = "在 NexusAI 沙盒运行命令"
     static var description = IntentDescription(
-        "不打开 App，直接在 NexusAI 的 Linux 沙盒里运行一条命令，"
-        + "并把标准输出作为结果返回，可供快捷指令的后续步骤使用。")
+        "不打开 App，直接在 NexusAI 的 Linux 沙盒里运行一条命令，并把标准输出作为结果返回，可供快捷指令的后续步骤使用。")
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "命令",
