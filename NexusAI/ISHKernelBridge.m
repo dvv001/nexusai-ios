@@ -762,8 +762,7 @@ static void nexus_setup_workspace_binds(void) {
     BOOL stale = NO;
     NSError *resolveError = nil;
     NSURL *url = [NSURL URLByResolvingBookmarkData:bookmark
-                                           options:NSURLBookmarkResolutionWithSecurityScope
-                                       | NSURLBookmarkResolutionWithoutUI
+                                           options:0
                                      relativeToURL:nil
                                bookmarkDataIsStale:&stale
                                              error:&resolveError];
