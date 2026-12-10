@@ -607,10 +607,14 @@ final class ISHPiPTerminal: NSObject {
 extension ISHPiPTerminal: AVPictureInPictureSampleBufferPlaybackDelegate {
 
     /// This is a live status view, not pausable media.
-    var isPlaybackPaused: Bool { false }
+    func pictureInPictureControllerIsPlaybackPaused(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> Bool { false }
 
     /// Live range: no seekable timeline.
-    var timeRangeForPlayback: CMTimeRange {
+    func pictureInPictureControllerTimeRangeForPlayback(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) -> CMTimeRange {
         CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
     }
 
