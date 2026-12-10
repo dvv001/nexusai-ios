@@ -6,3 +6,5 @@
 // pollution (current, lock, die, ...) out of the rest of the app.
 
 #import "ISHKernelBridge.h"
+#import "ISHGoBridge.h"
+#import "ISHFFmpegBridge.h"

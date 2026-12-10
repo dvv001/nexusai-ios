@@ -16,7 +16,7 @@
 //              becomes guest PID 1) -> /dev nodes -> RootfsPatch overlay ->
 //              proc/devpts -> DNS bind mount -> exit_hook -> console TTY
 //              -> create_stdio -> native offload registration (phase 2:
-//              apple-weather; see nexus_register_offload_commands)
+//              apple-* commands; see nexus_register_offload_commands)
 //   execute:   become_new_init_child -> adhoc pipe fds in files[0..2] ->
 //              do_execve("/bin/sh") with the command as a stdin script ->
 //              register context -> reader/writer threads -> task_start ->
@@ -69,6 +69,7 @@
 // Swift side of the phase-2 offload commands (ISHWeatherCommand.swift).
 // Generated header name follows the module/product name (NexusAI).
 #import "NexusAI-Swift.h"
+#import "ISHFFmpegBridge.h" // Batch B: nexus_ffmpeg_register_abort
 
 // Engine symbols with no header declaration (verified in source):
 // fs/sock.c — prefix for guest AF_UNIX socket host paths.
@@ -131,35 +132,112 @@ static void nexus_ensure_guest_stub(const char *guest_path) {
     }
 }
 
-static int nexus_weather_handler(int argc, char **argv,
-                                 int stdin_fd, int stdout_fd, int stderr_fd) {
-    (void)stdin_fd; // apple-weather never reads stdin
-    @autoreleasepool {
-        NSMutableArray<NSString *> *arguments =
-            [NSMutableArray arrayWithCapacity:argc > 0 ? argc - 1 : 0];
-        for (int i = 1; i < argc; i++) {
-            // argv is freed by the engine after we return; copy to NSString.
-            NSString *arg = argv[i] ? [NSString stringWithUTF8String:argv[i]]
-                                    : nil;
-            [arguments addObject:arg ?: @""];
-        }
-        return [ISHWeatherCommand runWithArguments:arguments
-                                          stdoutFd:stdout_fd
-                                          stderrFd:stderr_fd];
+// Every command class exposes the same Swift entry point:
+//   @objc public static func run(arguments:stdoutFd:stderrFd:) -> Int32
+// (selector runWithArguments:stdoutFd:stderrFd:). One macro-generated C
+// handler per command; aliases get their own handler+stub pointing at the
+// same class (envelope "tool" stays the canonical name).
+#define NEXUS_OFFLOAD_HANDLER(handler_name, command_class)                  \
+    static int handler_name(int argc, char **argv, int stdin_fd,            \
+                            int stdout_fd, int stderr_fd) {                 \
+        (void)stdin_fd; /* commands read files/workspace, not stdin */       \
+        @autoreleasepool {                                                  \
+            NSMutableArray<NSString *> *arguments =                         \
+                [NSMutableArray arrayWithCapacity:argc > 0 ? argc - 1 : 0]; \
+            for (int i = 1; i < argc; i++) {                                \
+                NSString *arg = argv[i]                                     \
+                    ? [NSString stringWithUTF8String:argv[i]] : nil;        \
+                [arguments addObject:arg ?: @""];                           \
+            }                                                               \
+            return [command_class runWithArguments:arguments                \
+                                          stdoutFd:stdout_fd                \
+                                          stderrFd:stderr_fd];              \
+        }                                                                   \
     }
-}
+
+NEXUS_OFFLOAD_HANDLER(nexus_weather_handler, ISHWeatherCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_calendar_handler, ISHCalendarCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_reminders_handler, ISHRemindersCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_contacts_handler, ISHContactsCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_speak_handler, ISHSpeakCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_listen_handler, ISHListenCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_vision_handler, ISHVisionCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_clipboard_handler, ISHClipboardCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_photos_handler, ISHPhotosCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_location_handler, ISHLocationCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_maps_handler, ISHMapsCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_music_handler, ISHMusicCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_alarm_handler, ISHAlarmCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_bluetooth_handler, ISHBluetoothCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_health_handler, ISHHealthCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_home_handler, ISHHomeCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_nfc_handler, ISHNFCCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_ffmpeg_handler, ISHFFmpegCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_drive_handler, ISHDriveCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_proxy_handler, ISHProxyCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_browser_handler, ISHBrowserCommand)
+
+typedef int (*nexus_offload_handler_fn)(int, char **, int, int, int);
+struct nexus_offload_entry {
+    const char *name;
+    nexus_offload_handler_fn handler;
+};
 
 static void nexus_register_offload_commands(void) {
-    int err = native_offload_add_handler("apple-weather",
-                                         nexus_weather_handler);
-    if (err == 0) {
-        nexus_ensure_guest_stub("/usr/local/bin/apple-weather");
-        NSLog(@"[ISH] apple-weather offload handler registered");
-    } else {
-        NSLog(@"[ISH] apple-weather registration failed (err=%d)", err);
+    // Batch A: 17 canonical + 5 aliases = 22. Batch B adds ffmpeg,
+    // apple-drive, nexus-proxy = 25. Batch C adds minis-browser-use
+    // = 26 of 32 registry slots. Later batches (scheduled, sessions,
+    // config, ...) share the rest.
+    static const struct nexus_offload_entry entries[] = {
+        {"apple-weather", nexus_weather_handler},
+        {"apple-calendar", nexus_calendar_handler},
+        {"apple-reminders", nexus_reminders_handler},
+        {"apple-contacts", nexus_contacts_handler},
+        {"apple-speak", nexus_speak_handler},
+        {"apple-listen", nexus_listen_handler},
+        {"apple-speech", nexus_listen_handler},     // Minis alias
+        {"apple-vision", nexus_vision_handler},
+        {"apple-clipboard", nexus_clipboard_handler},
+        {"apple-photos", nexus_photos_handler},
+        {"apple-location", nexus_location_handler},
+        {"apple-maps", nexus_maps_handler},
+        {"apple-music", nexus_music_handler},
+        {"apple-player", nexus_music_handler},      // Minis alias
+        {"apple-media", nexus_music_handler},       // Minis alias
+        {"apple-alarm", nexus_alarm_handler},
+        {"apple-bluetooth", nexus_bluetooth_handler},
+        {"apple-health", nexus_health_handler},
+        {"apple-healthkit", nexus_health_handler},  // Minis alias
+        {"apple-home", nexus_home_handler},
+        {"apple-homekit", nexus_home_handler},      // Minis alias
+        {"apple-nfc", nexus_nfc_handler},
+        {"ffmpeg", nexus_ffmpeg_handler},
+        {"apple-drive", nexus_drive_handler},
+        {"nexus-proxy", nexus_proxy_handler},
+        {"minis-browser-use", nexus_browser_handler},
+    };
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        int err = native_offload_add_handler(entries[i].name,
+                                             entries[i].handler);
+        if (err == 0) {
+            if (strcmp(entries[i].name, "ffmpeg") != 0) {
+                char stub[128];
+                snprintf(stub, sizeof(stub), "/usr/local/bin/%s",
+                         entries[i].name);
+                nexus_ensure_guest_stub(stub);
+            } else {
+                // Generic name: no stub (Minis parity). BusyBox PATH
+                // probing execs /usr/local/bin/ffmpeg, the kernel policy
+                // intercepts before file-open, and a stub file would
+                // shadow a real apk-installed guest ffmpeg.
+                nexus_ffmpeg_register_abort();
+            }
+            NSLog(@"[ISH] %s offload handler registered", entries[i].name);
+        } else {
+            NSLog(@"[ISH] %s registration failed (err=%d)",
+                  entries[i].name, err);
+        }
     }
-    // Later phase-2 commands register here, one line each. Registry cap
-    // is 32 and entries cannot be removed; keep count in mind.
 }
 
 #pragma mark - Execution context
@@ -614,6 +692,101 @@ static void nexus_setup_dns(NSString *rootPath) {
     }
 }
 
+// MARK: - Workspace bind mounts (Batch A group 3)
+//
+// Host Documents/workspace <-> guest /var/nexus and /root/workspace (the
+// same host directory bound twice, so agent skills using either Minis
+// path see the same files; ISHOffloadSupport.workspaceHostURL is the
+// Swift-side twin of this path). A user-picked external folder, stored
+// as a security-scoped bookmark under UserDefaults key
+// "nexus.externalFolderBookmark", is bound at /var/external.
+// All failures are logged and non-fatal: a missing workspace must never
+// take the whole sandbox down. NOTE (unverified): fakefs_bind_mount is
+// proven for a single FILE (/etc/resolv.conf, build 13); binding a
+// DIRECTORY relies on the engine's realfs path translation and is the
+// main thing to verify on device (ls /var/nexus, write a file there,
+// check it appears in Documents/workspace and vice versa).
+
+static BOOL nexus_external_mounted = NO;
+static NSString *nexus_external_path = nil;
+// Kept for the process lifetime: stopAccessingSecurityScopedResource is
+// deliberately never called, the guest may touch /var/external anytime.
+static NSURL *nexus_external_url = nil;
+
+static BOOL nexus_bind_directory(NSString *guestPath, NSString *hostPath,
+                                 const char *label) {
+    // Guest mountpoint must exist in fakefs before binding (EEXIST fine).
+    // Create parents one level at a time for shallow known paths.
+    NSString *parent = [guestPath stringByDeletingLastPathComponent];
+    if (parent.length > 1) {
+        generic_mkdirat(AT_PWD, parent.fileSystemRepresentation, 0755);
+    }
+    generic_mkdirat(AT_PWD, guestPath.fileSystemRepresentation, 0755);
+    int err = fakefs_bind_mount(guestPath.fileSystemRepresentation,
+                                hostPath.fileSystemRepresentation, false);
+    if (err < 0) {
+        NSLog(@"[ISH] %s bind mount %s -> %s failed (%d); guest path stays a plain fakefs directory",
+              label, guestPath.fileSystemRepresentation,
+              hostPath.fileSystemRepresentation, err);
+        return NO;
+    } else {
+        NSLog(@"[ISH] %s bound: %s -> %s", label,
+              guestPath.fileSystemRepresentation,
+              hostPath.fileSystemRepresentation);
+        return YES;
+    }
+}
+
+static void nexus_setup_workspace_binds(void) {
+    NSString *documents = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (documents == nil) {
+        NSLog(@"[ISH] no Documents directory; workspace binds skipped");
+        return;
+    }
+    NSString *workspace = [documents stringByAppendingPathComponent:@"workspace"];
+    NSError *mkdirError = nil;
+    [NSFileManager.defaultManager createDirectoryAtPath:workspace
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:&mkdirError];
+    if (mkdirError != nil) {
+        NSLog(@"[ISH] creating host workspace failed: %@", mkdirError);
+    }
+    nexus_bind_directory(@"/var/nexus", workspace, "workspace");
+    nexus_bind_directory(@"/root/workspace", workspace, "workspace");
+
+    NSData *bookmark = [NSUserDefaults.standardUserDefaults
+        dataForKey:@"nexus.externalFolderBookmark"];
+    if (bookmark == nil) return;
+    BOOL stale = NO;
+    NSError *resolveError = nil;
+    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmark
+                                           options:NSURLBookmarkResolutionWithSecurityScope
+                                       | NSURLBookmarkResolutionWithoutUI
+                                     relativeToURL:nil
+                               bookmarkDataIsStale:&stale
+                                             error:&resolveError];
+    if (url == nil) {
+        NSLog(@"[ISH] external folder bookmark resolve failed: %@; /var/external not mounted",
+              resolveError);
+        return;
+    }
+    if (stale) {
+        NSLog(@"[ISH] external folder bookmark is stale; mounting anyway, re-pick the folder to refresh it");
+    }
+    if (![url startAccessingSecurityScopedResource]) {
+        NSLog(@"[ISH] external folder security-scope access denied for %@; /var/external not mounted",
+              url.path);
+        return;
+    }
+    nexus_external_url = url; // retained; access held for process lifetime
+    if (nexus_bind_directory(@"/var/external", url.path, "external")) {
+        nexus_external_mounted = YES;
+        nexus_external_path = url.path;
+    }
+}
+
 #pragma mark - Guest environment
 
 // Default environment for agent commands. Values are the hard-won set for
@@ -629,7 +802,7 @@ static NSArray<NSString *> *nexus_default_environment(void) {
         ? [NSString stringWithFormat:@"TZ=LCL%c%ld", sign, (long)(absMinutes / 60)]
         : [NSString stringWithFormat:@"TZ=LCL%c%ld:%02ld", sign,
            (long)(absMinutes / 60), (long)(absMinutes % 60)];
-    return @[
+    NSMutableArray<NSString *> *env = [NSMutableArray arrayWithArray:@[
         @"TERM=xterm-256color",
         @"HOME=/root",
         @"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/bin",
@@ -644,7 +817,14 @@ static NSArray<NSString *> *nexus_default_environment(void) {
         @"NO_COLOR=1",
         @"PYTHONMALLOC=malloc",
         @"PYTHONDONTWRITEBYTECODE=1",
-    ];
+    ]];
+    // Batch B upstream proxy: when the user configured a non-direct
+    // shell route and the nethub local entry is listening, inject
+    // ALL_PROXY/HTTP(S)_PROXY pointing at it (tag "shell"). Direct or
+    // unconfigured => no variables, behaviour unchanged. See
+    // ISHProxySupport.swift / nexus-proxy command.
+    [env addObjectsFromArray:[ISHProxySupport guestEnvironment]];
+    return env;
 }
 
 // Flatten strings into the NUL-separated, double-NUL-terminated buffer
@@ -675,6 +855,30 @@ static char *nexus_flatten_strings(NSArray<NSString *> *strings) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ instance = [[ISHKernelBridge alloc] init]; });
     return instance;
+}
+
+// MARK: - Workspace bind mounts (Batch A group 3)
+
++ (BOOL)setExternalFolderBookmarkData:(NSData *)data {
+    if (data != nil) {
+        [NSUserDefaults.standardUserDefaults setObject:data
+                                                forKey:@"nexus.externalFolderBookmark"];
+    } else {
+        [NSUserDefaults.standardUserDefaults
+            removeObjectForKey:@"nexus.externalFolderBookmark"];
+    }
+    // Bind mounts are established at boot only. If the kernel is already
+    // booted the new folder appears at /var/external after the next app
+    // launch; say so instead of pretending it is live.
+    return ISHKernelBridge.shared.booted;
+}
+
++ (BOOL)workspaceExternalMounted {
+    return nexus_external_mounted;
+}
+
++ (NSString *)workspaceExternalPath {
+    return nexus_external_path;
 }
 
 - (BOOL)bootWithRootPath:(NSString *)rootPath error:(NSError **)error {
@@ -756,6 +960,10 @@ static char *nexus_flatten_strings(NSArray<NSString *> *strings) {
     err = do_mount(&devptsfs, "devpts", "/dev/pts", "", 0);
     if (err < 0) NSLog(@"[ISH] mount /dev/pts failed: %d", err);
     nexus_setup_dns(rootPath);
+    // 5b. Workspace binds (Batch A group 3): /var/nexus + /root/workspace
+    // and optional /var/external. After DNS, before offload registration;
+    // failures degrade, never abort boot.
+    nexus_setup_workspace_binds();
 
     // 6. Exit notification + console. exit_hook must be set before the
     // first command child exists.

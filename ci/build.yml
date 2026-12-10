@@ -1,0 +1,263 @@
+# build.yml — Build the NexusAI IPA with the embedded ish-arm64 engine
+# (phase 1, "Option A" merge): build/restore the OpenMinis iSH deps in
+# this same job, stage them as vendor/ish (what project.yml references),
+# then generate the Xcode project and build the unsigned Release IPA.
+#
+# Placement: dvv001/nexusai-ios/.github/workflows/build.yml
+# NOTE: workflow files are only editable via the repo owner's own GitHub
+# login — the GitHub App integration cannot write under
+# .github/workflows/.
+#
+# Pins MUST stay in sync with build-ish-deps.yml (same env block, same
+# cache id/path/key): the two workflows share one deps cache, so a pin
+# bump in one file without the other silently splits the cache and can
+# ship an IPA built against different pins than the phase-0 probe proved.
+#   OpenMinis superproject  1a71df0f381cefde80bf912b723de6f9831bc177
+#     deps/ish (ish-arm64)  0fd17a135e78b7a0cf08a4f5831217bbb76ed22f
+#
+# Every push builds an IPA. On a deps-cache hit the iSH steps below are
+# ~seconds (restore + verify + stage); on a cache miss they add ~6.5 min
+# (the phase-0 green run's build time).
+#
+# Batch B (full wave) adds, from the same pinned OpenMinis checkout:
+#   deps/build_lame.sh + deps/build_ffmpeg.sh -> deps/frameworks/*.xcframework
+#     (FFmpeg 6.1.2 LGPL dynamic frameworks + umbrella FFmpeg.framework)
+#   deps/build_rclone_ios.sh -> deps/frameworks/Rclone.xcframework
+#     (static c-archive: rclone v1.75.0 + tsnet + nethub, one Go runtime)
+# Outputs share ONE cache (deps/frameworks + deps/lame-build) keyed on all
+# three build scripts + rclone go.mod/go.sum: exact key or rebuild all.
+# Cold cost is the long pole (FFmpeg full codec set + Go module fetch);
+# warm runs restore in seconds. Staged as vendor/ffmpeg + vendor/rclone
+# for project.yml. Metal Toolchain is NOT downloaded: if the runner lacks
+# it, FFmpeg configure silently drops the yadif_videotoolbox filter only
+# (documented, accepted); MP3 encoder presence is asserted via nm below
+# so LAME loss cannot be silent.
+
+name: Build IPA
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+env:
+  OPENMINIS_REPO: OpenMinis/OpenMinis
+  OPENMINIS_SHA: 1a71df0f381cefde80bf912b723de6f9831bc177
+  ISH_SHA_SHORT: 0fd17a1
+  OM_DIR: vendor/OpenMinis
+
+jobs:
+  build:
+    # macos-26 matches the proven phase-0 environment (build-ish-deps.yml
+    # went green there); do not drift runner images between the two.
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout nexusai-ios (self)
+        uses: actions/checkout@v4
+
+      # OpenMinis is a separate checkout at an exact SHA rather than a git
+      # submodule of nexusai-ios: the pin stays a single visible line here,
+      # and this repo's tree stays clean.
+      # submodules: recursive also fetches deps/ish's nested submodules
+      # (libapps, libarchive); deps/linux is skipped via its upstream
+      # `update = none`. Pre-fetching libapps also makes build_ish.sh skip
+      # its own recursive submodule init.
+      - name: Checkout OpenMinis (pinned, with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.OPENMINIS_REPO }}
+          ref: ${{ env.OPENMINIS_SHA }}
+          path: ${{ env.OM_DIR }}
+          submodules: recursive
+
+      # Shared cache with build-ish-deps.yml: id, paths and key are copied
+      # verbatim from that workflow — exact key, no restore-keys (a
+      # partial/prefix hit would restore artifacts built from different
+      # pins). Exact key or rebuild.
+      - name: Cache iSH deps outputs
+        id: ish-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.OM_DIR }}/deps/libs
+            ${{ env.OM_DIR }}/deps/include
+            ${{ env.OM_DIR }}/deps/resources
+            ${{ env.OM_DIR }}/deps/.cache
+          key: ish-deps-v1-${{ env.OPENMINIS_SHA }}-${{ hashFiles('vendor/OpenMinis/deps/build_ish.sh', 'vendor/OpenMinis/deps/build_aot.sh', 'vendor/OpenMinis/deps/prepare_alpine_rootfs.sh', 'vendor/OpenMinis/deps/ish/meson_options.txt') }}
+
+      - name: Install iSH build tools
+        if: steps.ish-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # Homebrew meson avoids pip/PEP-668 friction on the runner.
+          # ninja/llvm/libarchive/pkg-config mirror BUILDING.md's brew list.
+          # NOT installed (verified unnecessary for these two scripts):
+          # FFmpeg, LAME, Metal toolchain, Go/rclone, proot.
+          # lld is a separate formula now (llvm no longer bundles it);
+          # the vdso link needs ld.lld on PATH for clang -fuse-ld=lld.
+          brew install meson ninja llvm lld libarchive pkg-config
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "== toolchain evidence =="
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          meson --version
+          ninja --version
+          ls -l /opt/homebrew/opt/llvm/bin/clang
+
+      - name: Build iSH static libraries
+        if: steps.ish-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.OM_DIR }}
+        run: |
+          set -euo pipefail
+          # Device arm64, release defaults. Produces deps/libs/*.a
+          # (libish, libish_emu, libfakefs + libish_aot stub),
+          # deps/include/ish/**, deps/resources/{libvdso.so.elf,
+          # RootfsPatch.bundle}.
+          bash deps/build_ish.sh
+
+      - name: Prepare Alpine rootfs
+        if: steps.ish-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.OM_DIR }}
+        run: |
+          set -euo pipefail
+          # Downloads alpine-minirootfs-3.21.0-aarch64.tar.gz, builds the
+          # host-side fakefsify tool, converts and zips the rootfs to
+          # deps/resources/alpine-rootfs.zip.
+          bash deps/prepare_alpine_rootfs.sh
+
+      # Hard verification, always run — even on a cache hit: build_ish.sh
+      # soft-fails the VDSO build, so a green script exit (or a restored
+      # cache) does not prove the artifact set is complete. Missing file
+      # = failed job, on purpose.
+      - name: Verify iSH artifact set
+        run: |
+          set -euo pipefail
+          cd "$OM_DIR/deps"
+          for f in \
+            libs/libish.a \
+            libs/libish_emu.a \
+            libs/libfakefs.a \
+            libs/libish_aot.a \
+            include/ish/ish.h \
+            resources/libvdso.so.elf \
+            resources/alpine-rootfs.zip ; do
+            test -f "$f" || { echo "::error::missing artifact: $f"; exit 1; }
+          done
+          test -d resources/RootfsPatch.bundle || { echo "::error::missing artifact: resources/RootfsPatch.bundle"; exit 1; }
+          ls -lh libs/*.a resources/alpine-rootfs.zip resources/libvdso.so.elf
+
+      # --- Batch B: FFmpeg + rclone deps (same pinned checkout) ---
+      - name: Cache FFmpeg/rclone outputs
+        id: media-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.OM_DIR }}/deps/frameworks
+            ${{ env.OM_DIR }}/deps/lame-build
+          key: media-deps-v1-${{ env.OPENMINIS_SHA }}-${{ hashFiles('vendor/OpenMinis/deps/build_lame.sh', 'vendor/OpenMinis/deps/build_ffmpeg.sh', 'vendor/OpenMinis/deps/build_rclone_ios.sh', 'vendor/OpenMinis/deps/rclone-mobile/go.mod', 'vendor/OpenMinis/deps/rclone-mobile/go.sum', 'vendor/OpenMinis/deps/ffmpeg-patch/0001-ffmpeg-reset-statics.patch') }}
+
+      - name: Set up Go (rclone/tsnet)
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.5'
+          cache-dependency-path: vendor/OpenMinis/deps/rclone-mobile/go.sum
+
+      - name: Build LAME + FFmpeg (LGPL)
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.OM_DIR }}
+        run: |
+          set -euo pipefail
+          # Order matters: LAME first or MP3 encoding is silently dropped.
+          bash deps/build_lame.sh
+          xcrun -sdk iphoneos metal --version || echo "::warning::Metal Toolchain absent; yadif_videotoolbox filter will be dropped (accepted)"
+          bash deps/build_ffmpeg.sh
+
+      - name: Build rclone XCFramework
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.OM_DIR }}
+        run: |
+          set -euo pipefail
+          go version
+          bash deps/build_rclone_ios.sh
+
+      # Hard verification, always run (cache hit included): silent feature
+      # loss is the known failure mode of these scripts, so assert the
+      # symbols the app links against actually exist.
+      - name: Verify FFmpeg/rclone artifact set
+        run: |
+          set -euo pipefail
+          cd "$OM_DIR/deps/frameworks"
+          for f in FFmpeg libavcodec libavformat libavutil libavfilter libswresample libswscale; do
+            test -d "$f.xcframework" || { echo "::error::missing $f.xcframework"; exit 1; }
+          done
+          test -d Rclone.xcframework || { echo "::error::missing Rclone.xcframework"; exit 1; }
+          test -f FFmpeg.framework/Headers/FFmpeg.h || { echo "::error::missing FFmpeg.h umbrella header"; exit 1; }
+          nm FFmpeg.framework/FFmpeg | grep -q ffmpeg_main || { echo "::error::ffmpeg_main symbol missing"; exit 1; }
+          nm libavcodec.framework/libavcodec | grep -qi mp3lame || { echo "::error::libmp3lame encoder missing (LAME not linked)"; exit 1; }
+          du -sh *.xcframework
+
+      # vendor/ffmpeg + vendor/rclone are what project.yml references.
+      - name: Stage vendor/ffmpeg + vendor/rclone
+        run: |
+          set -euo pipefail
+          rm -rf vendor/ffmpeg vendor/rclone
+          mkdir -p vendor/ffmpeg/frameworks vendor/rclone
+          cp -R vendor/OpenMinis/deps/frameworks/FFmpeg.xcframework \
+                vendor/OpenMinis/deps/frameworks/libavcodec.xcframework \
+                vendor/OpenMinis/deps/frameworks/libavformat.xcframework \
+                vendor/OpenMinis/deps/frameworks/libavutil.xcframework \
+                vendor/OpenMinis/deps/frameworks/libavfilter.xcframework \
+                vendor/OpenMinis/deps/frameworks/libswresample.xcframework \
+                vendor/OpenMinis/deps/frameworks/libswscale.xcframework \
+                vendor/OpenMinis/deps/frameworks/FFmpeg.framework \
+                vendor/ffmpeg/frameworks/
+          cp -R vendor/OpenMinis/deps/frameworks/Rclone.xcframework vendor/rclone/
+          ls vendor/ffmpeg/frameworks vendor/rclone
+
+      # vendor/ish is what project.yml references (libs/, include/,
+      # resources/alpine-rootfs.zip, resources/RootfsPatch.bundle).
+      # It is generated here in CI and never committed to the repo.
+      - name: Stage vendor/ish
+        run: |
+          set -euo pipefail
+          rm -rf vendor/ish
+          mkdir -p vendor/ish
+          cp -R vendor/OpenMinis/deps/libs vendor/OpenMinis/deps/include vendor/OpenMinis/deps/resources vendor/ish/
+          # The unpacked rootfs tree is not needed in the app build —
+          # alpine-rootfs.zip is the payload project.yml ships.
+          # libvdso.so.elf stays (harmless; compile-time incbin into
+          # libish, not a runtime resource) and RootfsPatch.bundle stays
+          # (required runtime payload).
+          rm -rf vendor/ish/resources/alpine-rootfs
+          ls -R vendor/ish | head -n 100
+
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - run: |
+          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI \
+            -sdk iphoneos -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build/DD build
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          mkdir -p Payload
+          cp -R build/DD/Build/Products/Release-iphoneos/NexusAI.app Payload/
+          zip -qry NexusAI.ipa Payload
+          ls -lh NexusAI.ipa
+          # Payload evidence: both greps must match or the step fails
+          # (grep exit code propagates under pipefail) — an IPA missing
+          # the rootfs/RootfsPatch payloads or the app executable is a
+          # failed build, not a shippable artifact.
+          unzip -l NexusAI.ipa | grep -E 'alpine-rootfs\.zip|RootfsPatch'
+          unzip -l NexusAI.ipa | grep -E 'Payload/NexusAI\.app/NexusAI$'
+          # Batch B evidence: embedded FFmpeg dynamic frameworks present
+          # (rclone is static, inside the main executable; no file to grep).
+          unzip -l NexusAI.ipa | grep -E 'Frameworks/FFmpeg\.framework/FFmpeg$'
+          unzip -l NexusAI.ipa | grep -E 'Frameworks/libavcodec\.framework/libavcodec$'
+          # Batch D evidence: share extension embedded in PlugIns/
+          unzip -l NexusAI.ipa | grep -E 'PlugIns/NexusAIShare\.appex/NexusAIShare$'
+      - uses: actions/upload-artifact@v4
+        with: { name: NexusAI-ipa, path: NexusAI.ipa }

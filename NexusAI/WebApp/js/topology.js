@@ -670,7 +670,7 @@
   function toggleImmersion() {
     fullImmersionMode = !fullImmersionMode;
     const topoSec = document.getElementById('tabViewTopology');
-    const navBar = document.getElementById('bottomNavBar');
+    const navBar = document.getElementById('topBar');
     const btn = document.getElementById('toggleFullImmersionBtn');
     if (topoSec) topoSec.classList.toggle('immersion', fullImmersionMode);
     if (navBar) navBar.classList.toggle('hidden', fullImmersionMode);

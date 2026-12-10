@@ -6,7 +6,7 @@
   'use strict';
 
   const Nexus = (global.Nexus = global.Nexus || {});
-  const { CONST, util, state, store, transport, engine, audio, topology } = Nexus;
+  const { CONST, util, state, store, transport, engine, audio, topology, chat } = Nexus;
 
   const $ = (id) => document.getElementById(id);
   let squadModalCb = null;
@@ -110,6 +110,16 @@
 
     $('runMissionBtn').classList.toggle('hidden', state.isExecuting);
     $('abortMissionBtn').classList.toggle('hidden', !state.isExecuting);
+
+    const sq = state.squads.find((x) => x.id === state.activeSquadId);
+    const topName = $('topSquadName');
+    if (topName) topName.textContent = sq ? util.stripDecor(sq.name) : 'NexusAI';
+    const topStatus = $('topStatusText');
+    if (topStatus) {
+      topStatus.textContent = state.isExecuting ? '运行中…'
+        : hasKey ? `${providerDisplayName()} · ${state.cumulativeTokens.toLocaleString()} tok`
+        : '待配置 API';
+    }
 
     renderTopoStatus();
   }
@@ -295,6 +305,7 @@
     renderAgentSettings();
     renderPipelineCards();
     renderLibrary();
+    if (chat) chat.renderSessionList(($('sessionSearch') || {}).value);
     lastTopoSig = '';
     renderTopoStatus();
     syncHeaderAndMetrics();
@@ -485,9 +496,10 @@
     Object.keys(views).forEach((k) => {
       if (views[k]) views[k].classList.toggle('hidden', k !== tab);
     });
-    document.querySelectorAll('.dock-btn').forEach((btn) => {
+    document.querySelectorAll('.drawer-nav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.getAttribute('data-nav') === tab);
     });
+    closeDrawer();
 
     if (tab === 'topology') {
       topology.setVisible(true);
@@ -498,6 +510,98 @@
       topology.setVisible(false);
     }
     if (tab === 'library') renderLibrary();
+  }
+
+  /* ===== Drawer & Sheet (Batch E) ===== */
+  function openDrawer() {
+    $('drawer').classList.remove('hidden');
+    $('drawerScrim').classList.remove('hidden');
+    if (chat) chat.renderSessionList(($('sessionSearch') || {}).value);
+  }
+  function closeDrawer() {
+    const d = $('drawer'); if (d) d.classList.add('hidden');
+    const sc = $('drawerScrim'); if (sc) sc.classList.add('hidden');
+  }
+  function openSheet(title, rowsHtml) {
+    $('sheetTitle').textContent = title;
+    $('sheetBody').innerHTML = rowsHtml;
+    $('sheetModal').classList.remove('hidden');
+  }
+  function closeSheet() { $('sheetModal').classList.add('hidden'); }
+  function sheetRow(action, label, sub) {
+    return `<button type="button" class="sheet-row" data-sheet="${util.escHtml(action)}">` +
+      `<span>${util.escHtml(label)}</span>` +
+      (sub ? `<span class="sheet-row-sub">${util.escHtml(sub)}</span>` : '') + `</button>`;
+  }
+  function openPlusMenu() {
+    openSheet('接入与打开',
+      sheetRow('attach', '添加附件', '文本文件内容附到任务里') +
+      sheetRow('skill', '选技能', '把技能标记插入输入框') +
+      sheetRow('model', '切换模型', `当前：${providerDisplayName()} · ${state.api.model}`) +
+      sheetRow('pip', '终端预览（画中画）', '看虚拟机执行过程') +
+      sheetRow('browser', '打开浏览器预览', '代理浏览的页面，可手动接管') +
+      sheetRow('report', '导出本轮报告', '多智能体交付汇总'));
+  }
+  function openSquadSheet() {
+    const rows = state.squads.map((sq) =>
+      sheetRow('squad:' + sq.id, util.stripDecor(sq.name),
+        `${(sq.agents || []).length} 名成员${sq.id === state.activeSquadId ? ' · 当前' : ''}`)).join('');
+    openSheet('切换编队', rows || '<div class="drawer-empty">暂无编队</div>');
+  }
+  function openSkillSheet() {
+    const rows = state.skills.map((sk) =>
+      sheetRow('skill:' + sk.name, sk.name, sk.desc || '')).join('');
+    openSheet('选技能', rows || '<div class="drawer-empty">技能库为空，去扩展库添加</div>');
+  }
+  function openModelSheet() {
+    const rows = Object.entries(CONST.PROVIDER_PRESETS).map(([key, pr]) =>
+      sheetRow('model:' + key, pr.name, pr.model)).join('');
+    openSheet('切换模型', rows);
+  }
+  async function nativeQuick(tool, args, okMsg) {
+    if (!(Nexus.native && Nexus.native.available)) {
+      showToast('本机能力不可用（需在 app 内打开）');
+      return;
+    }
+    try {
+      await Nexus.native.callTool(tool, args || {});
+      if (okMsg) showToast(okMsg);
+    } catch (e) {
+      showToast('操作失败：' + (e && e.message ? e.message : e));
+    }
+  }
+  function onSheetAction(action) {
+    closeSheet();
+    if (action === 'attach') { $('attachFileInput').click(); return; }
+    if (action === 'skill') { openSkillSheet(); return; }
+    if (action === 'model') { openModelSheet(); return; }
+    if (action === 'pip') { nativeQuick('pip_toggle', {}, '已切换终端画中画'); return; }
+    if (action === 'browser') {
+      nativeQuick('shell_exec', { command: 'minis-browser-use show', timeoutSec: 30 }, '浏览器预览已打开');
+      return;
+    }
+    if (action === 'report') {
+      $('reportModalContent').textContent = engine.buildCombinedReport($('missionTextarea').value);
+      $('reportModal').classList.remove('hidden');
+      return;
+    }
+    if (action.startsWith('squad:')) { switchSquad(action.slice(6)); return; }
+    if (action.startsWith('skill:')) {
+      const box = $('missionTextarea');
+      box.value = (box.value ? box.value + '\n' : '') + `[[SKILL:${action.slice(6)}]] `;
+      box.focus();
+      return;
+    }
+    if (action.startsWith('model:')) {
+      const pr = CONST.PROVIDER_PRESETS[action.slice(6)];
+      if (!pr) return;
+      state.api.baseUrl = pr.baseUrl;
+      state.api.model = pr.model;
+      store.saveApi();
+      syncApiFormFromState();
+      syncHeaderAndMetrics();
+      showToast(`已切换为 ${pr.name}（密钥需在设置里确认）`);
+    }
   }
 
   /* ===== Modals ===== */
@@ -598,11 +702,62 @@
   function bindEvents() {
     document.addEventListener('pointerdown', () => audio.ensureContext(), { once: true, passive: true });
 
-    $('bottomNavBar').addEventListener('click', (e) => {
-      const btn = e.target.closest('.dock-btn');
-      if (!btn) return;
-      audio.sfx.uiClick();
-      switchNavTab(btn.getAttribute('data-nav'));
+    document.querySelectorAll('.drawer-nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        audio.sfx.uiClick();
+        switchNavTab(btn.getAttribute('data-nav'));
+      });
+    });
+    $('drawerBtn').addEventListener('click', openDrawer);
+    $('drawerCloseBtn').addEventListener('click', closeDrawer);
+    $('drawerScrim').addEventListener('click', closeDrawer);
+    $('topSquadBtn').addEventListener('click', openSquadSheet);
+    $('newChatBtn').addEventListener('click', () => {
+      if (state.isExecuting) { showToast('任务执行中，先停止再新建对话'); return; }
+      if (chat) chat.newSession();
+      switchNavTab('workspace');
+      $('missionTextarea').focus();
+    });
+    $('plusBtn').addEventListener('click', openPlusMenu);
+    $('sheetCloseBtn').addEventListener('click', closeSheet);
+    $('sheetModal').addEventListener('click', (e) => {
+      if (e.target === $('sheetModal')) { closeSheet(); return; }
+      const row = e.target.closest('[data-sheet]');
+      if (row) onSheetAction(row.getAttribute('data-sheet'));
+    });
+    $('sessionSearch').addEventListener('input', (e) => {
+      if (chat) chat.renderSessionList(e.target.value);
+    });
+    $('sessionList').addEventListener('click', (e) => {
+      const del = e.target.closest('[data-del-session]');
+      if (del) { if (chat) chat.deleteSession(del.getAttribute('data-del-session')); return; }
+      const open = e.target.closest('[data-open-session]');
+      if (open && chat && chat.openSession(open.getAttribute('data-open-session'))) {
+        switchNavTab('workspace');
+      }
+    });
+    $('attachFileInput').addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || '').slice(0, 20000);
+        const box = $('missionTextarea');
+        box.value = (box.value ? box.value + '\n' : '') +
+          `【附件：${file.name}】\n${text}\n【/附件】\n`;
+        box.focus();
+        showToast(`已附加 ${file.name}`);
+      };
+      reader.onerror = () => showToast('附件读取失败');
+      reader.readAsText(file);
+    });
+    // Track user-typed composer text: injected/scheduled tasks set the value
+    // programmatically (no input event) and must NOT inherit resume context.
+    $('missionTextarea').addEventListener('input', (e) => {
+      e.target.dataset.userTyped = e.target.value;
+      e.target.style.height = 'auto';
+      e.target.style.height = Math.min(e.target.scrollHeight, 120) + 'px';
     });
 
     $('wsStatusPill').addEventListener('click', () => {
@@ -637,10 +792,16 @@
         showToast('正在进行单节点追问，请稍候完成后再启动全局协同');
         return;
       }
-      engine.startPipeline({
-        taskText: $('missionTextarea').value,
+      const box = $('missionTextarea');
+      const rawTask = box.value;
+      const userTyped = box.dataset.userTyped === rawTask;
+      const prefix = (userTyped && chat) ? chat.contextPrefix() : '';
+      if (chat && rawTask.trim() && !state.isExecuting) chat.beginTurn(rawTask.trim());
+      const runPromise = engine.startPipeline({
+        taskText: prefix + rawTask,
         hooks: {
           onUpdate: (ag) => {
+            if (chat && ag) chat.updateAgent(ag);
             if (ag && ag.status === 'running' && ag.output) {
               updateStreamingAgentInPlace(ag);
             } else {
@@ -659,6 +820,9 @@
           }
         }
       });
+      if (runPromise && runPromise.then) {
+        runPromise.then(() => { if (chat) chat.finishTurn(); });
+      }
     });
 
     $('abortMissionBtn').addEventListener('click', () => {
@@ -1163,7 +1327,7 @@
       showToast('已导出 claw.report.v1 JSON');
     });
 
-    const modalIds = ['agentInspectorModal', 'reportModal', 'squadModal', 'newAgentModal'];
+    const modalIds = ['agentInspectorModal', 'reportModal', 'squadModal', 'newAgentModal', 'sheetModal'];
     modalIds.forEach((id) => {
       const modal = $(id);
       if (!modal) return;
@@ -1202,8 +1366,9 @@
     syncHeaderAndMetrics();
 
     topology.init(openAgentModal);
+    if (chat) chat.init({ onSwitchSquad: switchSquad, onToast: showToast });
     bindEvents();
-    switchNavTab('topology');
+    switchNavTab('workspace');
 
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {

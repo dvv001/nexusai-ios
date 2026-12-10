@@ -73,9 +73,41 @@ enum SandboxError: LocalizedError {
     }
 }
 
+/// Execution event for observers (Batch D PiP terminal preview).
+/// The executor is batch — output only exists when a command finishes —
+/// so `started` carries no output and `finished` carries stream tails.
+struct SandboxEvent {
+    enum Kind { case started, finished }
+    let kind: Kind
+    let command: String
+    let exitCode: Int?
+    let stdoutTail: String
+    let stderrTail: String
+    let durationMs: Int?
+}
+
 final class ISHSandbox {
 
     static let shared = ISHSandbox()
+
+    /// Event observers, called on the sandbox serial queue (hop to main
+    /// for UI). Registration is append-only; observers live for the
+    /// process lifetime (PiP preview registers once).
+    private var eventObservers: [(SandboxEvent) -> Void] = []
+    private let observerLock = NSLock()
+
+    func addEventObserver(_ observer: @escaping (SandboxEvent) -> Void) {
+        observerLock.lock()
+        eventObservers.append(observer)
+        observerLock.unlock()
+    }
+
+    private func emit(_ event: SandboxEvent) {
+        observerLock.lock()
+        let observers = eventObservers
+        observerLock.unlock()
+        observers.forEach { $0(event) }
+    }
 
     /// Per-stream byte cap handed to the bridge. Anything beyond this is
     /// discarded by the bridge (tail dropped) and flagged as truncated.
@@ -129,6 +161,9 @@ final class ISHSandbox {
             }
 
             let clampedTimeout = min(max(timeout, 1), 300)
+            emit(SandboxEvent(kind: .started, command: command,
+                              exitCode: nil, stdoutTail: "",
+                              stderrTail: "", durationMs: nil))
             let raw = ISHKernelBridge.shared().executeCommand(
                 command,
                 timeout: clampedTimeout,
@@ -159,6 +194,11 @@ final class ISHSandbox {
                 durationMs: Int(raw.durationMs),
                 truncated: raw.stdoutTruncated || raw.stderrTruncated
                     || stdout.truncated || stderr.truncated)
+            emit(SandboxEvent(kind: .finished, command: command,
+                              exitCode: result.exitCode,
+                              stdoutTail: String(result.stdout.suffix(2000)),
+                              stderrTail: String(result.stderr.suffix(1000)),
+                              durationMs: result.durationMs))
             completion(.success(result))
         }
     }

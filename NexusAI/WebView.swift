@@ -102,6 +102,14 @@ struct WebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             isLoading = false
             loadError = nil
+            // Batch D: external prompts (Shortcuts / share sheet / URL
+            // scheme / scheduled tasks) inject through ISHInbox. The
+            // evaluator is (re)registered on every finished load so a
+            // reload never leaves the inbox pointing at a dead page;
+            // registration flushes anything queued while loading.
+            ISHInbox.shared.registerWebEvaluator { [weak webView] js in
+                webView?.evaluateJavaScript(js, completionHandler: nil)
+            }
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

@@ -65,6 +65,28 @@ NS_ASSUME_NONNULL_BEGIN
                            timeout:(NSTimeInterval)timeout
                          outputCap:(NSUInteger)outputCap;
 
+// MARK: - Workspace bind mounts (Batch A group 3)
+//
+// At boot, host Documents/workspace is bind-mounted into the guest at
+// /var/nexus and /root/workspace, and a user-picked external folder
+// (security-scoped bookmark in UserDefaults key
+// "nexus.externalFolderBookmark") at /var/external. Bind mounts are
+// established during boot only: changing the external folder while the
+// kernel is already booted takes effect at the NEXT boot (next app
+// launch), which setExternalFolderBookmarkData: reports honestly.
+
+/// Store (or clear, with nil) the security-scoped bookmark for the
+/// external folder. Returns YES if the change only takes effect at the
+/// next boot because the kernel is already booted; NO if the kernel has
+/// not booted yet and the next boot in this process will pick it up.
++ (BOOL)setExternalFolderBookmarkData:(NSData * _Nullable)data;
+
+/// YES if /var/external was successfully bind-mounted at boot.
++ (BOOL)workspaceExternalMounted;
+
+/// Host path of the mounted external folder, or nil if not mounted.
++ (NSString * _Nullable)workspaceExternalPath;
+
 @end
 
 NS_ASSUME_NONNULL_END

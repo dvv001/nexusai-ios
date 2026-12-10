@@ -17,50 +17,88 @@
 </head>
 <body>
   <div id="appRootShell" class="app-shell">
-    <!-- ===== Main Workspace Views ===== -->
-    <main class="app-main">
-      <!-- Tab 1: 工作台 -->
-      <section id="tabViewWorkspace" class="tab-section hidden">
-        <h1 class="screen-title">工作台</h1>
+    <!-- ===== Top Bar (Batch E): drawer / squad switch / new chat ===== -->
+    <header id="topBar" class="top-bar">
+      <button id="drawerBtn" type="button" class="top-icon-btn" aria-label="打开菜单">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+      </button>
+      <button id="topSquadBtn" type="button" class="top-squad-btn">
+        <span id="topSquadName" class="truncate">NexusAI</span>
+        <span class="top-squad-chev">▾</span>
+      </button>
+      <span id="topStatusText" class="top-status truncate"></span>
+      <button id="newChatBtn" type="button" class="top-icon-btn" aria-label="新建对话">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </header>
 
-        <button id="wsStatusPill" type="button" class="status-pill-row" aria-label="模型 API 状态">
-          <span id="wsStatusDot" class="dot dot-warn"></span>
-          <span id="wsStatusText" class="status-pill-text truncate">待配置模型 API</span>
-          <span id="wsStatusTokens" class="status-pill-tokens">0 tok</span>
+    <!-- ===== Drawer (Batch E): sessions + everything tucked away ===== -->
+    <div id="drawerScrim" class="drawer-scrim hidden"></div>
+    <aside id="drawer" class="drawer hidden" aria-label="菜单">
+      <div class="drawer-head">
+        <span class="drawer-title">NexusAI</span>
+        <button id="drawerCloseBtn" type="button" class="top-icon-btn" aria-label="关闭菜单">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg>
         </button>
+      </div>
+      <button id="wsStatusPill" type="button" class="status-pill-row" aria-label="模型 API 状态">
+        <span id="wsStatusDot" class="dot dot-warn"></span>
+        <span id="wsStatusText" class="status-pill-text truncate">待配置模型 API</span>
+        <span id="wsStatusTokens" class="status-pill-tokens">0 tok</span>
+      </button>
+      <div class="drawer-caption">对话</div>
+      <input id="sessionSearch" type="search" class="drawer-search" placeholder="搜索对话">
+      <div id="sessionList" class="session-list"></div>
+      <div class="drawer-caption">切换编队</div>
+      <div id="wsSquadChips" class="chips-row"></div>
+      <div class="drawer-caption">功能</div>
+      <nav class="drawer-nav" aria-label="主导航">
+        <button type="button" data-nav="workspace" class="drawer-nav-btn">聊天</button>
+        <button type="button" data-nav="topology" class="drawer-nav-btn">全息拓扑</button>
+        <button type="button" data-nav="agents" class="drawer-nav-btn">编队管理</button>
+        <button type="button" data-nav="library" class="drawer-nav-btn">扩展库（技能 / MCP / 指令 / 备份）</button>
+        <button type="button" data-nav="settings" class="drawer-nav-btn">模型与 API 设置</button>
+      </nav>
+    </aside>
 
-        <div class="section-caption">选择编队</div>
-        <div id="wsSquadChips" class="chips-row"></div>
+    <!-- ===== Main Views ===== -->
+    <main class="app-main">
+      <!-- Home: 聊天 (Batch E chat-first; missionTextarea/runMissionBtn ids
+           preserved for the __nexusInjectTask contract) -->
+      <section id="tabViewWorkspace" class="chat-section hidden">
+        <div id="chatStream" class="chat-stream" aria-live="polite"></div>
 
-        <div class="card task-card">
-          <textarea id="missionTextarea" rows="3" class="task-textarea no-resize safe-wrap" placeholder="输入任务，交给编队执行..."></textarea>
-          <div class="task-actions">
-            <button id="abortMissionBtn" type="button" class="btn btn-danger-soft btn-sm hidden">停止</button>
-            <button id="runMissionBtn" type="button" class="btn btn-primary btn-send">发送</button>
-          </div>
-        </div>
-
-        <div class="section-head">
-          <h2 class="section-title">运行日志</h2>
-          <div class="section-links">
-            <button id="showReportModalBtn" type="button" class="text-btn">导出报告</button>
-            <button id="toggleAllLogsBtn" type="button" class="text-btn">查看全部</button>
-          </div>
-        </div>
-        <p id="wsRunStats" class="section-meta"></p>
-        <div id="pipelineAgentCards" class="grouped-card"></div>
-
-        <div id="allLogsWrap" class="hidden">
+        <details id="runDetails" class="run-details">
+          <summary>运行详情 · 节点 / 日志 / 报告</summary>
           <div class="section-head">
-            <h2 class="section-title">调度日志</h2>
-            <button id="clearLogBtn" type="button" class="text-btn">清空</button>
-          </div>
-          <div class="card log-card">
-            <div id="busLogBox" class="log-box safe-wrap">
-              <div class="log-empty">全自动内核待命中。派发任意任务后将自动执行路由、Trident 压缩与 API 推理...</div>
+            <h2 class="section-title">运行日志</h2>
+            <div class="section-links">
+              <button id="showReportModalBtn" type="button" class="text-btn">导出报告</button>
+              <button id="toggleAllLogsBtn" type="button" class="text-btn">查看全部</button>
             </div>
           </div>
+          <p id="wsRunStats" class="section-meta"></p>
+          <div id="pipelineAgentCards" class="grouped-card"></div>
+          <div id="allLogsWrap" class="hidden">
+            <div class="section-head">
+              <h2 class="section-title">调度日志</h2>
+              <button id="clearLogBtn" type="button" class="text-btn">清空</button>
+            </div>
+            <div class="card log-card">
+              <div id="busLogBox" class="log-box safe-wrap">
+                <div class="log-empty">全自动内核待命中。派发任意任务后将自动执行路由、Trident 压缩与 API 推理...</div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div class="composer">
+          <button id="plusBtn" type="button" class="composer-plus" aria-label="接入与打开">+</button>
+          <textarea id="missionTextarea" rows="1" class="composer-input no-resize safe-wrap" placeholder="输入任务，交给编队执行..."></textarea>
+          <button id="abortMissionBtn" type="button" class="btn btn-danger-soft btn-sm hidden">停止</button>
+          <button id="runMissionBtn" type="button" class="btn btn-primary btn-send">发送</button>
         </div>
+        <input id="attachFileInput" type="file" class="hidden" accept=".txt,.md,.json,.csv,.log,.js,.py,.html,.xml,text/*">
       </section>
 
       <!-- Tab 2: 全息拓扑 -->
@@ -283,29 +321,6 @@
       </section>
     </main>
 
-    <!-- ===== Bottom Navigation Dock (line icons) ===== -->
-    <nav id="bottomNavBar" class="ios-dock" aria-label="主导航">
-      <button type="button" data-nav="workspace" class="dock-btn">
-        <span class="dock-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/></svg></span>
-        <span class="dock-label">工作台</span>
-      </button>
-      <button type="button" data-nav="topology" class="dock-btn active">
-        <span class="dock-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.4" fill="currentColor" stroke="none"/></svg></span>
-        <span class="dock-label">拓扑</span>
-      </button>
-      <button type="button" data-nav="agents" class="dock-btn">
-        <span class="dock-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="12" r="5.5"/><circle cx="16.5" cy="12" r="5.5"/></svg></span>
-        <span class="dock-label">编队</span>
-      </button>
-      <button type="button" data-nav="settings" class="dock-btn">
-        <span class="dock-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17.5 7H20M4 12h2.5M10.5 12H20M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2.2"/><circle cx="8.5" cy="12" r="2.2"/><circle cx="17" cy="17" r="2.2"/></svg></span>
-        <span class="dock-label">设置</span>
-      </button>
-      <button type="button" data-nav="library" class="dock-btn">
-        <span class="dock-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg></span>
-        <span class="dock-label">扩展库</span>
-      </button>
-    </nav>
   </div>
 
   <!-- ===== Modal: Agent Inspector & Direct Chat ===== -->
@@ -389,6 +404,18 @@
     </div>
   </div>
 
+
+  <!-- ===== Sheet: plus menu / pickers (Batch E) ===== -->
+  <div id="sheetModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-sheet sheet-sheet">
+      <div class="modal-header">
+        <h3 id="sheetTitle" class="panel-title truncate flex-1"></h3>
+        <button id="sheetCloseBtn" type="button" class="btn btn-muted btn-xs" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+      </div>
+      <div id="sheetBody" class="sheet-body"></div>
+    </div>
+  </div>
+
   <!-- ===== Floating Toast ===== -->
   <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite">
     <span id="toastText">已保存</span>
@@ -401,6 +428,7 @@
   <script src="js/native.js"></script>
   <script src="js/engine.js"></script>
   <script src="js/topology.js"></script>
+  <script src="js/chat.js"></script>
   <script src="js/ui.js"></script>
 </body>
 </html>

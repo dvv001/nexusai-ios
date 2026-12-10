@@ -17,6 +17,11 @@ targets:
           - WebApp/**
       - path: NexusAI/WebApp
         type: folder
+      # Batch D: share-handoff model compiled into BOTH app and share
+      # extension (Minis pattern: shared file listed in two targets, no
+      # shared framework). Explicit single-file path so the NexusAI/
+      # group source never sweeps ShareExtension/ in.
+      - path: Shared/ShareHandoff.swift
       # iSH runtime payloads (phase 1). vendor/ is populated in CI by
       # .github/workflows/build.yml (staged from the pinned OpenMinis
       # checkout / shared deps cache); it is not committed to the repo.
@@ -34,6 +39,50 @@ targets:
       - path: vendor/ish/resources/RootfsPatch.bundle
         type: folder
         buildPhase: resources
+    # Batch B native deps, staged in CI (never committed):
+    # vendor/ffmpeg/frameworks/*.xcframework — FFmpeg 6.1.2 LGPL dynamic
+    # frameworks built by pinned OpenMinis deps/build_lame.sh +
+    # build_ffmpeg.sh; embedded + code-signed on copy (LGPL relinking
+    # shape, Minis parity). vendor/rclone/Rclone.xcframework — static
+    # c-archive (rclone+tsnet+nethub, one Go runtime), link-only.
+    dependencies:
+      - framework: vendor/ffmpeg/frameworks/FFmpeg.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/ffmpeg/frameworks/libavcodec.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/ffmpeg/frameworks/libavformat.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/ffmpeg/frameworks/libavutil.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/ffmpeg/frameworks/libavfilter.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/ffmpeg/frameworks/libswresample.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/ffmpeg/frameworks/libswscale.xcframework
+        embed: true
+        codeSign: true
+      - framework: vendor/rclone/Rclone.xcframework
+        embed: false
+      # Batch D: share extension, embedded into PlugIns/. AltStore
+      # re-signs it under the free Apple ID (costs one App ID; user
+      # must choose "keep extension" at install or share sheet loses
+      # NexusAI — pasteboard/URL fallback then still works manually).
+      - target: NexusAIShare
+        embed: true
+    # Batch D: ONE app group (AltStore auto-provisions it under a free
+    # Apple ID; >3 groups break its signing). This is the only
+    # entitlement added — HealthKit/HomeKit/NFC/WeatherKit stay out.
+    entitlements:
+      path: NexusAI/NexusAI.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.nexusai
     info:
       path: NexusAI/Info.plist
       properties:
@@ -47,8 +96,39 @@ targets:
         # entitlement needed (unlike WeatherKit, which a free sideload
         # profile cannot carry — see ISHWeatherCommand.swift header).
         NSLocationWhenInUseUsageDescription: "NexusAI 需要使用你的位置，以便智能体通过 apple-weather 查询你所在地的天气。不授权也可以用地名查天气。"
+        # Batch A native offload commands: one usage string per
+        # permission-gated framework. HealthKit/HomeKit/NFC additionally
+        # need paid-account capability entitlements a free sideload
+        # profile cannot carry — deliberately NO entitlements are added
+        # here (they would break free signing); those commands compile
+        # and degrade with honest unavailable errors. See README-CHANGES.
+        NSContactsUsageDescription: "NexusAI 需要访问通讯录，以便智能体通过 apple-contacts 查找联系人。"
+        NSMicrophoneUsageDescription: "NexusAI 需要使用麦克风，以便智能体通过 apple-listen 把语音转成文字。"
+        NSSpeechRecognitionUsageDescription: "NexusAI 需要语音识别权限，以便智能体通过 apple-listen 把语音转成文字。"
+        NSPhotoLibraryUsageDescription: "NexusAI 需要访问照片，以便智能体通过 apple-photos 查看和导出照片。"
+        NSAppleMusicUsageDescription: "NexusAI 需要访问媒体库，以便智能体通过 apple-music 查看和控制播放。"
+        NSBluetoothAlwaysUsageDescription: "NexusAI 需要蓝牙权限，以便智能体通过 apple-bluetooth 查看蓝牙状态和附近设备。"
+        NSHealthShareUsageDescription: "NexusAI 需要读取健康数据（步数、睡眠、心率），以便智能体通过 apple-health 汇报。需要付费开发者账号的 HealthKit 能力，免费侧载可能不可用。"
+        NSHomeKitUsageDescription: "NexusAI 需要访问家庭配件，以便智能体通过 apple-home 查看和控制智能家居。需要付费开发者账号的 HomeKit 能力，免费侧载可能不可用。"
+        NFCReaderUsageDescription: "NexusAI 需要使用 NFC 读取标签，以便智能体通过 apple-nfc 读取内容。需要付费开发者账号的 NFC 能力，免费侧载可能不可用。"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        # Batch D system integration:
+        # - nexusai:// URL scheme (prompt/shell/share deep links)
+        # - audio background mode: required for PiP terminal preview
+        #   continuation; fetch: BGAppRefreshTask for scheduled tasks.
+        #   Both are Info.plist declarations, no entitlement, free
+        #   signing carries them.
+        # - BGTaskScheduler identifier must match ISHScheduler.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.example.nexusai
+            CFBundleURLSchemes:
+              - nexusai
+        UIBackgroundModes:
+          - audio
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.example.nexusai.refresh
         UIStatusBarStyle: UIStatusBarStyleDarkContent
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -61,8 +141,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "1.3"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "14"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -74,11 +154,64 @@ targets:
         # simulator slice of these libs.
         GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", "ISH_INTERNAL=1", "GUEST_ARM64=1"]
         LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/libs"]
-        HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/include", "$(SRCROOT)/vendor/ish/include/ish"]
+        HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/include", "$(SRCROOT)/vendor/ish/include/ish", "$(SRCROOT)/vendor/ffmpeg/frameworks/FFmpeg.framework/Headers"]
+        FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ffmpeg/frameworks", "$(SRCROOT)/vendor/rclone"]
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
         # Link order emu -> ish -> fakefs mirrors the Minis pbxproj.
         # Only libish_aot.a is force-loaded (AOT self-registration; it is
         # a stub when no AOT images are present). sqlite3 backs fakefs's
         # meta.db; resolv + SystemConfiguration serve guest DNS.
         # CoreLocation: phase 2 apple-weather (explicit; Swift autolink
         # would also find it, but deterministic beats implicit here).
-        OTHER_LDFLAGS: ["$(inherited)", "-lish_emu", "-lish", "-lfakefs", "-force_load", "$(SRCROOT)/vendor/ish/libs/libish_aot.a", "-lsqlite3", "-lresolv", "-framework", "SystemConfiguration", "-framework", "CoreLocation"]
+        # Batch A frameworks linked explicitly (Swift autolink would find
+        # most, deterministic beats implicit): EventKit/Contacts (calendar,
+        # reminders, contacts), AVFoundation/Speech (speak/listen), Vision,
+        # Photos, MapKit, MediaPlayer, CoreBluetooth, HealthKit, HomeKit,
+        # CoreNFC, UserNotifications (alarm), UIKit (clipboard/picker).
+        # Batch B: Security (Keychain for drive/proxy credentials).
+        # Batch C: WebKit (local multi-tab browser, minis-browser-use).
+        # No entitlement/usage string: WKWebView needs neither.
+        # Batch D: AVKit (PiP), BackgroundTasks (scheduled refresh),
+        # AppIntents (Shortcuts).
+        # FFmpeg system frameworks (VideoToolbox etc.) link transitively
+        # via the umbrella dylib; Rclone.xcframework is static.
+        OTHER_LDFLAGS: ["$(inherited)", "-lish_emu", "-lish", "-lfakefs", "-force_load", "$(SRCROOT)/vendor/ish/libs/libish_aot.a", "-lsqlite3", "-lresolv", "-framework", "SystemConfiguration", "-framework", "CoreLocation", "-framework", "EventKit", "-framework", "Contacts", "-framework", "AVFoundation", "-framework", "Speech", "-framework", "Vision", "-framework", "Photos", "-framework", "MapKit", "-framework", "MediaPlayer", "-framework", "CoreBluetooth", "-framework", "HealthKit", "-framework", "HomeKit", "-framework", "CoreNFC", "-framework", "UserNotifications", "-framework", "UIKit", "-framework", "Security", "-framework", "WebKit", "-framework", "AVKit", "-framework", "BackgroundTasks", "-framework", "AppIntents"]
+  # Batch D share extension. Activation: text / 1 web URL / 1 image /
+  # 1 file (handler takes first attachment; counts match honestly,
+  # Minis allows 10/5 — widen only with multi-attachment handling). Principal class is programmatic UI,
+  # no storyboard. Same app group entitlement as the app; AltStore
+  # provisions it under the free Apple ID at re-sign time.
+  NexusAIShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+      - path: Shared/ShareHandoff.swift
+    entitlements:
+      path: ShareExtension/NexusAIShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.nexusai
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: NexusAI
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
+        TARGETED_DEVICE_FAMILY: "1"
+        MARKETING_VERSION: "2.0"
+        CURRENT_PROJECT_VERSION: "14"
+        CLANG_ENABLE_OBJC_ARC: "YES"
+        SKIP_INSTALL: "YES"
