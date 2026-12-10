@@ -202,7 +202,7 @@ jobs:
             -derivedDataPath build/DD build > build/xcodebuild.log 2>&1
           rc=$?
           tail -n 50 build/xcodebuild.log
-          if [ $rc -ne 0 ]; then grep -E "error:|note:|Undefined symbols" build/xcodebuild.log | head -n 60 | while IFS= read -r l; do echo "::error::$l"; done; fi
+          if [ $rc -ne 0 ]; then grep -E "error:|Undefined symbols|referenced from" build/xcodebuild.log | head -n 60 | while IFS= read -r l; do echo "::error::$l"; done; grep -A 40 "Undefined symbols" build/xcodebuild.log | head -n 45 | while IFS= read -r l; do echo "::error::SYM $l"; done; fi
           exit $rc
       - name: Package IPA
         run: |
