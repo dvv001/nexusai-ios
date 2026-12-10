@@ -221,24 +221,25 @@ enum ISHOffload {
     /// timeout; the box keeps state consistent either way. Callers must
     /// retain any delegate/manager objects until the callback fires or
     /// the deadline passes (keep a static "last waiter" if needed).
+    private final class AwaitBox<T> {
+        let semaphore = DispatchSemaphore(value: 0)
+        var value: T?
+        var finished = false
+        let lock = NSLock()
+        func complete(_ v: T) {
+            lock.lock()
+            if !finished {
+                finished = true
+                value = v
+                semaphore.signal()
+            }
+            lock.unlock()
+        }
+    }
+
     static func awaitValue<T>(deadline: Date,
                               _ start: (@escaping (T) -> Void) -> Void) -> T? {
-        final class Box {
-            let semaphore = DispatchSemaphore(value: 0)
-            var value: T?
-            var finished = false
-            let lock = NSLock()
-            func complete(_ v: T) {
-                lock.lock()
-                if !finished {
-                    finished = true
-                    value = v
-                    semaphore.signal()
-                }
-                lock.unlock()
-            }
-        }
-        let box = Box()
+        let box = AwaitBox<T>()
         start { box.complete($0) }
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 { return nil }

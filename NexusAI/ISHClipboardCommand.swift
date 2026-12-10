@@ -113,7 +113,7 @@ import UIKit
                 "has_image": hasImage,
                 "has_url": hasURL,
                 "change_count": board.changeCount,
-                "types": board.pasteboardTypes,
+                "types": board.types,
             ]
             if let text {
                 data["text"] = text

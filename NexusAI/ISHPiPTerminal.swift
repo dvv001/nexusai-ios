@@ -635,6 +635,14 @@ extension ISHPiPTerminal: AVPictureInPictureSampleBufferPlaybackDelegate {
               playing ? "true" : "false")
         renderFrame()
     }
+
+    func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        skipByInterval skipInterval: CMTime,
+        completion completionHandler: @escaping () -> Void
+    ) {
+        completionHandler()
+    }
 }
 
 // MARK: - AVPictureInPictureControllerDelegate
