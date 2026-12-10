@@ -797,6 +797,11 @@
       const userTyped = box.dataset.userTyped === rawTask;
       const prefix = (userTyped && chat) ? chat.contextPrefix() : '';
       if (chat && rawTask.trim() && !state.isExecuting) chat.beginTurn(rawTask.trim());
+      if (rawTask.trim() && !state.isExecuting) {
+        box.value = '';
+        box.dataset.userTyped = '';
+        box.style.height = 'auto';
+      }
       const runPromise = engine.startPipeline({
         taskText: prefix + rawTask,
         hooks: {
