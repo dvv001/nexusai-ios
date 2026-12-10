@@ -83,7 +83,7 @@
       // model; inputSchema is never shown. The description must carry the
       // calling convention and a concrete example within 120 chars.
       name: 'shell_exec', api: 'shell', action: 'exec',
-      description: 'Alpine Linux 沙盒串行执行shell命令，apk装包持久保留，默认超时60秒。例[[MCP:本机能力:shell_exec:{"command":"uname -a"}]]返回stdout/stderr/exitCode',
+      description: 'Alpine沙盒串行执行shell命令，apk装包持久，超时60秒；查天气用apple-weather。例[[MCP:本机能力:shell_exec:{"command":"apple-weather"}]]，返回stdout',
       inputSchema: {
         type: 'object',
         properties: {

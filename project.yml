@@ -43,6 +43,10 @@ targets:
         NSRemindersUsageDescription: "NexusAI 需要访问提醒事项，以便编队查看和创建提醒。"
         NSCalendarsFullAccessUsageDescription: "NexusAI 需要访问日历，以便编队读取和安排你的日程。"
         NSRemindersFullAccessUsageDescription: "NexusAI 需要访问提醒事项，以便编队查看和创建提醒。"
+        # Phase 2 apple-weather: CoreLocation when-in-use only. No
+        # entitlement needed (unlike WeatherKit, which a free sideload
+        # profile cannot carry — see ISHWeatherCommand.swift header).
+        NSLocationWhenInUseUsageDescription: "NexusAI 需要使用你的位置，以便智能体通过 apple-weather 查询你所在地的天气。不授权也可以用地名查天气。"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UIStatusBarStyle: UIStatusBarStyleDarkContent
@@ -57,8 +61,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "12"
+        MARKETING_VERSION: "1.3"
+        CURRENT_PROJECT_VERSION: "13"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -75,4 +79,6 @@ targets:
         # Only libish_aot.a is force-loaded (AOT self-registration; it is
         # a stub when no AOT images are present). sqlite3 backs fakefs's
         # meta.db; resolv + SystemConfiguration serve guest DNS.
-        OTHER_LDFLAGS: ["$(inherited)", "-lish_emu", "-lish", "-lfakefs", "-force_load", "$(SRCROOT)/vendor/ish/libs/libish_aot.a", "-lsqlite3", "-lresolv", "-framework", "SystemConfiguration"]
+        # CoreLocation: phase 2 apple-weather (explicit; Swift autolink
+        # would also find it, but deterministic beats implicit here).
+        OTHER_LDFLAGS: ["$(inherited)", "-lish_emu", "-lish", "-lfakefs", "-force_load", "$(SRCROOT)/vendor/ish/libs/libish_aot.a", "-lsqlite3", "-lresolv", "-framework", "SystemConfiguration", "-framework", "CoreLocation"]

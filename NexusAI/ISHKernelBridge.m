@@ -15,7 +15,8 @@
 //              on <rootfs>/data -> become_first_process (calling thread
 //              becomes guest PID 1) -> /dev nodes -> RootfsPatch overlay ->
 //              proc/devpts -> DNS bind mount -> exit_hook -> console TTY
-//              -> create_stdio -> (phase 2: native offload registration)
+//              -> create_stdio -> native offload registration (phase 2:
+//              apple-weather; see nexus_register_offload_commands)
 //   execute:   become_new_init_child -> adhoc pipe fds in files[0..2] ->
 //              do_execve("/bin/sh") with the command as a stdin script ->
 //              register context -> reader/writer threads -> task_start ->
@@ -63,6 +64,11 @@
 #include "ish/fs/dev.h"        // dev_make
 #include "ish/fs/devices.h"    // MEM_MAJOR, TTY_CONSOLE_MAJOR, minors
 #include "ish/fs/path.h"       // AT_PWD
+#include "ish/kernel/native_offload.h" // native_offload_add_handler (phase 2)
+
+// Swift side of the phase-2 offload commands (ISHWeatherCommand.swift).
+// Generated header name follows the module/product name (NexusAI).
+#import "NexusAI-Swift.h"
 
 // Engine symbols with no header declaration (verified in source):
 // fs/sock.c — prefix for guest AF_UNIX socket host paths.
@@ -87,6 +93,74 @@ int do_wait(int idtype, pid_t_ id, struct siginfo_ *info,
 
 @implementation ISHShellResult
 @end
+
+#pragma mark - Native offload commands (phase 2)
+
+// Handler contract (kernel/native_offload.h): runs synchronously on the
+// guest task's own thread, argv absolute paths already translated to host
+// paths, stdout/stderr are host pipe write-ends (text only — the engine's
+// forwarding threads rewrite lone \r to \n), stdin_fd may be -1, return
+// value becomes the guest exit code. A handler cannot be killed by guest
+// signals, so every wait inside the Swift implementation is bounded
+// (25 s total deadline in ISHWeatherCommand).
+//
+// Registration is one-shot and the registry does not deduplicate (max 32,
+// first match wins), so this must run exactly once, at boot step 7 after
+// mounts (the guest stub is written through the VFS) and before any guest
+// command executes. Boot itself is once-per-process, which guarantees it.
+
+// Create the empty executable stub so shell PATH lookup finds the command.
+// Content is never executed: execve is intercepted before the file opens.
+static void nexus_ensure_guest_stub(const char *guest_path) {
+    char parent[256];
+    strncpy(parent, guest_path, sizeof(parent) - 1);
+    parent[sizeof(parent) - 1] = '\0';
+    for (char *p = parent + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            generic_mkdirat(AT_PWD, parent, 0755); // EEXIST is fine
+            *p = '/';
+        }
+    }
+    struct fd *fd = generic_open(guest_path, O_CREAT_ | O_WRONLY_, 0755);
+    if (fd && !IS_ERR(fd)) {
+        fd_close(fd);
+    } else {
+        NSLog(@"[ISH] guest stub %s failed: %ld", guest_path,
+              fd ? (long)PTR_ERR(fd) : -1L);
+    }
+}
+
+static int nexus_weather_handler(int argc, char **argv,
+                                 int stdin_fd, int stdout_fd, int stderr_fd) {
+    (void)stdin_fd; // apple-weather never reads stdin
+    @autoreleasepool {
+        NSMutableArray<NSString *> *arguments =
+            [NSMutableArray arrayWithCapacity:argc > 0 ? argc - 1 : 0];
+        for (int i = 1; i < argc; i++) {
+            // argv is freed by the engine after we return; copy to NSString.
+            NSString *arg = argv[i] ? [NSString stringWithUTF8String:argv[i]]
+                                    : nil;
+            [arguments addObject:arg ?: @""];
+        }
+        return [ISHWeatherCommand runWithArguments:arguments
+                                          stdoutFd:stdout_fd
+                                          stderrFd:stderr_fd];
+    }
+}
+
+static void nexus_register_offload_commands(void) {
+    int err = native_offload_add_handler("apple-weather",
+                                         nexus_weather_handler);
+    if (err == 0) {
+        nexus_ensure_guest_stub("/usr/local/bin/apple-weather");
+        NSLog(@"[ISH] apple-weather offload handler registered");
+    } else {
+        NSLog(@"[ISH] apple-weather registration failed (err=%d)", err);
+    }
+    // Later phase-2 commands register here, one line each. Registry cap
+    // is 32 and entries cannot be removed; keep count in mind.
+}
 
 #pragma mark - Execution context
 
@@ -691,10 +765,10 @@ static char *nexus_flatten_strings(NSArray<NSString *> *strings) {
     err = create_stdio("/dev/console", TTY_CONSOLE_MAJOR, 1);
     if (err < 0) NSLog(@"[ISH] create_stdio failed (non-fatal): %d", err);
 
-    // 7. Phase 2 registration point: native offload handlers
-    // (native_offload_add_handler, max 32, one-shot, needs guest stub
-    // files written through the VFS) register here, after mounts and
-    // before booted=YES. Phase 1 registers none.
+    // 7. Native offload handlers (phase 2): register once, after mounts
+    // (guest stubs are written through the VFS) and before booted=YES.
+    // Registry is one-shot/no-dedup (max 32); boot runs once per process.
+    nexus_register_offload_commands();
 
     self.booted = YES;
     NSLog(@"[ISH] kernel booted, rootfs=%@", rootPath);
