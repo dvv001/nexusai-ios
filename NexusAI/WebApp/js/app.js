@@ -304,7 +304,7 @@
     $('drawerScrim').classList.add('hidden');
     $('drawer').classList.add('hidden');
   }
-  $('drawerBtn').addEventListener('click', openDrawer);
+  $('backBtn').addEventListener('click', showHome);
   $('drawerScrim').addEventListener('click', closeDrawer);
   $('newChatBtn').addEventListener('click', () => {
     currentId = null;
@@ -493,6 +493,7 @@
     }
     const text = box.value.trim();
     if (!text) return;
+    $('homePage').classList.add('hidden');
     box.value = '';
     const session = ensureSession(text);
     $('sessionTitle').textContent = session.title;
@@ -549,10 +550,244 @@
     }
   });
 
+
+  /* ===== Home: session list (Minis-style) ===== */
+  const HOME_COLORS = [
+    ['#dff5e3', '#1f9d4d'], ['#e8e8ea', '#6e6e73'], ['#f7ead9', '#b07a3f'],
+    ['#e2ecfd', '#2f6fd6'], ['#fde6e6', '#d64545'], ['#efe6fb', '#7d4fc9']
+  ];
+  function sessionSummary(s) {
+    for (let i = s.messages.length - 1; i >= 0; i--) {
+      const m = s.messages[i];
+      if ((m.role === 'assistant' || m.role === 'user') && m.content) {
+        return String(m.content).replace(/[#*>`\-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+      }
+    }
+    return '暂无消息';
+  }
+  function relTime(ts) {
+    const now = new Date(); const d = new Date(ts);
+    const mins = Math.floor((now - d) / 60000);
+    if (mins < 1) return '刚刚';
+    if (mins < 60) return mins + ' 分钟前';
+    const sameDay = d.toDateString() === now.toDateString();
+    if (sameDay) return Math.floor(mins / 60) + ' 小时前';
+    const y = new Date(now); y.setDate(now.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return '昨天';
+    if (now - d < 7 * 86400000) return '星期' + '日一二三四五六'[d.getDay()];
+    return d.getDate() + '/' + (d.getMonth() + 1);
+  }
+  function groupOf(ts) {
+    const now = new Date(); const d = new Date(ts);
+    if (d.toDateString() === now.toDateString()) return '今天';
+    const monday = new Date(now); monday.setHours(0, 0, 0, 0);
+    monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+    if (d >= monday) return '本周';
+    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) return '本月';
+    return '更早';
+  }
+  function renderHome() {
+    const q = ($('homeSearch').value || '').trim().toLowerCase();
+    const list = $('homeList');
+    list.innerHTML = '';
+    const items = sessions.filter((s) => !q ||
+      s.title.toLowerCase().includes(q) || sessionSummary(s).toLowerCase().includes(q));
+    if (!items.length) {
+      list.innerHTML = '<div class="home-empty">✦<br>' +
+        (q ? '没有匹配的对话' : '还没有对话，点右下角开始') + '</div>';
+      return;
+    }
+    let lastGroup = null;
+    for (const s of items) {
+      const g = groupOf(s.updatedAt);
+      if (g !== lastGroup) {
+        lastGroup = g;
+        const h = document.createElement('div');
+        h.className = 'home-group'; h.textContent = g;
+        list.appendChild(h);
+      }
+      let hash = 0;
+      for (const ch of s.id) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+      const [bg, fg] = HOME_COLORS[hash % HOME_COLORS.length];
+      const row = document.createElement('div');
+      row.className = 'home-row';
+      row.innerHTML = '<div class="home-ic" style="background:' + bg + ';color:' + fg + '">💬</div>' +
+        '<div class="home-main"><div class="home-tt"></div><div class="home-sum"></div></div>' +
+        '<div class="home-when">' + relTime(s.updatedAt) + '</div>' +
+        '<button class="home-del" aria-label="删除">×</button>';
+      row.querySelector('.home-tt').textContent = s.title;
+      row.querySelector('.home-sum').textContent = sessionSummary(s);
+      row.addEventListener('click', () => {
+        currentId = s.id;
+        $('homePage').classList.add('hidden');
+        renderSession();
+      });
+      row.querySelector('.home-del').addEventListener('click', (e) => {
+        e.stopPropagation();
+        sessions = sessions.filter((x) => x.id !== s.id);
+        if (currentId === s.id) currentId = null;
+        saveSessions();
+        renderHome();
+      });
+      list.appendChild(row);
+    }
+  }
+  function showHome() {
+    $('homeMenu').classList.add('hidden');
+    renderHome();
+    $('homePage').classList.remove('hidden');
+  }
+  $('homeSettingsBtn').addEventListener('click', openSettings);
+  $('homeNewBtn').addEventListener('click', () => {
+    currentId = null;
+    $('homePage').classList.add('hidden');
+    renderSession();
+    $('missionTextarea').focus();
+  });
+  $('homeSearchBtn').addEventListener('click', () => {
+    const w = $('homeSearchWrap');
+    w.classList.toggle('hidden');
+    if (!w.classList.contains('hidden')) $('homeSearch').focus();
+    else { $('homeSearch').value = ''; renderHome(); }
+  });
+  $('homeSearch').addEventListener('input', renderHome);
+  $('homeTermBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    $('homeMenu').classList.toggle('hidden');
+  });
+  document.addEventListener('click', (e) => {
+    if (!$('homeMenu').classList.contains('hidden') &&
+        !$('homeMenu').contains(e.target)) $('homeMenu').classList.add('hidden');
+  });
+  async function showRootfsInfo() {
+    toast('读取中…');
+    try {
+      const r = await Nexus.native.shell(
+        "df -h / /var/nexus 2>/dev/null; echo ---; " +
+        "du -sh /var/nexus 2>/dev/null; " +
+        "find /var/nexus -type f 2>/dev/null | wc -l; " +
+        "ls /var/nexus 2>/dev/null | head -20", 60);
+      openSheet([{ label: 'Rootfs / 工作区', sub: String(r.stdout || '').trim().slice(0, 900) || '无输出', onTap: () => {} }]);
+    } catch (e) { toast(e.message); }
+  }
+  $('homeMenu').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    $('homeMenu').classList.add('hidden');
+    const act = btn.dataset.act;
+    if (act === 'terminal') openTerminal();
+    else if (act === 'rootfs') showRootfsInfo();
+    else if (act === 'browser') {
+      try { await Nexus.native.call('browser', 'show', {}); } catch (err) { toast(err.message); }
+    } else if (act === 'sandbox') openSettings();
+  });
+
+  /* ===== Full-screen terminal (line mode over shell bridge) ===== */
+  let termCwd = '/root';
+  let termHist = [];
+  let termHistIdx = -1;
+  let termBusy = false;
+  function termPrint(text) {
+    const out = $('termPageOut');
+    out.textContent += text;
+    out.scrollTop = out.scrollHeight;
+  }
+  function termPromptText() {
+    const p = termCwd === '/root' ? '~' : termCwd;
+    return 'root@nexus:' + p + '#';
+  }
+  function openTerminal() {
+    $('terminalPage').classList.remove('hidden');
+    if (!$('termPageOut').textContent) {
+      termPrint('NexusAI 终端（Alpine 沙盒）\n' +
+        '整命令执行，非交互式：vim/top 等全屏程序不支持，请用非交互命令。\n\n');
+    }
+    $('termPrompt').textContent = termPromptText();
+    setTimeout(() => $('termPageInput').focus(), 60);
+  }
+  function closeTerminal() {
+    $('terminalPage').classList.add('hidden');
+    $('termPageInput').blur();
+  }
+  $('termPageClose').addEventListener('click', closeTerminal);
+  $('termPageClear').addEventListener('click', () => { $('termPageOut').textContent = ''; });
+  async function runTermCommand(raw) {
+    const cmd = raw.trim();
+    termPrint(termPromptText() + ' ' + raw + '\n');
+    if (!cmd) return;
+    if (termHist[termHist.length - 1] !== cmd) termHist.push(cmd);
+    termHistIdx = termHist.length;
+    if (cmd === 'clear') { $('termPageOut').textContent = ''; return; }
+    if (cmd === 'exit') { closeTerminal(); return; }
+    if (termBusy) { termPrint('上一条命令还在运行…\n'); return; }
+    termBusy = true;
+    try {
+      const wrapped = 'cd ' + JSON.stringify(termCwd) + ' 2>/dev/null; ' + cmd +
+        '; echo "__NEXUS_CWD__$PWD"';
+      const r = await Nexus.native.shell(wrapped, 180);
+      let out = String(r.stdout || '');
+      const m = out.match(/__NEXUS_CWD__(.*)\n?$/);
+      if (m) { termCwd = m[1].trim() || termCwd; out = out.slice(0, m.index); }
+      if (out) termPrint(out.endsWith('\n') ? out : out + '\n');
+      const err = String(r.stderr || '');
+      if (err) termPrint(err.endsWith('\n') ? err : err + '\n');
+      if (r.exitCode) termPrint('[exit ' + r.exitCode + ']\n');
+    } catch (e) {
+      termPrint('错误：' + e.message + '\n');
+    } finally {
+      termBusy = false;
+      $('termPrompt').textContent = termPromptText();
+      const out = $('termPageOut');
+      out.scrollTop = out.scrollHeight;
+    }
+  }
+  $('termPageForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const input = $('termPageInput');
+    const raw = input.value;
+    input.value = '';
+    runTermCommand(raw);
+  });
+  $('termPageInput').addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowUp') { e.preventDefault(); termHistMove(-1); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); termHistMove(1); }
+  });
+  function termHistMove(dir) {
+    if (!termHist.length) return;
+    termHistIdx = Math.min(termHist.length, Math.max(0, termHistIdx + dir));
+    $('termPageInput').value = termHist[termHistIdx] || '';
+  }
+  $('termToolbar').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-t]');
+    if (!btn) return;
+    const input = $('termPageInput');
+    const t = btn.dataset.t;
+    if (t === 'hide') input.blur();
+    else if (t === 'esc') { input.value = ''; input.focus(); }
+    else if (t === 'up') { termHistMove(-1); input.focus(); }
+    else if (t === 'down') { termHistMove(1); input.focus(); }
+    else if (t === 'tab') {
+      const cur = input.value.trim();
+      const hit = termHist.slice().reverse().find((h) => h.startsWith(cur) && h !== cur);
+      if (hit) input.value = hit;
+      input.focus();
+    } else if (t === 'paste') {
+      try { input.value += await navigator.clipboard.readText(); }
+      catch (_) { toast('粘贴被拒绝，长按输入框粘贴'); }
+      input.focus();
+    } else if (t === 'copy') {
+      try {
+        await navigator.clipboard.writeText($('termPageOut').textContent);
+        toast('已复制全部输出');
+      } catch (_) { toast('复制失败'); }
+    }
+  });
+
   /* ===== Init ===== */
   loadSessions();
   if (sessions.length) currentId = sessions[0].id;
   paintModel();
   renderSession();
   syncComposer();
+  showHome();
 })(window);
