@@ -652,6 +652,13 @@ enum AgentTransport {
         // Anthropic: content blocks keyed by block index.
         private var anthropicCalls: [Int: WireToolCall] = [:]
 
+        // Explicit init: the synthesized memberwise initializer would be
+        // private (private stored properties above) and unreachable from
+        // AgentTransport.
+        init(anthropic: Bool) {
+            self.anthropic = anthropic
+        }
+
         var hasPartialOutput: Bool {
             !text.isEmpty || !openAICalls.isEmpty || !anthropicCalls.isEmpty
         }

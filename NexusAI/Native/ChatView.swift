@@ -184,7 +184,9 @@ struct ChatView: View {
         .padding(.top, 8)
     }
 
-    private let suggestions = [
+    // Not private: a private stored property would make ChatView's
+    // memberwise initializer private and unreachable from RootView.
+    let suggestions = [
         "看看沙盒里有什么，系统版本和可用空间",
         "写一个 Python 脚本统计 /var/nexus 下各文件夹大小",
         "打开浏览器查一下今天的科技新闻",
