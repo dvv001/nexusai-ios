@@ -267,6 +267,54 @@
     throw new Error('未知工具：' + name);
   }
 
+  /* Repair a history so the API always sees a legal sequence.
+     Persisted sessions keep assistant tool_calls + tool tool_call_id
+     pairs, but the last-40 slice, an aborted turn, or an old build can
+     leave orphans. Rules:
+     - tool result with no matching pending tool_call id -> dropped
+       (covers orphans and duplicates);
+     - tool_calls left unanswered when the next non-tool message (or
+       the end) arrives -> placeholder '已中断' results inserted;
+     - malformed tool_calls entries (no id / no function name) stripped;
+       an assistant left with none becomes a plain text message. */
+  function sanitizeHistory(history) {
+    const out = [];
+    let pending = []; // tool_call ids awaiting results, in order
+    const flushPending = () => {
+      for (const id of pending) {
+        out.push({ role: 'tool', tool_call_id: id, content: '（已中断，无结果）' });
+      }
+      pending = [];
+    };
+    for (const m of history || []) {
+      if (!m || !m.role) continue;
+      if (m.role === 'tool') {
+        const idx = pending.indexOf(m.tool_call_id);
+        if (idx === -1) continue; // orphan or duplicate result
+        pending.splice(idx, 1);
+        out.push({ role: 'tool', tool_call_id: m.tool_call_id, content: String(m.content || '') });
+        continue;
+      }
+      flushPending();
+      if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+        const calls = m.tool_calls.filter((tc) => tc && tc.id && tc.function && tc.function.name)
+          .map((tc) => ({
+            id: tc.id, type: 'function',
+            function: { name: tc.function.name, arguments: tc.function.arguments || '{}' }
+          }));
+        if (calls.length) {
+          out.push({ role: 'assistant', content: String(m.content || ''), tool_calls: calls });
+          pending = calls.map((tc) => tc.id);
+          continue;
+        }
+      }
+      if (m.role === 'system') continue; // system prompt is rebuilt per turn
+      out.push({ role: m.role, content: String(m.content || '') });
+    }
+    flushPending();
+    return out;
+  }
+
   /* Run one user turn. history: prior messages (OpenAI shape, no system).
      hooks: onText(fullText), onToolStart({title,name}), onToolDone({title,name,ms,ok,detail}),
             onShellStart(cmd,title), onShellDone(cmd,text,exitCode)
@@ -274,7 +322,7 @@
   async function runTurn(userText, history, hooks) {
     hooks = hooks || {};
     const messages = [{ role: 'system', content: systemPrompt() }]
-      .concat(history || [])
+      .concat(sanitizeHistory(history))
       .concat([{ role: 'user', content: userText }]);
     const appended = [{ role: 'user', content: userText }];
     let usageTokens = 0;
@@ -354,5 +402,5 @@
     return { messages: appended, usageTokens, finalText: limitMsg.content };
   }
 
-  Nexus.agent = { TOOLS, runTurn, systemPrompt, MAX_STEPS };
+  Nexus.agent = { TOOLS, runTurn, systemPrompt, sanitizeHistory, MAX_STEPS };
 })(window);

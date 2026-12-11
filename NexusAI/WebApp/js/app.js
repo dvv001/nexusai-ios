@@ -19,7 +19,10 @@
         title: s.title || '新对话',
         createdAt: s.createdAt || Date.now(),
         updatedAt: s.updatedAt || s.createdAt || Date.now(),
-        messages: Array.isArray(s.messages) ? s.messages : legacyMessages(s)
+        // Heal broken tool_call/tool pairing from older builds or
+        // aborted turns so a damaged session can continue.
+        messages: Nexus.agent.sanitizeHistory(
+          Array.isArray(s.messages) ? s.messages : legacyMessages(s))
       }));
     sessions.sort((a, b) => b.updatedAt - a.updatedAt);
   }
