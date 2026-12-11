@@ -63,7 +63,7 @@
       type: 'function',
       function: {
         name: 'browser_use',
-        description: '操作内置浏览器：navigate 打开网址，snapshot 看页面结构，screenshot 截图存 /var/nexus/browser/，click/type/fill 需先 snapshot 拿 ref。',
+        description: '操作内置浏览器：navigate 打开网址，snapshot 看页面结构，screenshot 截图存 /var/nexus/browser/，click/type/fill 需先 snapshot 拿 ref。需要登录时不要索要密码/验证码/手机号，引导用户点「+」→「打开浏览器」自己登录。',
         parameters: {
           type: 'object',
           properties: {
@@ -162,8 +162,13 @@
       '- 只说查到的。没查的不要提，不要编造日程、新闻、数字。工具失败就如实说失败。',
       '- 回答简洁：结论先行，Markdown 列表呈现要点，不要写报告、不要复述工具原始 JSON。',
       '- 一次任务做完再回答；多步任务连续调工具，不要中途停下来汇报进度。',
+      '- 同一命令/工具失败或无进展，不要原样重试：先分析原因、换方法；连续两次无进展就停下来如实汇报卡在哪。',
       '- 用户要求朗读/播报时，用 apple-speak 朗读你的最终回答全文。',
-      '- 信息不足必须用户决定时用 ask_user。'
+      '- 信息不足必须用户决定时用 ask_user。',
+      '',
+      '## 登录网站（硬规则）',
+      '- 绝不索要用户的密码、验证码、手机号，也不要让用户把这些发到聊天里。',
+      '- 需要登录网站时：先用 browser_use navigate 打开该站登录页，再用 ask_user 告诉用户：点输入框左侧「+」→「打开浏览器」（或右上角「…」→「打开浏览器」），在浏览器里自己完成登录（密码/验证码只输入浏览器），登录完关闭浏览器、回来发「好了」，你再继续。登录态会持久保存，下次不用再登。'
     ].join('\n') + memBlock;
   }
 
@@ -315,6 +320,37 @@
     return out;
   }
 
+  /* Repeat guard: the model sometimes re-runs the identical call
+     (same tool + same args, tool_title ignored) until the step cap.
+     Rule: up to 3 consecutive identical calls execute (the 3rd gets a
+     warning appended to its result); the 4th and beyond are NOT
+     executed and are fed back a block notice telling the model to
+     change method or report. Any different call resets the streak. */
+  const REPEAT_LIMIT = 3;
+  function callSignature(name, args) {
+    const clean = {};
+    for (const k of Object.keys(args || {}).sort()) {
+      if (k === 'tool_title') continue;
+      let v = args[k];
+      if (typeof v === 'string') v = v.trim().replace(/\s+/g, ' ');
+      clean[k] = v;
+    }
+    return name + '|' + JSON.stringify(clean);
+  }
+  function createRepeatGuard() {
+    let lastSig = null;
+    let streak = 0;
+    return {
+      // Returns {count, blocked} for this call.
+      check(name, args) {
+        const sig = callSignature(name, args);
+        streak = (sig === lastSig) ? streak + 1 : 1;
+        lastSig = sig;
+        return { count: streak, blocked: streak > REPEAT_LIMIT };
+      }
+    };
+  }
+
   /* Run one user turn. history: prior messages (OpenAI shape, no system).
      hooks: onText(fullText), onToolStart({title,name}), onToolDone({title,name,ms,ok,detail}),
             onShellStart(cmd,title), onShellDone(cmd,text,exitCode)
@@ -325,6 +361,7 @@
       .concat(sanitizeHistory(history))
       .concat([{ role: 'user', content: userText }]);
     const appended = [{ role: 'user', content: userText }];
+    const repeatGuard = createRepeatGuard();
     let usageTokens = 0;
     let lastText = '';
 
@@ -364,12 +401,23 @@
         if (hooks.onToolStart) hooks.onToolStart({ title, name: tc.function.name });
         let resultText;
         let ok = true;
-        try {
-          resultText = await executeTool(tc.function.name, args, hooks);
-        } catch (e) {
-          if (e && e.name === 'AbortError') throw e;
+        const rep = repeatGuard.check(tc.function.name, args);
+        if (rep.blocked) {
           ok = false;
-          resultText = '工具执行失败：' + (e.message || String(e));
+          resultText = '已拦截：同一工具相同参数已连续调用 ' + rep.count +
+            ' 次且无进展，本次未执行。不要再原样重试——换方法，或停下来向用户汇报卡在哪。';
+        } else {
+          try {
+            resultText = await executeTool(tc.function.name, args, hooks);
+          } catch (e) {
+            if (e && e.name === 'AbortError') throw e;
+            ok = false;
+            resultText = '工具执行失败：' + (e.message || String(e));
+          }
+          if (rep.count === REPEAT_LIMIT) {
+            resultText += '\n[提醒：这已是连续第 ' + REPEAT_LIMIT +
+              ' 次相同调用。若仍无进展，下一次将被拦截，请换方法或汇报。]';
+          }
         }
         const ms = Math.round(performance.now() - started);
         if (hooks.onToolDone) {
@@ -402,5 +450,5 @@
     return { messages: appended, usageTokens, finalText: limitMsg.content };
   }
 
-  Nexus.agent = { TOOLS, runTurn, systemPrompt, sanitizeHistory, MAX_STEPS };
+  Nexus.agent = { TOOLS, runTurn, systemPrompt, sanitizeHistory, MAX_STEPS, createRepeatGuard, callSignature, REPEAT_LIMIT };
 })(window);
