@@ -540,10 +540,8 @@ final class ISHPiPTerminal: NSObject {
                     | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
 
-        // CGContext origin is bottom-left, UIImage drawing is
-        // top-left: flip so the frame is not upside down.
-        context.translateBy(x: 0, y: CGFloat(Self.frameHeight))
-        context.scaleBy(x: 1, y: -1)
+        // No flip: on-device build 16 evidence showed the flip made
+        // the PiP frame upside down; raw CGContext draw is upright.
         context.draw(
             cgImage,
             in: CGRect(x: 0, y: 0, width: Self.frameWidth, height: Self.frameHeight))
