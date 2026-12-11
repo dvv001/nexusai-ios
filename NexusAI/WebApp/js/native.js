@@ -27,7 +27,9 @@
   // interleave or starve each other. Queue FIFO; a queued command still
   // runs even if an earlier one fails.
   let shellQueue = Promise.resolve();
+  let shellPendingCount = 0;
   function shell(command, timeoutSeconds) {
+    shellPendingCount++;
     const run = async () => {
       const data = await call('shell', 'exec', {
         command: String(command || ''),
@@ -38,10 +40,15 @@
     };
     const result = shellQueue.then(run, run);
     shellQueue = result.then(() => {}, () => {});
+    const dec = () => { shellPendingCount = Math.max(0, shellPendingCount - 1); };
+    result.then(dec, dec);
     return result;
   }
 
-  Nexus.native = { available: Boolean(handler), call, shell };
+  Nexus.native = {
+    available: Boolean(handler), call, shell,
+    shellPending: () => shellPendingCount
+  };
 
   /* ===== External task injection (stable native contract) ===== */
   var injectQueue = [];

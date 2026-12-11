@@ -207,6 +207,16 @@
       applyActiveToState();
       persistProviders();
       return true;
+    },
+    // Backup restore: swap the whole list in memory (no restart needed).
+    replace(list, activeId) {
+      const clean = (Array.isArray(list) ? list : [])
+        .map(normalizeProvider).filter(Boolean);
+      if (!clean.length) return false;
+      providers = { list: clean, activeId: activeId || null };
+      applyActiveToState();
+      persistProviders();
+      return true;
     }
   };
 
@@ -245,6 +255,18 @@
     return { total: u.total, today: u.byDay[todayKey()] || 0, byModel: u.byModel, byDay: u.byDay };
   }
   function clearUsage() { ls.remove(USAGE_KEY); }
+  function replaceUsage(u) {
+    if (!u || typeof u !== 'object') return;
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0) ? Math.round(v) : 0;
+    const map = (o) => {
+      const out = {};
+      if (o && typeof o === 'object') {
+        for (const [k, v] of Object.entries(o)) if (num(v)) out[String(k)] = num(v);
+      }
+      return out;
+    };
+    ls.setJson(USAGE_KEY, { total: num(u.total), byModel: map(u.byModel), byDay: map(u.byDay) });
+  }
 
   /* ===== Env vars (injected into shell executions) ===== */
   const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -318,7 +340,7 @@
   Nexus.store = {
     ls, PRESETS, contextWindow, saveApi, SESSIONS_KEY, MEMORY_KEY,
     providers: providerApi,
-    recordUsage, usageSummary, clearUsage,
+    recordUsage, usageSummary, clearUsage, replaceUsage,
     loadEnv, saveEnv, envPrefix, ENV_NAME_RE,
     loadSoul, saveSoul, loadSkillsCache, saveSkillsCache,
     loadLog, logEvent, clearLog,

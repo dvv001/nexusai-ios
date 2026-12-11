@@ -44,8 +44,18 @@
         }
         out.push({ role: 'assistant', content: blocks });
       } else {
-        out.push({ role: msg.role, content: String(msg.content || '') });
+        const text = String(msg.content || '') || '（空）';
+        const last = out[out.length - 1];
+        if (last && last.role === msg.role && typeof last.content === 'string') {
+          last.content += '\n\n' + text; // Anthropic requires alternating roles
+        } else {
+          out.push({ role: msg.role, content: text });
+        }
       }
+    }
+    // Anthropic also requires the first message to be from the user.
+    if (out.length && out[0].role !== 'user') {
+      out.unshift({ role: 'user', content: '（继续）' });
     }
     return out;
   }
@@ -84,7 +94,11 @@
         const t = Number(state.api.temperature);
         body.temperature = Number.isFinite(t) ? Math.min(2, Math.max(0, t)) : 0.3;
       }
-      if (useStream) body.stream_options = { include_usage: true };
+      // Some OpenAI-compatible gateways reject unknown fields with 400;
+      // only ask for streamed usage where it is known to be accepted.
+      if (useStream && /api\.openai\.com|api\.deepseek\.com/.test(endpoint)) {
+        body.stream_options = { include_usage: true };
+      }
     }
 
     // Hard timeout so a hung connection does not spin forever; the
@@ -106,7 +120,9 @@
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onOuterAbort);
       if (timedOut) throw new Error('请求超时（5 分钟无响应），已中断');
-      throw e;
+      if (e && e.name === 'AbortError') throw e;
+      throw new Error('网络请求失败：' + ((e && e.message) || e) +
+        '（检查网络，或接口地址是否可达）');
     }
     try {
       if (!response.ok) {
@@ -154,6 +170,7 @@
     const msg = (data.choices && data.choices[0] && data.choices[0].message) || {};
     content = msg.content || '';
     for (const tc of msg.tool_calls || []) {
+      if (!tc || !tc.function || !tc.function.name) continue;
       toolCalls.push({
         id: tc.id || Nexus.util.uid('call'), type: 'function',
         function: { name: tc.function.name, arguments: tc.function.arguments || '{}' }

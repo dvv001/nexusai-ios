@@ -1,4 +1,4 @@
-/* NexusAI single-agent UI (Minis-style). */
+/* NexusAI single-agent UI. */
 (function (global) {
   'use strict';
   const Nexus = (global.Nexus = global.Nexus || {});
@@ -52,7 +52,8 @@
     // localStorage quota: shed oldest sessions / longest histories and
     // retry instead of silently losing the save.
     while (sessions.length > 1 && !store.ls.setJson(store.SESSIONS_KEY, sessions)) {
-      sessions.pop();
+      // Shed in batches: re-stringifying the whole list per pop is O(n^2).
+      sessions.length = Math.max(1, sessions.length - Math.max(1, Math.ceil(sessions.length / 4)));
     }
     if (!store.ls.setJson(store.SESSIONS_KEY, sessions) && sessions.length) {
       const s = sessions[0];
@@ -129,10 +130,15 @@
 
   /* ===== Rendering ===== */
   const stream = $('chatStream');
-  function scrollBottom() { stream.scrollTop = stream.scrollHeight; }
+  function nearBottom() {
+    return stream.scrollHeight - stream.scrollTop - stream.clientHeight < 140;
+  }
+  function scrollBottom(force) {
+    if (force || nearBottom()) stream.scrollTop = stream.scrollHeight;
+  }
 
   function renderEmpty() {
-    stream.innerHTML = '<div class="empty-hint">✦<br>问我任何事，我会自己调工具去做。<br>试试「今天天气」</div>';
+    stream.innerHTML = '<div class="empty-hint"><span class="mark">◆</span><br>问我任何事，我会自己调工具去做。<br>试试「今天天气」</div>';
   }
   function userBubble(text) {
     const d = document.createElement('div');
@@ -146,7 +152,7 @@
   function assistantBlock() {
     const d = document.createElement('div');
     d.className = 'msg-assistant';
-    d.innerHTML = '<div class="assistant-name"><span class="spark">✦</span>NexusAI</div>' +
+    d.innerHTML = '<div class="assistant-name"><span class="spark">◆</span>NexusAI</div>' +
       '<div class="tool-zone"></div><div class="assistant-body"></div>';
     stream.appendChild(d);
     scrollBottom();
@@ -175,7 +181,7 @@
       done(ms, ok, detailText) {
         pill.classList.remove('running');
         if (!ok) pill.classList.add('failed');
-        pill.querySelector('.tdur').textContent =
+        pill.querySelector('.tdur').textContent = !ms ? '' :
           ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + 's' : ms + 'ms';
         detail.textContent = String(detailText || '').slice(0, 8000);
       }
@@ -211,7 +217,11 @@
             p.el = null;
           }
         }
-        if (m.content) block.body.innerHTML = mdToHtml(m.content);
+        if (m.content) {
+          const seg = document.createElement('div');
+          seg.innerHTML = mdToHtml(m.content);
+          block.body.appendChild(seg);
+        }
       } else if (m.role === 'tool' && block) {
         // Results arrive in call order: fill the FIRST empty detail.
         const details = block.toolZone.querySelectorAll('.tool-detail');
@@ -220,7 +230,7 @@
         }
       }
     }
-    scrollBottom();
+    scrollBottom(true);
     updateCtxLine();
   }
 
@@ -229,7 +239,7 @@
     const s = currentSession();
     let tokens = extraTokens || 0;
     if (s) {
-      for (const m of s.messages) tokens += util.estimateTokens(m.content || '');
+      for (const m of s.messages.slice(-40)) tokens += util.estimateTokens(m.content || '');
     }
     tokens += util.estimateTokens(Nexus.agent.systemPrompt());
     const win = store.contextWindow(state.api.model);
@@ -344,7 +354,11 @@
       { label: '/沙盒', sub: '看沙盒状态', onTap: () => { box.value = '在沙盒运行 uname -a 和 df -h，把结果告诉我'; syncComposer(); box.focus(); } }
     ]);
   });
+  let micBusy = false;
   $('micBtn').addEventListener('click', async () => {
+    if (micBusy) return;
+    if (state.isExecuting) { toast('本轮还在运行，结束后再听写'); return; }
+    micBusy = true;
     // Voice input via native listen command in the sandbox.
     toast('听写中…说完稍等');
     try {
@@ -356,16 +370,17 @@
       } catch (_) { text = String(r.stdout || '').trim(); }
       if (text) {
         const box = $('missionTextarea');
-        box.value = text;
+        box.value = box.value ? box.value.replace(/\s+$/, '') + ' ' + text : text;
         syncComposer();
         box.focus();
       } else {
         toast('没听清，再试一次');
       }
     } catch (e) { toast('语音不可用：' + e.message); }
+    finally { micBusy = false; }
   });
 
-  /* ===== Settings (Minis-style, js/settings.js) ===== */
+  /* ===== Settings (js/settings.js) ===== */
   function openSettings() { Nexus.settings.open(); }
   $('backBtn').addEventListener('click', showHome);
 
@@ -384,6 +399,11 @@
     box.style.height = Math.min(box.scrollHeight, 120) + 'px';
     sendBtn.classList.toggle('ready', Boolean(box.value.trim()) && !state.isExecuting);
     sendBtn.classList.toggle('stop', state.isExecuting);
+    const wantIcon = state.isExecuting ? '■' : '↑';
+    if (sendBtn.dataset.icon !== wantIcon) {
+      sendBtn.dataset.icon = wantIcon;
+      sendBtn.textContent = wantIcon;
+    }
     positionTerm();
   }
   box.addEventListener('input', syncComposer);
@@ -402,6 +422,8 @@
     const text = box.value.trim();
     if (!text) return;
     $('homePage').classList.add('hidden');
+    Nexus.settings.close();
+    closeTerminal();
     box.value = '';
     const session = ensureSession(text);
     $('sessionTitle').textContent = session.title;
@@ -418,12 +440,35 @@
 
     const pills = new Map();
     let pillSeq = 0;
+    let streamRenderAt = 0;
+    let streamPending = null;
+    let streamTimer = null;
+    const renderStreamText = (full) => {
+      const stick = nearBottom();
+      block.body.innerHTML = full ? mdToHtml(full) : '<span class="typing">思考中…</span>';
+      if (stick) scrollBottom(true);
+    };
     try {
       const history = session.messages.slice(-40);
       const result = await Nexus.agent.runTurn(text, history, {
         onText: (full) => {
-          block.body.innerHTML = full ? mdToHtml(full) : '<span class="typing">思考中…</span>';
-          scrollBottom();
+          // Throttle markdown re-render during streaming; the final
+          // text is rendered unconditionally after runTurn returns.
+          const now = Date.now();
+          if (now - streamRenderAt >= 90) {
+            streamRenderAt = now;
+            renderStreamText(full);
+          } else {
+            streamPending = full;
+            if (!streamTimer) {
+              streamTimer = setTimeout(() => {
+                streamTimer = null;
+                streamRenderAt = Date.now();
+                if (streamPending != null) renderStreamText(streamPending);
+                streamPending = null;
+              }, 90);
+            }
+          }
         },
         onToolStart: ({ title }) => {
           pills.set(++pillSeq, toolPill(block.toolZone, title));
@@ -435,6 +480,7 @@
         onShellStart: (cmd) => termShow(cmd),
         onShellDone: (cmd, text2) => termDone(text2)
       });
+      clearTimeout(streamTimer); streamTimer = null; streamPending = null;
       session.messages = session.messages.concat(result.messages);
       session.updatedAt = Date.now();
       saveSessions();
@@ -442,20 +488,24 @@
         ? mdToHtml(result.finalText)
         : '<span class="typing">（模型没有返回内容）</span>';
     } catch (e) {
+      clearTimeout(streamTimer); streamTimer = null; streamPending = null;
+      // Persist whatever the turn produced before it stopped/failed
+      // (user msg, tool calls + results) so history stays truthful
+      // and the visible bubbles do not vanish on reload.
+      const partial = (e && Array.isArray(e.appended) && e.appended.length)
+        ? e.appended : [{ role: 'user', content: text }];
       if (e && e.name === 'AbortError') {
         block.body.innerHTML += '<div class="error-line">已停止</div>';
-        session.messages.push({ role: 'user', content: text });
-        session.messages.push({ role: 'assistant', content: '（已停止）' });
+        session.messages = Nexus.agent.sanitizeHistory(
+          session.messages.concat(partial, [{ role: 'assistant', content: '（已停止）' }]));
         session.updatedAt = Date.now();
         saveSessions();
         store.logEvent('info', '用户停止了本轮');
       } else {
         const msg = e.message || String(e);
         block.body.innerHTML = '<div class="error-line">' + util.escHtml(msg) + '</div>';
-        // Persist the failed turn too, so the bubble the user saw does
-        // not vanish on reload and context stays truthful.
-        session.messages.push({ role: 'user', content: text });
-        session.messages.push({ role: 'assistant', content: '（出错：' + msg + '）' });
+        session.messages = Nexus.agent.sanitizeHistory(
+          session.messages.concat(partial, [{ role: 'assistant', content: '（出错：' + msg + '）' }]));
         session.updatedAt = Date.now();
         saveSessions();
         store.logEvent('error', msg);
@@ -466,15 +516,15 @@
       state.abortCtrl = null;
       syncComposer();
       updateCtxLine();
-      scrollBottom();
+      scrollBottom(true);
     }
   });
 
 
-  /* ===== Home: session list (Minis-style) ===== */
+  /* ===== Home: session list ===== */
   const HOME_COLORS = [
-    ['#dff5e3', '#1f9d4d'], ['#e8e8ea', '#6e6e73'], ['#f7ead9', '#b07a3f'],
-    ['#e2ecfd', '#2f6fd6'], ['#fde6e6', '#d64545'], ['#efe6fb', '#7d4fc9']
+    ['#d9edea', '#0d7a6f'], ['#dcebee', '#155e75'], ['#e4e9e4', '#3f6212'],
+    ['#e8e2d5', '#92600a'], ['#dde6e8', '#334155'], ['#d9edea', '#0f766e']
   ];
   function sessionSummary(s) {
     for (let i = s.messages.length - 1; i >= 0; i--) {
@@ -488,7 +538,7 @@
   function relTime(ts) {
     const now = new Date(); const d = new Date(ts);
     const mins = Math.floor((now - d) / 60000);
-    if (mins < 1) return '刚刚';
+    if (mins < 1) return '刚刚'; // also covers future timestamps
     if (mins < 60) return mins + ' 分钟前';
     const sameDay = d.toDateString() === now.toDateString();
     if (sameDay) return Math.floor(mins / 60) + ' 小时前';
@@ -499,6 +549,7 @@
   }
   function groupOf(ts) {
     const now = new Date(); const d = new Date(ts);
+    if (d > now) return '今天';
     if (d.toDateString() === now.toDateString()) return '今天';
     const monday = new Date(now); monday.setHours(0, 0, 0, 0);
     monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
@@ -513,7 +564,7 @@
     const items = sessions.filter((s) => !q ||
       s.title.toLowerCase().includes(q) || sessionSummary(s).toLowerCase().includes(q));
     if (!items.length) {
-      list.innerHTML = '<div class="home-empty">✦<br>' +
+      list.innerHTML = '<div class="home-empty"><span class="mark">◆</span><br>' +
         (q ? '没有匹配的对话' : '还没有对话，点右下角开始') + '</div>';
       return;
     }
@@ -531,7 +582,8 @@
       const [bg, fg] = HOME_COLORS[hash % HOME_COLORS.length];
       const row = document.createElement('div');
       row.className = 'home-row';
-      row.innerHTML = '<div class="home-ic" style="background:' + bg + ';color:' + fg + '">💬</div>' +
+      const initial = util.escHtml((s.title || '◆').trim().charAt(0) || '◆');
+      row.innerHTML = '<div class="home-ic" style="background:' + bg + ';color:' + fg + '">' + initial + '</div>' +
         '<div class="home-main"><div class="home-tt"></div><div class="home-sum"></div></div>' +
         '<div class="home-when">' + relTime(s.updatedAt) + '</div>' +
         '<button class="home-del" aria-label="删除">×</button>';
@@ -595,7 +647,7 @@
         "du -sh /var/nexus 2>/dev/null; " +
         "find /var/nexus -type f 2>/dev/null | wc -l; " +
         "ls /var/nexus 2>/dev/null | head -20", 60);
-      openSheet([{ label: 'Rootfs / 工作区', sub: String(r.stdout || '').trim().slice(0, 900) || '无输出', onTap: () => {} }]);
+      openSheet([{ label: '沙盒空间 / 工作区', sub: String(r.stdout || '').trim().slice(0, 900) || '无输出', onTap: () => {} }]);
     } catch (e) { toast(e.message); }
   }
   $('homeMenu').addEventListener('click', async (e) => {
@@ -607,84 +659,180 @@
     else if (act === 'rootfs') showRootfsInfo();
     else if (act === 'browser') {
       try { await Nexus.native.call('browser', 'show', {}); } catch (err) { toast(err.message); }
-    } else if (act === 'sandbox') openSettings();
+    } else if (act === 'settings') openSettings();
   });
 
-  /* ===== Full-screen terminal (line mode over shell bridge) ===== */
+  /* ===== Full-screen terminal: one scrolling stream.
+     Output and the live input line share one scroll area; the prompt
+     starts at the top and each command echoes, prints, and drops a
+     fresh prompt below it — no input box pinned to the bottom.
+     Execution is whole-command over the shell bridge (no PTY). ===== */
   let termCwd = '/root';
   let termHist = [];
   let termHistIdx = -1;
-  let termBusy = false;
-  function termPrint(text) {
+  let termQueue = [];
+  let termRunning = false;
+  let termDiscard = false; // ^C during a run: drop its output when it lands
+  const termScrollEl = () => $('termScroll');
+  function termScrollBottom() {
+    const el = termScrollEl();
+    el.scrollTop = el.scrollHeight;
+  }
+  function termPrint(text, cls) {
     const out = $('termPageOut');
-    out.textContent += text;
-    out.scrollTop = out.scrollHeight;
+    if (cls) {
+      const span = document.createElement('span');
+      span.className = cls;
+      span.textContent = text;
+      out.appendChild(span);
+    } else {
+      out.appendChild(document.createTextNode(text));
+    }
+    // Cap retained scrollback so a huge output cannot bloat the DOM.
+    while (out.childNodes.length > 400) out.removeChild(out.firstChild);
+    termScrollBottom();
   }
   function termPromptText() {
     const p = termCwd === '/root' ? '~' : termCwd;
     return 'root@nexus:' + p + '#';
   }
+  function termSyncLine() {
+    $('termPrompt').textContent = termPromptText();
+    const input = $('termPageInput');
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 96) + 'px';
+  }
   function openTerminal() {
     $('terminalPage').classList.remove('hidden');
-    if (!$('termPageOut').textContent) {
-      termPrint('NexusAI 终端（Alpine 沙盒）\n' +
-        '整命令执行，非交互式：vim/top 等全屏程序不支持，请用非交互命令。\n\n');
-    }
-    $('termPrompt').textContent = termPromptText();
+    termSyncLine();
+    termScrollBottom();
     setTimeout(() => $('termPageInput').focus(), 60);
   }
   function closeTerminal() {
+    if ($('terminalPage').classList.contains('hidden')) return;
     $('terminalPage').classList.add('hidden');
     $('termPageInput').blur();
   }
   $('termPageClose').addEventListener('click', closeTerminal);
-  $('termPageClear').addEventListener('click', () => { $('termPageOut').textContent = ''; });
-  async function runTermCommand(raw) {
+  $('termPageClear').addEventListener('click', () => {
+    $('termPageOut').innerHTML = '';
+    termSyncLine();
+    $('termPageInput').focus();
+  });
+  // Tap anywhere in the stream focuses the live input line.
+  termScrollEl().addEventListener('click', () => {
+    if (!window.getSelection || !String(window.getSelection())) {
+      $('termPageInput').focus();
+    }
+  });
+  async function execTermCommand(raw) {
     const cmd = raw.trim();
-    termPrint(termPromptText() + ' ' + raw + '\n');
+    termPrint(termPromptText() + ' ', 't-prompt');
+    termPrint(raw + '\n');
     if (!cmd) return;
-    if (termHist[termHist.length - 1] !== cmd) termHist.push(cmd);
-    termHistIdx = termHist.length;
-    if (cmd === 'clear') { $('termPageOut').textContent = ''; return; }
+    if (cmd === 'clear') { $('termPageOut').innerHTML = ''; return; }
     if (cmd === 'exit') { closeTerminal(); return; }
-    if (termBusy) { termPrint('上一条命令还在运行…\n'); return; }
-    termBusy = true;
     try {
       const wrapped = store.envPrefix() +
         'cd ' + util.shellQuote(termCwd) + ' 2>/dev/null; ' + cmd +
         '; echo "__NEXUS_CWD__$PWD"';
       const r = await Nexus.native.shell(wrapped, 180);
+      if (termDiscard) { termDiscard = false; return; }
       let out = String(r.stdout || '');
       const m = out.match(/__NEXUS_CWD__(.*)\n?$/);
       if (m) { termCwd = m[1].trim() || termCwd; out = out.slice(0, m.index); }
+      if (out.length > 120000) out = '…[输出过长，只显示最后部分]\n' + out.slice(-120000);
       if (out) termPrint(out.endsWith('\n') ? out : out + '\n');
-      const err = String(r.stderr || '');
-      if (err) termPrint(err.endsWith('\n') ? err : err + '\n');
-      if (r.exitCode) termPrint('[exit ' + r.exitCode + ']\n');
+      let err = String(r.stderr || '');
+      if (err.length > 30000) err = err.slice(-30000);
+      if (err) termPrint(err.endsWith('\n') ? err : err + '\n', 't-err');
+      if (r.exitCode) termPrint('[exit ' + r.exitCode + ']\n', 't-err');
     } catch (e) {
-      termPrint('错误：' + e.message + '\n');
-    } finally {
-      termBusy = false;
-      $('termPrompt').textContent = termPromptText();
-      const out = $('termPageOut');
-      out.scrollTop = out.scrollHeight;
+      if (!termDiscard) termPrint('错误：' + e.message + '\n', 't-err');
+      termDiscard = false;
     }
   }
-  $('termPageForm').addEventListener('submit', (e) => {
-    e.preventDefault();
+  async function drainTermQueue() {
+    if (termRunning) return;
+    termRunning = true;
+    try {
+      while (termQueue.length) {
+        await execTermCommand(termQueue.shift());
+        termSyncLine();
+        termScrollBottom();
+      }
+    } finally {
+      termRunning = false;
+      termSyncLine();
+      termScrollBottom();
+    }
+  }
+  function submitTermLine() {
     const input = $('termPageInput');
     const raw = input.value;
     input.value = '';
-    runTermCommand(raw);
-  });
+    termSyncLine();
+    const cmd = raw.trim();
+    if (cmd && termHist[termHist.length - 1] !== cmd) termHist.push(cmd);
+    termHistIdx = termHist.length;
+    if (Nexus.native.shellPending && Nexus.native.shellPending() > 0 && cmd) {
+      termPrint('（沙盒忙，命令已排队）\n');
+    }
+    termQueue.push(raw);
+    drainTermQueue();
+  }
   $('termPageInput').addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowUp') { e.preventDefault(); termHistMove(-1); }
-    else if (e.key === 'ArrowDown') { e.preventDefault(); termHistMove(1); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submitTermLine();
+    } else if (e.key === 'ArrowUp' && !$('termPageInput').value.includes('\n')) {
+      e.preventDefault(); termHistMove(-1);
+    } else if (e.key === 'ArrowDown' && !$('termPageInput').value.includes('\n')) {
+      e.preventDefault(); termHistMove(1);
+    } else if (e.key === 'c' && e.ctrlKey) {
+      e.preventDefault(); termCtrlC();
+    } else if (e.key === 'l' && e.ctrlKey) {
+      e.preventDefault(); $('termPageOut').innerHTML = '';
+    }
+  });
+  $('termPageInput').addEventListener('input', () => { termSyncLine(); termScrollBottom(); });
+  $('termPageInput').addEventListener('paste', (e) => {
+    // Multi-line paste: run each line in order instead of jamming
+    // newlines into one command.
+    const text = e.clipboardData && e.clipboardData.getData('text');
+    if (text && text.includes('\n')) {
+      e.preventDefault();
+      const lines = text.split(/\r?\n/);
+      const input = $('termPageInput');
+      lines.forEach((line, i) => {
+        if (i === lines.length - 1 && !line) return;
+        input.value = line;
+        submitTermLine();
+      });
+    }
   });
   function termHistMove(dir) {
     if (!termHist.length) return;
     termHistIdx = Math.min(termHist.length, Math.max(0, termHistIdx + dir));
     $('termPageInput').value = termHist[termHistIdx] || '';
+    termSyncLine();
+  }
+  function termCtrlC() {
+    const input = $('termPageInput');
+    if (input.value) {
+      termPrint(termPromptText() + ' ', 't-prompt');
+      termPrint(input.value + '^C\n');
+      input.value = '';
+      termSyncLine();
+    } else if (termRunning) {
+      // The bridge cannot kill a running guest command; mark its
+      // output to be dropped and say so plainly.
+      termPrint('^C（命令已在沙盒运行，无法中断，输出将丢弃）\n');
+      termDiscard = true;
+      termQueue = [];
+    }
+    input.focus();
+    termScrollBottom();
   }
   $('termToolbar').addEventListener('click', async (e) => {
     const btn = e.target.closest('button[data-t]');
@@ -692,17 +840,29 @@
     const input = $('termPageInput');
     const t = btn.dataset.t;
     if (t === 'hide') input.blur();
-    else if (t === 'esc') { input.value = ''; input.focus(); }
+    else if (t === 'ctrlc') termCtrlC();
+    else if (t === 'esc') { input.value = ''; termSyncLine(); input.focus(); }
     else if (t === 'up') { termHistMove(-1); input.focus(); }
     else if (t === 'down') { termHistMove(1); input.focus(); }
     else if (t === 'tab') {
       const cur = input.value.trim();
       const hit = termHist.slice().reverse().find((h) => h.startsWith(cur) && h !== cur);
-      if (hit) input.value = hit;
+      if (hit) { input.value = hit; termSyncLine(); }
       input.focus();
     } else if (t === 'paste') {
-      try { input.value += await navigator.clipboard.readText(); }
-      catch (_) { toast('粘贴被拒绝，长按输入框粘贴'); }
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text.includes('\n')) {
+          text.split(/\r?\n/).forEach((line, i, arr) => {
+            if (i === arr.length - 1 && !line) return;
+            input.value = line;
+            submitTermLine();
+          });
+        } else {
+          input.value += text;
+          termSyncLine();
+        }
+      } catch (_) { toast('粘贴被拒绝，长按输入行粘贴'); }
       input.focus();
     } else if (t === 'copy') {
       try {
@@ -736,6 +896,14 @@
       renderSession();
     }
   });
+  if (global.visualViewport) {
+    const vv = global.visualViewport;
+    const fitViewport = () => {
+      document.documentElement.style.setProperty('--app-h', vv.height + 'px');
+    };
+    vv.addEventListener('resize', fitViewport);
+    fitViewport();
+  }
   loadSessions();
   if (sessions.length) currentId = sessions[0].id;
   paintModel();

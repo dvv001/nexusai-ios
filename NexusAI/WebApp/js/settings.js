@@ -1,8 +1,6 @@
-/* NexusAI settings — Minis-style grouped cards.
-   Layout mirrors Minis: centered 設定 + 完成 capsule, grey group titles,
-   white rounded cards, colored circle icon + name + chevron rows.
-   Features that have a real backend are wired; ones without are
-   labelled 未实现 with the reason — no fake switches. */
+/* NexusAI settings — grouped cards with squared icon tiles.
+   Every entry here is wired to a real backend; capabilities the app
+   does not have simply do not appear. */
 (function (global) {
   'use strict';
   const Nexus = (global.Nexus = global.Nexus || {});
@@ -20,16 +18,15 @@
     return d;
   }
   const ICONS = {
-    key: ['#2f7df6', '🔑'], group: ['#2f7df6', '⚙'], chart: ['#2f7df6', '📈'],
-    appearance: ['#7d4fc9', '🎨'], tools: ['#7d4fc9', '🛠'], sub: ['#7d4fc9', '👥'],
-    skill: ['#2f9df6', '🧩'], soul: ['#e5484d', '✨'], memory: ['#b04fc9', '🧠'],
-    mcp: ['#12b5b0', '▦'], env: ['#34c759', '>_'], clock: ['#ff9f0a', '◷'],
-    storage: ['#2f7df6', '🗄'], shared: ['#34c759', '📁'], mount: ['#ff9f0a', '💾'],
-    icloud: ['#12b5d6', '☁'], backup: ['#7d4fc9', '↻'], route: ['#7d4fc9', '🌐'],
-    proxy: ['#ff9f0a', '⑂'], tailscale: ['#2f7df6', '⋯'], dns: ['#12b5b0', '▤'],
-    bonjour: ['#12b5d6', '📡'], lock: ['#e5484d', '🔒'], face: ['#12b5b0', '☺'],
-    log: ['#8e8e93', '📄'], about: ['#7d4fc9', 'ℹ'], privacy: ['#12b5b0', '✋'],
-    sandbox: ['#34c759', '▣'], browser: ['#2f7df6', '◎']
+    key: ['#0d7a6f', 'AI'], chart: ['#155e75', '%'],
+    appearance: ['#334155', '◐'], tools: ['#0f766e', '⚒'],
+    skill: ['#155e75', '❖'], soul: ['#92600a', '◆'], memory: ['#3f6212', '☰'],
+    env: ['#0d7a6f', '>_'], clock: ['#92600a', '◷'],
+    storage: ['#155e75', '▣'], shared: ['#0f766e', '▭'], mount: ['#334155', '⬢'],
+    backup: ['#3f6212', '↻'], route: ['#155e75', '◎'],
+    proxy: ['#92600a', '⑂'], tailscale: ['#334155', '⋯'], dns: ['#0f766e', '≡'],
+    lock: ['#92600a', '⚿'], log: ['#334155', '▤'],
+    about: ['#0d7a6f', 'i'], privacy: ['#155e75', '◍'],
   };
   function row(icon, label, opts) {
     opts = opts || {};
@@ -99,7 +96,9 @@
   function b64encode(text) {
     const bytes = new TextEncoder().encode(String(text));
     let bin = '';
-    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    for (let i = 0; i < bytes.length; i += 32768) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    }
     return btoa(bin);
   }
 
@@ -128,45 +127,34 @@
     const usage = store.usageSummary();
     const appearanceName = { light: '浅色', dark: '深色', system: '跟随系统' }[store.loadAppearance()];
 
-    body.appendChild(group('AI 服务商', [
-      row('key', '管理 AI 服务商', {
+    body.appendChild(group('模型', [
+      row('key', 'AI 服务商', {
         value: active ? active.name : '',
-        onTap: () => showPage('管理 AI 服务商', pageProviders)
-      }),
-      row('group', '模型分组', {
-        value: state.api.model || '',
-        onTap: () => showPage('模型分组', pageModelGroups)
+        onTap: () => showPage('AI 服务商', pageProviders)
       }),
       row('chart', 'Token 用量', {
         value: '今日 ' + util.fmtTokens(usage.today),
         onTap: () => showPage('Token 用量', pageUsage)
       })
-    ], '配置智能体使用的模型，管理各 AI 服务商的 API Key。当前启用的服务商决定聊天所用模型。'));
+    ], '当前启用的服务商决定聊天所用模型，Key 只存在本机。'));
 
-    body.appendChild(group('外观', [
+    body.appendChild(group('界面', [
       row('appearance', '外观', {
         value: appearanceName,
         onTap: () => showPage('外观', pageAppearance)
       })
     ]));
 
-    body.appendChild(group('智能体运行时', [
+    body.appendChild(group('智能体', [
       row('tools', '可用工具', { onTap: () => showPage('可用工具', pageTools) }),
-      row('sub', '子代理任务', {
-        value: '未实现',
-        onTap: () => showPage('子代理任务', (b) => b.appendChild(note(
-          '未实现。NexusAI 现在是单 agent 循环（和 Minis 一样一个 agent 自己调工具），' +
-          '没有子代理派发。复杂任务它会自己分步做完。')))
-      }),
       row('skill', '技能', { onTap: () => showPage('技能', pageSkills) }),
       row('soul', '灵魂', { onTap: () => showPage('灵魂', pageSoul) }),
       row('memory', '记忆', { onTap: () => showPage('记忆', pageMemory) }),
-      row('mcp', 'MCP 整合', { onTap: () => showPage('MCP 整合', pageMcp) }),
       row('env', '环境变量', { onTap: () => showPage('环境变量', pageEnv) }),
       row('clock', '定时任务', { onTap: () => showPage('定时任务', pageSchedules) })
     ]));
 
-    body.appendChild(group('存储', [
+    body.appendChild(group('存储与备份', [
       row('storage', '存储', { onTap: () => showPage('存储', pageStorage) }),
       row('shared', '共享文件夹', {
         value: '/var/nexus',
@@ -176,12 +164,6 @@
         value: '/var/external',
         onTap: () => showPage('挂载外部文件夹', pageMount)
       }),
-      row('icloud', 'iCloud 同步', {
-        value: '未实现',
-        onTap: () => showPage('iCloud 同步', (b) => b.appendChild(note(
-          '未实现。iCloud 需要付费开发者账号的 entitlement，免费侧载签名签不出来。' +
-          '数据都在本机；换机/备份请用下面的「备份与还原」导出 JSON。')))
-      }),
       row('backup', '备份与还原', { onTap: () => showPage('备份与还原', pageBackup) })
     ]));
 
@@ -189,27 +171,11 @@
       row('route', '网络路由', { onTap: () => showPage('网络路由', pageRoute) }),
       row('proxy', '代理服务器', { onTap: () => showPage('代理服务器', pageProxy) }),
       row('tailscale', 'Tailscale', { onTap: () => showPage('Tailscale', pageTailscale) }),
-      row('dns', 'Shell 容器 DNS', { onTap: () => showPage('Shell 容器 DNS', pageDns) }),
-      row('bonjour', '本机探索', {
-        value: '未实现',
-        sub: '允许终端机中的程序探索附近的 Bonjour 装置。',
-        onTap: () => showPage('本机探索', (b) => b.appendChild(note(
-          '未实现。沙盒没有 Bonjour/mDNS 桥，终端里的程序看不到局域网设备发现。' +
-          '已知 IP 的局域网服务可以直接用 curl/ssh 连（需在系统设置里允许本地网络权限）。')))
-      })
+      row('dns', 'Shell 容器 DNS', { onTap: () => showPage('Shell 容器 DNS', pageDns) })
     ]));
 
-    body.appendChild(group('权限', [
+    body.appendChild(group('系统', [
       row('lock', '权限', { onTap: () => showPage('权限', pagePermissions) }),
-      row('face', 'Face ID 保护', {
-        value: '未实现',
-        onTap: () => showPage('Face ID 保护', (b) => b.appendChild(note(
-          '未实现。还没有接 LocalAuthentication 原生桥，App 打开不设锁。' +
-          'API Key 存在 App 本地存储里，请靠 iPhone 本身的锁屏保护。')))
-      })
-    ]));
-
-    body.appendChild(group('日志', [
       row('log', '日志', { onTap: () => showPage('日志', pageLog) })
     ]));
 
@@ -220,6 +186,16 @@
     void token;
   }
   function showPage(title, render, replace) {
+    if (!replace) {
+      const top = pageStack[pageStack.length - 1];
+      const prev = pageStack[pageStack.length - 2];
+      if (top && top.title === title && top.render === render) {
+        replace = true; // self-refresh: re-render in place, no stack growth
+      } else if (prev && prev.title === title && prev.render === render) {
+        pageStack.pop(); // returning to the page below (e.g. after delete)
+        replace = true;
+      }
+    }
     if (!replace) pageStack.push({ title, render });
     else if (pageStack.length) pageStack[pageStack.length - 1] = { title, render };
     const token = ++pageToken;
@@ -283,6 +259,7 @@
     body.appendChild(streamRow);
     const saved = el('p', 'set-note', '');
     body.appendChild(primaryBtn('保存', () => {
+      if (state.isExecuting) { saved.textContent = '本轮对话运行中，结束后再改服务商。'; return; }
       const patch = {
         name: nameIn.value.trim() || '未命名服务商',
         baseUrl: baseIn.value.trim(),
@@ -303,12 +280,13 @@
       saved.textContent = '已保存。';
       if (!existing) {
         // Re-render as edit page so 切换/删除 appear.
-        showPage(entry.name, (b) => pageProviderEdit(b, entry.id));
+        showPage(entry.name, (b) => pageProviderEdit(b, entry.id), true);
       }
     }));
     body.appendChild(saved);
     if (existing && existing.id !== store.providers.activeId()) {
       body.appendChild(ghostBtn('切换为当前使用', () => {
+        if (state.isExecuting) { ctx.toast('本轮对话运行中，结束后再切换'); return; }
         store.providers.activate(existing.id);
         store.logEvent('settings', '切换服务商到「' + existing.name + '」');
         ctx.paintModel();
@@ -319,24 +297,14 @@
     }
     if (existing && store.providers.list().length > 1) {
       body.appendChild(ghostBtn('删除这个服务商', () => {
+        if (state.isExecuting) { ctx.toast('本轮对话运行中，结束后再删除'); return; }
         confirmSheet('删除「' + existing.name + '」？', '它的 API Key 会一并删掉', () => {
           store.providers.remove(existing.id);
           ctx.paintModel();
-          showPage('管理 AI 服务商', pageProviders);
+          showPage('AI 服务商', pageProviders);
         });
       }, true));
     }
-  }
-  function pageModelGroups(body) {
-    body.appendChild(note(
-      '模型分组（失败自动回退/负载均衡）未实现：现在同一时间只用一个服务商。' +
-      '下面是已保存的服务商，点「管理 AI 服务商」切换。'));
-    const activeId = store.providers.activeId();
-    body.appendChild(group('已保存', store.providers.list().map((p) =>
-      row('group', p.name, {
-        sub: p.model,
-        value: p.id === activeId ? '使用中' : ''
-      }))));
   }
   function pageUsage(body) {
     const u = store.usageSummary();
@@ -347,7 +315,7 @@
     const models = Object.entries(u.byModel).sort((a, b) => b[1] - a[1]);
     if (models.length) {
       body.appendChild(group('按模型', models.map(([m, n]) =>
-        row('group', m, { value: util.fmtTokens(n) }))));
+        row('chart', m, { value: util.fmtTokens(n) }))));
     }
     const days = Object.entries(u.byDay).sort().reverse().slice(0, 14);
     if (days.length) {
@@ -519,12 +487,6 @@
       }, true));
     }
   }
-  function pageMcp(body) {
-    body.appendChild(note(
-      'MCP 整合未实现。单 agent 版的工具是内置的 8 个 + 沙盒命令，' +
-      '没有接 MCP 客户端，外部 MCP 服务器现在连不上。' +
-      '需要联网搜索等能力时，Agent 可在沙盒里用 curl 直接调 API。'));
-  }
   function pageEnv(body) {
     body.appendChild(note(
       '环境变量会在 Agent 和终端执行 shell 命令时注入（export）。' +
@@ -680,7 +642,7 @@
   }
   function buildBackup() {
     return {
-      app: 'NexusAI', version: 21, exportedAt: new Date().toISOString(),
+      app: 'NexusAI', version: 22, exportedAt: new Date().toISOString(),
       providers: { list: store.providers.list(), activeId: store.providers.activeId() },
       sessions: ctx.getSessions(),
       memory: store.ls.getJson(store.MEMORY_KEY, []),
@@ -693,22 +655,19 @@
   function applyBackup(data) {
     if (!data || data.app !== 'NexusAI') throw new Error('不是 NexusAI 备份文件');
     if (data.providers && Array.isArray(data.providers.list) && data.providers.list.length) {
-      store.ls.setJson('nexusai_providers_v1', data.providers);
-      // Re-activate through the provider API so state.api mirrors it.
-      const first = data.providers.list[0];
-      const target = data.providers.list.find((p) => p.id === data.providers.activeId) || first;
-      // Reload list into memory by re-adding is messy; simplest: write
-      // legacy key + tell user to restart if list differs.
-      store.ls.setJson('nexusai_ios_real_cfg', {
-        baseUrl: target.baseUrl, apiKey: target.apiKey, model: target.model,
-        temperature: target.temperature, stream: target.stream !== false
-      });
+      store.providers.replace(data.providers.list, data.providers.activeId);
     }
     if (Array.isArray(data.sessions)) ctx.replaceSessions(data.sessions);
-    if (Array.isArray(data.memory)) store.ls.setJson(store.MEMORY_KEY, data.memory.slice(-100));
+    if (Array.isArray(data.memory)) {
+      store.ls.setJson(store.MEMORY_KEY,
+        data.memory.filter((m) => typeof m === 'string').slice(-100));
+    }
     if (typeof data.soul === 'string') store.saveSoul(data.soul);
     if (data.env && typeof data.env === 'object') store.saveEnv(data.env);
     if (data.appearance) { store.saveAppearance(data.appearance); store.applyAppearance(); }
+    if (data.usage && typeof data.usage === 'object') store.replaceUsage(data.usage);
+    ctx.paintModel();
+    ctx.updateCtxLine();
   }
   function pageBackup(body) {
     body.appendChild(note(
@@ -748,11 +707,12 @@
       const doImport = (text) => {
         let data;
         try { data = JSON.parse(text); } catch (_) { ctx.toast('JSON 解析失败'); return; }
+        if (state.isExecuting) { ctx.toast('本轮对话运行中，结束后再导入'); return; }
         confirmSheet('导入备份并覆盖？', '会话/服务商/记忆会被备份内容替换', () => {
           try {
             applyBackup(data);
             store.logEvent('settings', '导入备份');
-            ctx.toast('已导入，重启 App 后服务商列表完全生效');
+            ctx.toast('已导入并生效');
             ctx.renderHome();
             showRoot();
           } catch (e) { ctx.toast(e.message); }
@@ -882,7 +842,7 @@
   }
   function pageAbout(body) {
     body.appendChild(group(null, [
-      row('about', 'NexusAI', { value: '2.0 build 21' }),
+      row('about', 'NexusAI', { value: '2.0 build 22' }),
       row('sandbox', '沙盒引擎', { sub: 'Alpine Linux（iSH / OpenMinis ish-arm64）' }),
       row('tools', '形态', { sub: '单 agent 循环 + 原生 function calling' })
     ]));

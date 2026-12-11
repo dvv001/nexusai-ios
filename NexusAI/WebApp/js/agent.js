@@ -1,4 +1,4 @@
-/* NexusAI single-agent loop (Minis-style).
+/* NexusAI single-agent loop.
    One agent, native function calling, ~8 tools. All apple-* native
    commands, ffmpeg, browser, drives live behind shell_execute.
    Tool results are truncated to 4000 chars (head+tail) before being
@@ -186,7 +186,9 @@
   function b64encode(text) {
     const bytes = new TextEncoder().encode(String(text));
     let bin = '';
-    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    for (let i = 0; i < bytes.length; i += 32768) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    }
     return btoa(bin);
   }
 
@@ -223,7 +225,8 @@
   async function executeTool(name, args, hooks) {
     const title = (args && args.tool_title) || name;
     if (name === 'shell_execute') {
-      const cmd = String(args.command || '');
+      const cmd = String(args.command || '').trim();
+      if (!cmd) return '命令为空，未执行。';
       if (hooks.onShellStart) hooks.onShellStart(cmd, title);
       try {
         const r = await Nexus.native.shell(
@@ -237,10 +240,15 @@
       }
     }
     if (name === 'file_read') {
+      if (!args.path) return '缺少 path，未执行。';
       const r = await Nexus.native.shell('cat ' + shellQuote(args.path), 60);
       return formatShellResult(r);
     }
     if (name === 'file_write') {
+      if (!args.path) return '缺少 path，未执行。';
+      if (String(args.content || '').length > 384 * 1024) {
+        return '内容超过 384KB，单次写入会超 shell 参数上限。请分段追加写入（cat >> heredoc 或拆多个文件）。';
+      }
       const dir = String(args.path).replace(/\/[^/]*$/, '') || '/';
       const r = await Nexus.native.shell(
         'mkdir -p ' + shellQuote(dir) + ' && printf %s ' +
@@ -248,7 +256,10 @@
       return formatShellResult(r);
     }
     if (name === 'browser_use') {
-      let cmd = 'minis-browser-use ' + String(args.action || 'snapshot');
+      const ACTIONS = ['navigate', 'snapshot', 'screenshot', 'click', 'type',
+        'fill', 'extract', 'tabs', 'back', 'forward', 'reload', 'show', 'hide'];
+      const action = ACTIONS.includes(args.action) ? args.action : 'snapshot';
+      let cmd = 'minis-browser-use ' + action;
       if (args.url) cmd += ' ' + shellQuote(args.url);
       if (args.args) cmd += ' ' + String(args.args);
       if (hooks.onShellStart) hooks.onShellStart(cmd, title);
@@ -284,6 +295,7 @@
       if (!(hour >= 0 && hour <= 23) || !(minute >= 0 && minute <= 59)) {
         return '定时任务时间无效：hour 须 0-23、minute 须 0-59，未创建。';
       }
+      if (!args.title || !args.prompt) return '定时任务缺少 title/prompt，未创建。';
       const data = await Nexus.native.call('schedule', 'create', {
         title: args.title, kind: 'prompt', payload: args.prompt,
         hour, minute
@@ -338,7 +350,11 @@
         }
       }
       if (m.role === 'system') continue; // system prompt is rebuilt per turn
-      out.push({ role: m.role, content: String(m.content || '') });
+      const content = String(m.content || '');
+      out.push({
+        role: m.role,
+        content: content || (m.role === 'assistant' ? '（无回复）' : '（空）')
+      });
     }
     flushPending();
     return out;
@@ -388,7 +404,15 @@
     const repeatGuard = createRepeatGuard();
     let usageTokens = 0;
     let lastText = '';
+    try {
+      return await runSteps();
+    } catch (e) {
+      // Let the UI persist the partial turn (tool calls/results so far).
+      if (e && typeof e === 'object' && !e.appended) e.appended = appended;
+      throw e;
+    }
 
+    async function runSteps() {
     for (let step = 0; step < MAX_STEPS; step++) {
       if (state.abortCtrl && state.abortCtrl.signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
@@ -475,6 +499,7 @@
     const limitMsg = { role: 'assistant', content: '（已达单轮步数上限，先停在这里。需要继续就发「继续」。）' };
     appended.push(limitMsg);
     return { messages: appended, usageTokens, finalText: limitMsg.content };
+    }
   }
 
   Nexus.agent = { TOOLS, runTurn, systemPrompt, sanitizeHistory, MAX_STEPS, createRepeatGuard, callSignature, REPEAT_LIMIT };
