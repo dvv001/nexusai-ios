@@ -1,0 +1,251 @@
+import Foundation
+
+// NexusAI native data models (build 24, module A).
+//
+// Conventions shared by Agent (B) and Views (C):
+// - All timestamps (`createdAt` / `updatedAt`) are **milliseconds since
+//   1970**, matching the legacy WebApp (`Date.now()`), so imported legacy
+//   sessions keep their ordering. Use `ChatSession.nowMs()` /
+//   `Date(timeIntervalSince1970: ms / 1000)` to convert.
+// - `role` is one of "user" | "assistant" | "tool" | "system-note".
+//   Tool results are their own messages with role "tool", `toolCallId`
+//   pointing at the originating `ToolCallRecord.id`, and `toolName` set.
+// - `ToolCallRecord.status` is "running" | "done" | "error" | "blocked".
+// - `AttachmentRef.kind` is "image" | "video" | "file"; `guestPath` is the
+//   path inside the sandbox (e.g. "/var/nexus/inbox/photo.jpg").
+// - `ProviderConfig.kind` is "openai" | "anthropic". The API key is NEVER
+//   part of this struct; it lives only in the Keychain (see Keychain.swift),
+//   keyed by provider `id`.
+// - Decoding is tolerant: missing fields fall back to defaults, so older
+//   store.json files and hand-edited backups do not fail the whole load.
+
+struct ChatSession: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var title: String
+    var createdAt: Double
+    var updatedAt: Double
+    var messages: [ChatMessage]
+
+    init(id: String = UUID().uuidString,
+         title: String = "新对话",
+         createdAt: Double = ChatSession.nowMs(),
+         updatedAt: Double = ChatSession.nowMs(),
+         messages: [ChatMessage] = []) {
+        self.id = id
+        self.title = title
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.messages = messages
+    }
+
+    static func nowMs() -> Double {
+        return Date().timeIntervalSince1970 * 1000
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, createdAt, updatedAt, messages
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新对话"
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? ChatSession.nowMs()
+        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? createdAt
+        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+    }
+}
+
+struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var role: String // user | assistant | tool | system-note
+    var text: String
+    var toolCalls: [ToolCallRecord]
+    var toolCallId: String?
+    var toolName: String?
+    var createdAt: Double
+    var attachments: [AttachmentRef]
+
+    init(id: String = UUID().uuidString,
+         role: String,
+         text: String = "",
+         toolCalls: [ToolCallRecord] = [],
+         toolCallId: String? = nil,
+         toolName: String? = nil,
+         createdAt: Double = ChatSession.nowMs(),
+         attachments: [AttachmentRef] = []) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.toolCalls = toolCalls
+        self.toolCallId = toolCallId
+        self.toolName = toolName
+        self.createdAt = createdAt
+        self.attachments = attachments
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, toolCalls, toolCallId, toolName, createdAt, attachments
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        toolCalls = try c.decodeIfPresent([ToolCallRecord].self, forKey: .toolCalls) ?? []
+        toolCallId = try c.decodeIfPresent(String.self, forKey: .toolCallId)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? ChatSession.nowMs()
+        attachments = try c.decodeIfPresent([AttachmentRef].self, forKey: .attachments) ?? []
+    }
+}
+
+struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var title: String
+    /// Raw JSON arguments. After execution, large values should be stubbed
+    /// by the agent; the store also stubs finished records over ~8 KB when
+    /// persisting, so a huge file_write cannot bloat store.json forever.
+    var argumentsJSON: String
+    var resultPreview: String?
+    var durationMs: Int?
+    var status: String // running | done | error | blocked
+
+    init(id: String = UUID().uuidString,
+         name: String,
+         title: String = "",
+         argumentsJSON: String = "{}",
+         resultPreview: String? = nil,
+         durationMs: Int? = nil,
+         status: String = "running") {
+        self.id = id
+        self.name = name
+        self.title = title.isEmpty ? name : title
+        self.argumentsJSON = argumentsJSON
+        self.resultPreview = resultPreview
+        self.durationMs = durationMs
+        self.status = status
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, title, argumentsJSON, resultPreview, durationMs, status
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? name
+        argumentsJSON = try c.decodeIfPresent(String.self, forKey: .argumentsJSON) ?? "{}"
+        resultPreview = try c.decodeIfPresent(String.self, forKey: .resultPreview)
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "done"
+    }
+}
+
+struct AttachmentRef: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var guestPath: String
+    var sizeBytes: Int
+    var kind: String // image | video | file
+
+    init(id: String = UUID().uuidString,
+         name: String,
+         guestPath: String,
+         sizeBytes: Int = 0,
+         kind: String = "file") {
+        self.id = id
+        self.name = name
+        self.guestPath = guestPath
+        self.sizeBytes = sizeBytes
+        self.kind = kind
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, guestPath, sizeBytes, kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "附件"
+        guestPath = try c.decodeIfPresent(String.self, forKey: .guestPath) ?? ""
+        sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "file"
+    }
+}
+
+struct ProviderConfig: Codable, Identifiable, Equatable, Hashable {
+    var id: String
+    var name: String
+    var baseURL: String
+    var model: String
+    var kind: String // openai | anthropic
+    var streaming: Bool
+    // NOTE: no apiKey field by design. Keys live in KeychainStore only,
+    // so neither store.json nor an exported backup can contain one.
+
+    init(id: String = UUID().uuidString,
+         name: String,
+         baseURL: String,
+         model: String,
+         kind: String = "openai",
+         streaming: Bool = true) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.model = model
+        self.kind = kind
+        self.streaming = streaming
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, baseURL, model, kind, streaming
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "未命名服务商"
+        baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "openai"
+        streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? true
+    }
+}
+
+struct UsageDay: Codable, Equatable, Hashable {
+    /// Local calendar day, "yyyy-MM-dd".
+    var day: String
+    var promptTokens: Int
+    var completionTokens: Int
+    /// model -> prompt+completion tokens that day.
+    var byModel: [String: Int]
+
+    var totalTokens: Int { promptTokens + completionTokens }
+
+    init(day: String,
+         promptTokens: Int = 0,
+         completionTokens: Int = 0,
+         byModel: [String: Int] = [:]) {
+        self.day = day
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.byModel = byModel
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case day, promptTokens, completionTokens, byModel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        day = try c.decodeIfPresent(String.self, forKey: .day) ?? ""
+        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
+        completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens) ?? 0
+        byModel = try c.decodeIfPresent([String: Int].self, forKey: .byModel) ?? [:]
+    }
+}

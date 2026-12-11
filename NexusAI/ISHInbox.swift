@@ -45,6 +45,39 @@ final class ISHInbox {
     /// until the page is ready, in which case prompts stay queued.
     private var evaluator: ((String) -> Void)?
 
+    /// Native UI handler (build 24): receives prompt text on main queue.
+    var onNativePrompt: ((String) -> Void)?
+
+    /// Pending external URL action awaiting user confirmation.
+    /// Posted via NotificationCenter "ISHInboxConfirmExternal" with
+    /// userInfo title/body; UI calls confirmPendingExternal(true/false).
+    private var pendingExternal: (() -> Void)?
+    private(set) var pendingExternalTitle: String = ""
+    private(set) var pendingExternalBody: String = ""
+
+    func requestExternalConfirmation(title: String, body: String,
+                                     action: @escaping () -> Void) {
+        onMain { [self] in
+            pendingExternal = action
+            pendingExternalTitle = title
+            pendingExternalBody = body
+            NotificationCenter.default.post(
+                name: Notification.Name("ISHInboxConfirmExternal"),
+                object: nil,
+                userInfo: ["title": title, "body": body])
+        }
+    }
+
+    func confirmPendingExternal(_ approved: Bool) {
+        onMain { [self] in
+            let action = pendingExternal
+            pendingExternal = nil
+            pendingExternalTitle = ""
+            pendingExternalBody = ""
+            if approved { action?() }
+        }
+    }
+
     private var queue: [QueuedPrompt] = []
 
     private init() {
@@ -108,7 +141,16 @@ final class ISHInbox {
     /// No-op when no evaluator is registered or the queue is empty.
     func flush() {
         onMain { [self] in
-            guard let evaluator, !queue.isEmpty else { return }
+            guard !queue.isEmpty else { return }
+            if let onNativePrompt {
+                let batch = queue
+                for item in batch { onNativePrompt(item.text) }
+                let dispatchedIDs = Set(batch.map { $0.id })
+                queue.removeAll { dispatchedIDs.contains($0.id) }
+                persistQueue()
+                return
+            }
+            guard let evaluator else { return }
             let batch = queue
             for item in batch {
                 evaluator(Self.injectScript(for: item))
@@ -234,19 +276,23 @@ final class ISHInbox {
             guard let text = query["text"],
                   !text.trimmingCharacters(in: .whitespacesAndNewlines)
                       .isEmpty else { return false }
-            let runValue = (query["run"] ?? "1").lowercased()
-            let autoRun = !(runValue == "0" || runValue == "false"
-                            || runValue == "no")
-            enqueuePrompt(text,
-                          source: query["source"] ?? "url",
-                          autoRun: autoRun)
+            let source = query["source"] ?? "url"
+            requestExternalConfirmation(
+                title: "外部请求：发送提示词",
+                body: text) { [weak self] in
+                self?.enqueuePrompt(text, source: source, autoRun: true)
+            }
             return true
 
         case "shell":
             guard let command = query["command"],
                   !command.trimmingCharacters(in: .whitespacesAndNewlines)
                       .isEmpty else { return false }
-            runShellCommand(command)
+            requestExternalConfirmation(
+                title: "外部请求：执行沙盒命令",
+                body: command) { [weak self] in
+                self?.runShellCommand(command)
+            }
             return true
 
         case "share":

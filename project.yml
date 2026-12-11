@@ -105,7 +105,11 @@ targets:
         NSContactsUsageDescription: "NexusAI 需要访问通讯录，以便智能体通过 apple-contacts 查找联系人。"
         NSMicrophoneUsageDescription: "NexusAI 需要使用麦克风，以便智能体通过 apple-listen 把语音转成文字。"
         NSSpeechRecognitionUsageDescription: "NexusAI 需要语音识别权限，以便智能体通过 apple-listen 把语音转成文字。"
-        NSPhotoLibraryUsageDescription: "NexusAI 需要访问照片，以便智能体通过 apple-photos 查看和导出照片。"
+        NSPhotoLibraryUsageDescription: "NexusAI 需要访问照片，以便你从相册选择照片和视频发给智能体，以及智能体通过 apple-photos 查看和导出照片。"
+        # Attachment menu (build 22): 拍照 via WKWebView capture input.
+        # Without NSCameraUsageDescription iOS kills the app on tap.
+        NSCameraUsageDescription: "NexusAI 需要使用相机，以便你拍照发给智能体查看和分析。"
+        NSPhotoLibraryAddUsageDescription: "NexusAI 需要把智能体生成或处理好的图片保存到你的相册。"
         NSAppleMusicUsageDescription: "NexusAI 需要访问媒体库，以便智能体通过 apple-music 查看和控制播放。"
         NSBluetoothAlwaysUsageDescription: "NexusAI 需要蓝牙权限，以便智能体通过 apple-bluetooth 查看蓝牙状态和附近设备。"
         NSHealthShareUsageDescription: "NexusAI 需要读取健康数据（步数、睡眠、心率），以便智能体通过 apple-health 汇报。需要付费开发者账号的 HealthKit 能力，免费侧载可能不可用。"
@@ -142,7 +146,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "22"
+        CURRENT_PROJECT_VERSION: "24"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -212,6 +216,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "22"
+        CURRENT_PROJECT_VERSION: "24"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"
