@@ -46,7 +46,7 @@ final class ISHInbox {
     private var evaluator: ((String) -> Void)?
 
     /// Native UI handler (build 24): receives prompt text on main queue.
-    var onNativePrompt: ((String) -> Void)?
+    var onNativePrompt: (@MainActor (String) -> Void)?
 
     /// Pending external URL action awaiting user confirmation.
     /// Posted via NotificationCenter "ISHInboxConfirmExternal" with
@@ -144,7 +144,7 @@ final class ISHInbox {
             guard !queue.isEmpty else { return }
             if let onNativePrompt {
                 let batch = queue
-                for item in batch { onNativePrompt(item.text) }
+                for item in batch { MainActor.assumeIsolated { onNativePrompt(item.text) } }
                 let dispatchedIDs = Set(batch.map { $0.id })
                 queue.removeAll { dispatchedIDs.contains($0.id) }
                 persistQueue()

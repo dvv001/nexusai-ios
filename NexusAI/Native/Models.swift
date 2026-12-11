@@ -145,7 +145,7 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-struct AttachmentRef: Codable, Identifiable, Equatable, Hashable {
+struct AttachmentRef: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var name: String
     var guestPath: String

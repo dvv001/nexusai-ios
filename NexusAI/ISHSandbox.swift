@@ -36,7 +36,7 @@ import Foundation
 
 /// Result of one sandbox command, shaped for model consumption: text is
 /// already lossy-decoded and char-truncated (see ISHSandbox).
-struct ShellResult {
+struct ShellResult: Sendable {
     let stdout: String
     let stderr: String
     let exitCode: Int

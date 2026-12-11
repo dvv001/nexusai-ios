@@ -426,8 +426,9 @@ struct ChatView: View {
     private func processFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         processing = true
-        var inlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
+        let initialInlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
         Task.detached(priority: .userInitiated) {
+            var inlineBytes = initialInlineBytes
             var failures = 0
             for url in urls {
                 if let item = AttachProcessor.save(
@@ -467,8 +468,9 @@ struct ChatView: View {
 
     private func processPhotos(_ items: [PhotosPickerItem]) {
         processing = true
-        var inlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
+        let initialInlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
         Task.detached(priority: .userInitiated) {
+            var inlineBytes = initialInlineBytes
             var failures = 0
             for item in items {
                 let type = item.supportedContentTypes.first

@@ -87,14 +87,14 @@ final class AppStore: ObservableObject {
 
     // MARK: - File location
 
-    private static var storeDirectoryURL: URL {
+    nonisolated private static var storeDirectoryURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("NexusAI", isDirectory: true)
     }
 
-    private static var storeFileURL: URL {
+    nonisolated private static var storeFileURL: URL {
         return storeDirectoryURL.appendingPathComponent("store.json")
     }
 
@@ -102,7 +102,7 @@ final class AppStore: ObservableObject {
 
     /// On-disk shape. Deliberately separate from the backup shape so the
     /// two can evolve independently; both are key-free.
-    private struct PersistedState: Codable, Equatable {
+    nonisolated private struct PersistedState: Codable, Equatable {
         var version: Int = 1
         var sessions: [ChatSession] = []
         var providers: [ProviderConfig] = []
@@ -199,14 +199,15 @@ final class AppStore: ObservableObject {
             let before = snapshot()
             let state = AppStore.normalized(before)
             if state != before { apply(state) }
-            var ok = true
-            var failure: String?
             // Sync on the serial writer queue: any already-queued
             // debounced write of an older snapshot lands first, so it
             // can never overwrite this newer forced write.
-            writerQueue.sync {
-                do { try AppStore.write(state) }
-                catch { ok = false; failure = error.localizedDescription }
+            let result = writerQueue.sync { Result { try AppStore.write(state) } }
+            let ok: Bool
+            let failure: String?
+            switch result {
+            case .success: ok = true; failure = nil
+            case .failure(let error): ok = false; failure = error.localizedDescription
             }
             if ok {
                 lastSaveError = nil
@@ -246,7 +247,7 @@ final class AppStore: ObservableObject {
 
     /// Encode + atomic write. Runs on the writer queue; `state` is a
     /// value-type snapshot, so no main-actor state is touched here.
-    private static func write(_ state: PersistedState) throws {
+    nonisolated private static func write(_ state: PersistedState) throws {
         try FileManager.default.createDirectory(at: storeDirectoryURL,
                                                 withIntermediateDirectories: true)
         let encoder = JSONEncoder()
@@ -509,7 +510,7 @@ final class AppStore: ObservableObject {
 // MARK: - Backup export / import (native + legacy WebApp)
 
 extension AppStore {
-    enum BackupError: Error, LocalizedError {
+    nonisolated enum BackupError: Error, LocalizedError {
         case tooLarge
         case notJSON
         case notNexusAIBackup
@@ -532,7 +533,7 @@ extension AppStore {
     /// structurally cannot contain an API key. `memory` (not `memories`)
     /// and the providers {list, activeId} wrapper mirror the legacy
     /// backup keys; `usage` is the native per-day array.
-    private struct BackupFile: Codable {
+    nonisolated private struct BackupFile: Codable {
         struct ProviderList: Codable {
             var list: [ProviderConfig]
             var activeId: String

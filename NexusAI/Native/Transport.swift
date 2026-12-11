@@ -25,13 +25,13 @@ import Foundation
 
 // MARK: - Internal wire shapes
 
-struct WireToolCall {
+struct WireToolCall: Sendable {
     var id: String
     var name: String
     var argumentsJSON: String
 }
 
-struct WireMessage {
+struct WireMessage: Sendable {
     var role: String                 // user | assistant | tool
     var text: String = ""
     var toolCalls: [WireToolCall] = []   // assistant only
@@ -40,7 +40,7 @@ struct WireMessage {
     var images: [Data] = []              // current user turn only, JPEG/PNG
 }
 
-struct TransportResult {
+struct TransportResult: Sendable {
     var text: String
     var toolCalls: [WireToolCall]
     var promptTokens: Int
@@ -537,7 +537,7 @@ enum AgentTransport {
     // MARK: - Streaming (SSE, both protocols)
 
     /// Shared last-activity stamp for the idle watchdog.
-    private final class ActivityBox {
+    private final class ActivityBox: @unchecked Sendable {
         private let lock = NSLock()
         private var last = Date()
         func touch() { lock.lock(); last = Date(); lock.unlock() }

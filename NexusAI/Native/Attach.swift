@@ -10,7 +10,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// One attachment staged in the chat input bar, not yet sent.
-struct PendingAttachment: Identifiable {
+struct PendingAttachment: Identifiable, Sendable {
     let id = UUID()
     var ref: AttachmentRef
     /// JPEG data for inline vision, nil when over budget / not an image.

@@ -28,7 +28,7 @@ struct ToolDef {
     }
 }
 
-struct ToolOutcome {
+struct ToolOutcome: Sendable {
     var text: String
     var isError: Bool = false
     var askQuestion: String? = nil
@@ -163,7 +163,7 @@ enum AgentTools {
     /// Resume-once box: stop() can abandon the wait while the
     /// sandbox serial queue still runs the command to completion
     /// (the queue has no cancellation; the result is discarded).
-    private final class ResumeBox {
+    private final class ResumeBox: @unchecked Sendable {
         private let lock = NSLock()
         private var resumed = false
         private var continuation: CheckedContinuation<ToolOutcome, Never>?
