@@ -43,6 +43,30 @@
           blocks.push({ type: 'tool_use', id: tc.id, name: tc.function.name, input });
         }
         out.push({ role: 'assistant', content: blocks });
+      } else if (msg.role === 'user' && Array.isArray(msg.images) && msg.images.length) {
+        // Vision turn: text block + base64 image blocks.
+        const blocks = [{ type: 'text', text: String(msg.content || '') || '（空）' }];
+        for (const img of msg.images) {
+          const m = /^data:([^;]+);base64,(.*)$/.exec(img.dataUrl || '');
+          if (m) {
+            blocks.push({
+              type: 'image',
+              source: { type: 'base64', media_type: m[1], data: m[2] }
+            });
+          }
+        }
+        const last = out[out.length - 1];
+        if (last && last.role === 'user' && typeof last.content === 'string') {
+          // Anthropic requires alternating roles: fold the prior user
+          // text into this message instead of two user turns in a row.
+          blocks[0].text = last.content + '\n\n' + blocks[0].text;
+          out[out.length - 1] = { role: 'user', content: blocks };
+        } else if (last && last.role === 'user' && Array.isArray(last.content) &&
+                   last.content.length && last.content[0].type === 'tool_result') {
+          last.content.push.apply(last.content, blocks);
+        } else {
+          out.push({ role: 'user', content: blocks });
+        }
       } else {
         const text = String(msg.content || '') || '（空）';
         const last = out[out.length - 1];
@@ -88,7 +112,26 @@
       };
     } else {
       headers['Authorization'] = 'Bearer ' + key;
-      body = { model, stream: useStream, messages };
+      // Vision turns carry transient msg.images; convert to OpenAI
+      // content parts and never leak the internal field to the API.
+      const wire = messages.map((m) => {
+        if (m.role === 'user' && Array.isArray(m.images) && m.images.length) {
+          return {
+            role: 'user',
+            content: [{ type: 'text', text: String(m.content || '') }].concat(
+              m.images.map((img) => ({
+                type: 'image_url', image_url: { url: img.dataUrl }
+              })))
+          };
+        }
+        if (m.images) {
+          const clean = Object.assign({}, m);
+          delete clean.images;
+          return clean;
+        }
+        return m;
+      });
+      body = { model, stream: useStream, messages: wire };
       if (tools && tools.length) body.tools = tools;
       if (!isReasoning(model)) {
         const t = Number(state.api.temperature);

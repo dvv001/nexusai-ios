@@ -164,6 +164,7 @@
       '## 工具',
       '用 shell_execute 跑命令。原生命令：apple-weather（裸跑按定位查天气）、apple-calendar list（日程）、apple-reminders list（提醒）、apple-contacts、apple-speak "文字"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-music、ffmpeg、minis-browser-use（浏览器）、apple-drive（网盘）、nexus-proxy。命令 --help 看用法。工作区 /var/nexus 持久化，/root/workspace 是同一目录。',
       '每个工具调用必须带 tool_title：5-10 个字、中文、给用户看，如「获取当前天气」。',
+      '用户通过「+」添加的附件存在沙盒 /var/nexus/inbox/，消息末尾会列出路径；按路径用工具读取，不要让用户重新发。',
       '',
       '## 执行纪律',
       '- 需要数据就立刻调工具，不要描述意图，不要说「我来帮你查」然后停下。',
@@ -395,11 +396,19 @@
      hooks: onText(fullText), onToolStart({title,name}), onToolDone({title,name,ms,ok,detail}),
             onShellStart(cmd,title), onShellDone(cmd,text,exitCode)
      Returns {messages: new messages appended this turn, usageTokens}. */
-  async function runTurn(userText, history, hooks) {
+  async function runTurn(userText, history, hooks, opts) {
     hooks = hooks || {};
+    opts = opts || {};
+    const userMsg = { role: 'user', content: userText };
+    // Vision images ride along for this turn only; the persisted
+    // message (appended below) stays text so localStorage and later
+    // turns never carry megabytes of base64.
+    if (Array.isArray(opts.images) && opts.images.length) {
+      userMsg.images = opts.images;
+    }
     const messages = [{ role: 'system', content: systemPrompt() }]
       .concat(sanitizeHistory(history))
-      .concat([{ role: 'user', content: userText }]);
+      .concat([userMsg]);
     const appended = [{ role: 'user', content: userText }];
     const repeatGuard = createRepeatGuard();
     let usageTokens = 0;

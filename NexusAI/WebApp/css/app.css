@@ -123,6 +123,26 @@ html[data-theme="dark"] {
 .round-btn.send.ready { background: var(--accent); color: var(--on-accent); }
 .round-btn.send.stop { background: var(--danger); color: #fff; font-size: 15px; }
 
+/* Attachment chips above the composer */
+#attachBar { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 4px 8px; }
+.attach-chip {
+  display: flex; align-items: center; gap: 8px; max-width: 100%;
+  background: var(--accent-soft); border: 1px solid var(--border);
+  border-left: 3px solid var(--accent); border-radius: 10px; padding: 7px 8px 7px 10px;
+}
+.attach-chip .a-ic { color: var(--accent); font-size: 15px; flex: none; }
+.attach-chip .a-main { min-width: 0; }
+.attach-chip .a-name {
+  font-size: 13.5px; font-weight: 600; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 46vw;
+}
+.attach-chip .a-meta { color: var(--muted); font-size: 11.5px; }
+.attach-chip .a-del {
+  flex: none; width: 26px; height: 26px; border-radius: 8px;
+  background: var(--card); color: var(--muted); font-size: 15px; line-height: 1;
+}
+.attach-chip.saving { opacity: .65; }
+
 /* Sheet */
 #sheetScrim { position: fixed; inset: 0; z-index: 66; background: rgba(6,18,18,.35); }
 #sheet {

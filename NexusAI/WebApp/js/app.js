@@ -312,6 +312,104 @@
   }
   $('sheetScrim').addEventListener('click', closeSheet);
 
+  /* ===== Attachments (js/attach.js): files/photos/camera -> sandbox
+     inbox, chips above the composer, paths ride in the message. ===== */
+  let pendingAttachments = []; // {id,status,name,size,kind,path,dataUrl}
+  const ATTACH_ICONS = { image: '▦', video: '▶', file: '▤' };
+  function attachVision(att) {
+    return att.kind === 'image' && Boolean(att.dataUrl) &&
+      Nexus.attach.modelSupportsVision(state.api.model);
+  }
+  function renderAttachBar() {
+    const bar = $('attachBar');
+    bar.innerHTML = '';
+    bar.classList.toggle('hidden', !pendingAttachments.length);
+    for (const att of pendingAttachments) {
+      const chip = document.createElement('div');
+      chip.className = 'attach-chip' + (att.status === 'saving' ? ' saving' : '');
+      let meta;
+      if (att.status === 'saving') meta = '保存到沙盒中…';
+      else if (att.kind === 'image') {
+        meta = Nexus.attach.fmtSize(att.size) +
+          (attachVision(att) ? ' · 随消息发送' : ' · 已存沙盒');
+      } else {
+        meta = Nexus.attach.fmtSize(att.size) + ' · 已存沙盒';
+      }
+      chip.innerHTML = '<span class="a-ic">' + (ATTACH_ICONS[att.kind] || '▤') + '</span>' +
+        '<span class="a-main"><span class="a-name"></span>' +
+        '<span class="a-meta"></span></span>' +
+        '<button class="a-del" aria-label="移除附件">×</button>';
+      chip.querySelector('.a-name').textContent = att.name;
+      chip.querySelector('.a-meta').textContent = meta;
+      chip.querySelector('.a-del').addEventListener('click', () => {
+        pendingAttachments = pendingAttachments.filter((a) => a.id !== att.id);
+        renderAttachBar();
+        syncComposer();
+        if (att.path) {
+          Nexus.native.shell('rm -f ' + util.shellQuote(att.path), 30).catch(() => {});
+        }
+      });
+      bar.appendChild(chip);
+    }
+    positionTerm();
+  }
+  async function addFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return;
+    if (pendingAttachments.length + files.length > 10) {
+      toast('一次最多带 10 个附件');
+      return;
+    }
+    // Dedupe against pending chips and whatever already sits in inbox.
+    const taken = new Set(pendingAttachments.map((a) => a.name));
+    try {
+      const r = await Nexus.native.shell(
+        'ls ' + util.shellQuote(Nexus.attach.INBOX_DIR) + ' 2>/dev/null', 30);
+      String(r.stdout || '').split('\n').forEach((n) => { if (n.trim()) taken.add(n.trim()); });
+    } catch (_) { /* saveToInbox will surface bridge errors per file */ }
+    for (const file of files) {
+      const att = {
+        id: util.uid('att'), status: 'saving',
+        name: Nexus.attach.safeName(file.name), size: file.size,
+        kind: Nexus.attach.kindOf(file), path: null, dataUrl: null
+      };
+      pendingAttachments.push(att);
+      renderAttachBar();
+      syncComposer();
+      try {
+        const saved = await Nexus.attach.saveToInbox(file, {
+          shell: (cmd, t) => Nexus.native.shell(cmd, t),
+          quote: util.shellQuote,
+          taken
+        });
+        Object.assign(att, saved, { status: 'ready' });
+        if (!pendingAttachments.includes(att)) {
+          // Removed while saving: don't leave an orphan in the inbox.
+          Nexus.native.shell('rm -f ' + util.shellQuote(saved.path), 30).catch(() => {});
+        }
+      } catch (e) {
+        pendingAttachments = pendingAttachments.filter((a) => a.id !== att.id);
+        toast(e.message || String(e));
+        store.logEvent('error', '附件保存失败：' + (e.message || e));
+      }
+      renderAttachBar();
+      syncComposer();
+    }
+  }
+  function pickFiles(mode) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.style.display = 'none';
+    if (mode === 'media') { input.accept = 'image/*,video/*'; input.multiple = true; }
+    else if (mode === 'camera') { input.accept = 'image/*'; input.capture = 'environment'; }
+    else { input.multiple = true; } // any file
+    const cleanup = () => setTimeout(() => input.remove(), 500);
+    input.addEventListener('change', () => { addFiles(input.files); cleanup(); });
+    input.addEventListener('cancel', cleanup);
+    document.body.appendChild(input);
+    input.click();
+  }
+
   /* ===== Top-right menu / model / plus / slash ===== */
   $('menuBtn').addEventListener('click', () => {
     openSheet([
@@ -329,6 +427,18 @@
   $('modelBtn').addEventListener('click', openSettings);
   $('plusBtn').addEventListener('click', () => {
     openSheet([
+      {
+        label: '添加文件', sub: '任意文件，存入沙盒 /var/nexus/inbox（单文件 ≤20 MB）',
+        onTap: () => pickFiles('file')
+      },
+      {
+        label: '选择照片和视频', sub: '图片随消息发送（模型支持时），视频存沙盒',
+        onTap: () => pickFiles('media')
+      },
+      {
+        label: '拍照', sub: '拍一张发给 agent',
+        onTap: () => pickFiles('camera')
+      },
       {
         label: '打开浏览器', sub: '与 agent 共用标签页',
         onTap: async () => {
@@ -397,7 +507,10 @@
   function syncComposer() {
     box.style.height = 'auto';
     box.style.height = Math.min(box.scrollHeight, 120) + 'px';
-    sendBtn.classList.toggle('ready', Boolean(box.value.trim()) && !state.isExecuting);
+    const hasReadyAtt = pendingAttachments.some((a) => a.status === 'ready');
+    const hasSavingAtt = pendingAttachments.some((a) => a.status === 'saving');
+    sendBtn.classList.toggle('ready',
+      (Boolean(box.value.trim()) || hasReadyAtt) && !hasSavingAtt && !state.isExecuting);
     sendBtn.classList.toggle('stop', state.isExecuting);
     const wantIcon = state.isExecuting ? '■' : '↑';
     if (sendBtn.dataset.icon !== wantIcon) {
@@ -420,16 +533,32 @@
       return;
     }
     const text = box.value.trim();
-    if (!text) return;
+    const atts = pendingAttachments.filter((a) => a.status === 'ready');
+    if (!text && !atts.length) return;
+    if (pendingAttachments.some((a) => a.status === 'saving')) {
+      toast('附件还在保存到沙盒，稍等一下');
+      return;
+    }
+    const vision = Nexus.attach.modelSupportsVision(state.api.model);
+    atts.forEach((a) => { a.vision = vision; });
+    const sendText = (text || '请查看附件。') + Nexus.attach.buildAttachmentNote(atts);
+    const images = atts
+      .filter((a) => a.kind === 'image' && a.vision && a.dataUrl)
+      .map((a) => ({ dataUrl: a.dataUrl }));
+    pendingAttachments = [];
+    renderAttachBar();
     $('homePage').classList.add('hidden');
     Nexus.settings.close();
     closeTerminal();
     box.value = '';
-    const session = ensureSession(text);
+    const session = ensureSession(text || (atts[0] && atts[0].name));
     $('sessionTitle').textContent = session.title;
     const empty = stream.querySelector('.empty-hint');
     if (empty) empty.remove();
-    userBubble(text);
+    userBubble(text + (atts.length
+      ? (text ? '\n' : '') + atts.map((a) =>
+          '附件：' + a.name + '（' + Nexus.attach.fmtSize(a.size) + '）').join('\n')
+      : ''));
     const block = assistantBlock();
     block.body.innerHTML = '<span class="typing">思考中…</span>';
 
@@ -450,7 +579,7 @@
     };
     try {
       const history = session.messages.slice(-40);
-      const result = await Nexus.agent.runTurn(text, history, {
+      const result = await Nexus.agent.runTurn(sendText, history, {
         onText: (full) => {
           // Throttle markdown re-render during streaming; the final
           // text is rendered unconditionally after runTurn returns.
@@ -479,7 +608,7 @@
         },
         onShellStart: (cmd) => termShow(cmd),
         onShellDone: (cmd, text2) => termDone(text2)
-      });
+      }, { images });
       clearTimeout(streamTimer); streamTimer = null; streamPending = null;
       session.messages = session.messages.concat(result.messages);
       session.updatedAt = Date.now();
@@ -493,7 +622,7 @@
       // (user msg, tool calls + results) so history stays truthful
       // and the visible bubbles do not vanish on reload.
       const partial = (e && Array.isArray(e.appended) && e.appended.length)
-        ? e.appended : [{ role: 'user', content: text }];
+        ? e.appended : [{ role: 'user', content: sendText }];
       if (e && e.name === 'AbortError') {
         block.body.innerHTML += '<div class="error-line">已停止</div>';
         session.messages = Nexus.agent.sanitizeHistory(
