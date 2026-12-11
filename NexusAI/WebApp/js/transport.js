@@ -21,10 +21,19 @@
     for (const msg of messages) {
       if (msg.role === 'system') continue;
       if (msg.role === 'tool') {
-        out.push({
-          role: 'user',
-          content: [{ type: 'tool_result', tool_use_id: msg.tool_call_id, content: String(msg.content || '') }]
-        });
+        // Anthropic wants all tool_result blocks for one assistant turn
+        // merged into a single user message.
+        const block = {
+          type: 'tool_result', tool_use_id: msg.tool_call_id,
+          content: String(msg.content || '')
+        };
+        const last = out[out.length - 1];
+        if (last && last.role === 'user' && Array.isArray(last.content) &&
+            last.content.length && last.content[0].type === 'tool_result') {
+          last.content.push(block);
+        } else {
+          out.push({ role: 'user', content: [block] });
+        }
       } else if (msg.role === 'assistant' && msg.tool_calls && msg.tool_calls.length) {
         const blocks = [];
         if (msg.content) blocks.push({ type: 'text', text: msg.content });
@@ -78,25 +87,51 @@
       if (useStream) body.stream_options = { include_usage: true };
     }
 
-    const response = await fetch(endpoint, {
-      method: 'POST', headers, body: JSON.stringify(body), signal
-    });
-    if (!response.ok) {
-      let msg = 'HTTP ' + response.status;
-      try {
-        const d = await response.json();
-        msg = (d && d.error && d.error.message) || JSON.stringify(d);
-      } catch (_) {
-        try { msg = (await response.text()) || msg; } catch (__) {}
+    // Hard timeout so a hung connection does not spin forever; the
+    // user's stop button (outer signal) still aborts immediately.
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 300000);
+    const onOuterAbort = () => ctrl.abort();
+    if (signal) {
+      if (signal.aborted) ctrl.abort();
+      else signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST', headers, body: JSON.stringify(body), signal: ctrl.signal
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
+      if (timedOut) throw new Error('请求超时（5 分钟无响应），已中断');
+      throw e;
+    }
+    try {
+      if (!response.ok) {
+        let msg = 'HTTP ' + response.status;
+        try {
+          const text = await response.text();
+          try {
+            const d = JSON.parse(text);
+            msg = (d && d.error && d.error.message) || text || msg;
+          } catch (_) { msg = text || msg; }
+        } catch (_) {}
+        throw new Error(msg);
       }
-      throw new Error(msg);
+      if (useStream && response.body && response.body.getReader) {
+        return await readStream(response, anthropic, onText);
+      }
+      const data = await response.json();
+      return parseWhole(data, anthropic);
+    } catch (e) {
+      if (timedOut) throw new Error('请求超时（5 分钟），已中断');
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onOuterAbort);
     }
-
-    if (useStream && response.body && response.body.getReader) {
-      return readStream(response, anthropic, onText);
-    }
-    const data = await response.json();
-    return parseWhole(data, anthropic);
   }
 
   function parseWhole(data, anthropic) {
@@ -202,8 +237,13 @@
       buffer = lines.pop() || '';
       for (const l of lines) handle(l);
     }
-    if (streamError && !content && !callsByIndex.size && !anthropicBlocks.size) {
-      throw new Error(streamError);
+    if (streamError) {
+      if (!content && !callsByIndex.size && !anthropicBlocks.size) {
+        throw new Error(streamError);
+      }
+      // Partial result arrived before the error: keep it, but say so
+      // instead of silently presenting a truncated answer as complete.
+      content += '\n\n[流式输出中断：' + streamError + ']';
     }
     const toolCalls = [];
     if (anthropic) {

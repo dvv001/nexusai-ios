@@ -9,6 +9,8 @@
   let sessions = [];
   let currentId = null;
   const MAX_SESSIONS = 50;
+  const MAX_MESSAGES_PER_SESSION = 200;
+  let quotaWarned = false;
 
   function loadSessions() {
     const arr = store.ls.getJson(store.SESSIONS_KEY, []);
@@ -40,7 +42,30 @@
   function saveSessions() {
     sessions.sort((a, b) => b.updatedAt - a.updatedAt);
     if (sessions.length > MAX_SESSIONS) sessions = sessions.slice(0, MAX_SESSIONS);
-    store.ls.setJson(store.SESSIONS_KEY, sessions);
+    for (const s of sessions) {
+      if (s.messages.length > MAX_MESSAGES_PER_SESSION) {
+        s.messages = Nexus.agent.sanitizeHistory(
+          s.messages.slice(-MAX_MESSAGES_PER_SESSION));
+      }
+    }
+    if (store.ls.setJson(store.SESSIONS_KEY, sessions)) return;
+    // localStorage quota: shed oldest sessions / longest histories and
+    // retry instead of silently losing the save.
+    while (sessions.length > 1 && !store.ls.setJson(store.SESSIONS_KEY, sessions)) {
+      sessions.pop();
+    }
+    if (!store.ls.setJson(store.SESSIONS_KEY, sessions) && sessions.length) {
+      const s = sessions[0];
+      while (s.messages.length > 10 &&
+             !store.ls.setJson(store.SESSIONS_KEY, sessions)) {
+        s.messages = Nexus.agent.sanitizeHistory(s.messages.slice(-Math.ceil(s.messages.length / 2)));
+      }
+    }
+    if (!quotaWarned) {
+      quotaWarned = true;
+      store.logEvent('error', '本地存储已满，已自动裁剪旧会话');
+      setTimeout(() => toast('本地存储已满，已自动裁剪旧会话'), 0);
+    }
   }
   function currentSession() {
     return sessions.find((s) => s.id === currentId) || null;
@@ -162,8 +187,18 @@
     $('sessionTitle').textContent = s ? s.title : '新对话';
     stream.innerHTML = '';
     if (!s || !s.messages.length) { renderEmpty(); updateCtxLine(); return; }
+    // Render only the tail of very long sessions; full history stays saved.
+    const RENDER_CAP = 120;
+    const msgs = s.messages.length > RENDER_CAP
+      ? s.messages.slice(-RENDER_CAP) : s.messages;
+    if (msgs.length < s.messages.length) {
+      const hint = document.createElement('div');
+      hint.className = 'empty-hint';
+      hint.textContent = '（更早的 ' + (s.messages.length - msgs.length) + ' 条消息未显示）';
+      stream.appendChild(hint);
+    }
     let block = null;
-    for (const m of s.messages) {
+    for (const m of msgs) {
       if (m.role === 'user') { userBubble(m.content); block = null; }
       else if (m.role === 'assistant') {
         if (!block) block = assistantBlock();
@@ -178,42 +213,15 @@
         }
         if (m.content) block.body.innerHTML = mdToHtml(m.content);
       } else if (m.role === 'tool' && block) {
+        // Results arrive in call order: fill the FIRST empty detail.
         const details = block.toolZone.querySelectorAll('.tool-detail');
-        const last = details[details.length - 1];
-        if (last && !last.textContent) last.textContent = String(m.content || '').slice(0, 8000);
+        for (const d of details) {
+          if (!d.textContent) { d.textContent = String(m.content || '').slice(0, 8000); break; }
+        }
       }
     }
     scrollBottom();
     updateCtxLine();
-  }
-
-  function renderSessionList() {
-    const list = $('sessionList');
-    list.innerHTML = '';
-    for (const s of sessions) {
-      const item = document.createElement('div');
-      item.className = 'session-item' + (s.id === currentId ? ' active' : '');
-      const when = new Date(s.updatedAt);
-      const timeStr = (when.getMonth() + 1) + '/' + when.getDate() + ' ' +
-        String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0');
-      item.innerHTML = '<div class="st"><div class="stitle"></div><div class="stime">' + timeStr + '</div></div>' +
-        '<button class="sdel" aria-label="删除">×</button>';
-      item.querySelector('.stitle').textContent = s.title;
-      item.addEventListener('click', () => {
-        currentId = s.id;
-        closeDrawer();
-        renderSession();
-      });
-      item.querySelector('.sdel').addEventListener('click', (e) => {
-        e.stopPropagation();
-        sessions = sessions.filter((x) => x.id !== s.id);
-        if (currentId === s.id) currentId = null;
-        saveSessions();
-        renderSessionList();
-        renderSession();
-      });
-      list.appendChild(item);
-    }
   }
 
   /* ===== Context usage line ===== */
@@ -294,25 +302,6 @@
   }
   $('sheetScrim').addEventListener('click', closeSheet);
 
-  /* ===== Drawer ===== */
-  function openDrawer() {
-    renderSessionList();
-    $('drawerScrim').classList.remove('hidden');
-    $('drawer').classList.remove('hidden');
-  }
-  function closeDrawer() {
-    $('drawerScrim').classList.add('hidden');
-    $('drawer').classList.add('hidden');
-  }
-  $('backBtn').addEventListener('click', showHome);
-  $('drawerScrim').addEventListener('click', closeDrawer);
-  $('newChatBtn').addEventListener('click', () => {
-    currentId = null;
-    closeDrawer();
-    renderSession();
-    $('missionTextarea').focus();
-  });
-
   /* ===== Top-right menu / model / plus / slash ===== */
   $('menuBtn').addEventListener('click', () => {
     openSheet([
@@ -376,90 +365,9 @@
     } catch (e) { toast('语音不可用：' + e.message); }
   });
 
-  /* ===== Settings ===== */
-  function openSettings() {
-    closeDrawer();
-    const preset = $('cfgPreset');
-    preset.innerHTML = '';
-    for (const [k, v] of Object.entries(store.PRESETS)) {
-      const o = document.createElement('option');
-      o.value = k; o.textContent = v.name;
-      preset.appendChild(o);
-    }
-    const custom = document.createElement('option');
-    custom.value = ''; custom.textContent = '自定义';
-    preset.appendChild(custom);
-    const match = Object.entries(store.PRESETS)
-      .find(([, v]) => v.baseUrl === state.api.baseUrl);
-    preset.value = match ? match[0] : '';
-    $('cfgBaseUrl').value = state.api.baseUrl;
-    $('cfgApiKey').value = state.api.apiKey;
-    $('cfgModel').value = state.api.model;
-    $('cfgStream').checked = state.api.stream;
-    $('cfgSaved').textContent = '';
-    $('settingsPage').classList.remove('hidden');
-    refreshSandboxStatus();
-    refreshSchedules();
-  }
-  $('settingsBtn').addEventListener('click', openSettings);
-  $('settingsBack').addEventListener('click', () => $('settingsPage').classList.add('hidden'));
-  $('cfgPreset').addEventListener('change', (e) => {
-    const p = store.PRESETS[e.target.value];
-    if (p) { $('cfgBaseUrl').value = p.baseUrl; $('cfgModel').value = p.model; }
-  });
-  $('cfgSave').addEventListener('click', () => {
-    state.api.baseUrl = $('cfgBaseUrl').value.trim();
-    state.api.apiKey = $('cfgApiKey').value.trim();
-    state.api.model = $('cfgModel').value.trim();
-    state.api.stream = $('cfgStream').checked;
-    store.saveApi();
-    $('cfgSaved').textContent = '已保存';
-    paintModel();
-    updateCtxLine();
-  });
-  async function refreshSandboxStatus() {
-    const el = $('sandboxStatus');
-    if (!Nexus.native.available) { el.textContent = '原生桥未注入（网页预览模式）'; return; }
-    try {
-      const st = await Nexus.native.call('workspace', 'folderStatus', {});
-      el.textContent = '工作区 /var/nexus 已就绪' +
-        (st && st.externalMounted ? '；外部文件夹已挂载 /var/external' : '；外部文件夹未绑定');
-    } catch (e) {
-      el.textContent = '沙盒状态读取失败：' + e.message;
-    }
-  }
-  $('pickFolderBtn').addEventListener('click', async () => {
-    try {
-      await Nexus.native.call('workspace', 'pickFolder', {});
-      toast('已绑定，下次打开 App 生效');
-    } catch (e) { toast(e.message); }
-  });
-  async function refreshSchedules() {
-    const el = $('scheduleList');
-    if (!Nexus.native.available) { el.textContent = '—'; return; }
-    try {
-      const data = await Nexus.native.call('schedule', 'list', {});
-      const items = (data && (data.schedules || data.items)) || (Array.isArray(data) ? data : []);
-      if (!items.length) { el.textContent = '暂无。直接对我说「每天8点查天气」即可建。'; return; }
-      el.innerHTML = '';
-      for (const it of items) {
-        const row = document.createElement('div');
-        row.className = 'sched-row';
-        const time = String(it.hour).padStart(2, '0') + ':' + String(it.minute).padStart(2, '0');
-        row.innerHTML = '<span class="grow"></span><button class="del">删除</button>';
-        row.querySelector('.grow').textContent = time + ' ' + (it.title || it.payload || '');
-        row.querySelector('.del').addEventListener('click', async () => {
-          try {
-            await Nexus.native.call('schedule', 'delete', { id: it.id });
-            refreshSchedules();
-          } catch (e) { toast(e.message); }
-        });
-        el.appendChild(row);
-      }
-    } catch (e) {
-      el.textContent = '读取失败：' + e.message;
-    }
-  }
+  /* ===== Settings (Minis-style, js/settings.js) ===== */
+  function openSettings() { Nexus.settings.open(); }
+  $('backBtn').addEventListener('click', showHome);
 
   /* ===== Model paint ===== */
   function paintModel() {
@@ -530,15 +438,27 @@
       session.messages = session.messages.concat(result.messages);
       session.updatedAt = Date.now();
       saveSessions();
-      if (result.finalText) block.body.innerHTML = mdToHtml(result.finalText);
+      block.body.innerHTML = result.finalText
+        ? mdToHtml(result.finalText)
+        : '<span class="typing">（模型没有返回内容）</span>';
     } catch (e) {
       if (e && e.name === 'AbortError') {
         block.body.innerHTML += '<div class="error-line">已停止</div>';
         session.messages.push({ role: 'user', content: text });
+        session.messages.push({ role: 'assistant', content: '（已停止）' });
         session.updatedAt = Date.now();
         saveSessions();
+        store.logEvent('info', '用户停止了本轮');
       } else {
-        block.body.innerHTML = '<div class="error-line">' + util.escHtml(e.message || String(e)) + '</div>';
+        const msg = e.message || String(e);
+        block.body.innerHTML = '<div class="error-line">' + util.escHtml(msg) + '</div>';
+        // Persist the failed turn too, so the bubble the user saw does
+        // not vanish on reload and context stays truthful.
+        session.messages.push({ role: 'user', content: text });
+        session.messages.push({ role: 'assistant', content: '（出错：' + msg + '）' });
+        session.updatedAt = Date.now();
+        saveSessions();
+        store.logEvent('error', msg);
         if (!state.api.apiKey) openSettings();
       }
     } finally {
@@ -624,10 +544,18 @@
       });
       row.querySelector('.home-del').addEventListener('click', (e) => {
         e.stopPropagation();
-        sessions = sessions.filter((x) => x.id !== s.id);
-        if (currentId === s.id) currentId = null;
-        saveSessions();
-        renderHome();
+        openSheet([
+          {
+            label: '删除对话「' + s.title + '」', danger: true,
+            onTap: () => {
+              sessions = sessions.filter((x) => x.id !== s.id);
+              if (currentId === s.id) currentId = null;
+              saveSessions();
+              renderHome();
+            }
+          },
+          { label: '取消', onTap: () => {} }
+        ]);
       });
       list.appendChild(row);
     }
@@ -722,7 +650,8 @@
     if (termBusy) { termPrint('上一条命令还在运行…\n'); return; }
     termBusy = true;
     try {
-      const wrapped = 'cd ' + JSON.stringify(termCwd) + ' 2>/dev/null; ' + cmd +
+      const wrapped = store.envPrefix() +
+        'cd ' + util.shellQuote(termCwd) + ' 2>/dev/null; ' + cmd +
         '; echo "__NEXUS_CWD__$PWD"';
       const r = await Nexus.native.shell(wrapped, 180);
       let out = String(r.stdout || '');
@@ -784,6 +713,29 @@
   });
 
   /* ===== Init ===== */
+  store.applyAppearance();
+  if (global.matchMedia) {
+    const mq = global.matchMedia('(prefers-color-scheme: dark)');
+    const onScheme = () => { if (store.loadAppearance() === 'system') store.applyAppearance(); };
+    if (mq.addEventListener) mq.addEventListener('change', onScheme);
+  }
+  Nexus.settings.init({
+    toast, openSheet, paintModel, updateCtxLine, renderHome,
+    getSessions: () => sessions,
+    replaceSessions: (arr) => {
+      sessions = (Array.isArray(arr) ? arr : [])
+        .filter((s) => s && s.id)
+        .map((s) => ({
+          id: s.id, title: s.title || '新对话',
+          createdAt: s.createdAt || Date.now(),
+          updatedAt: s.updatedAt || s.createdAt || Date.now(),
+          messages: Nexus.agent.sanitizeHistory(Array.isArray(s.messages) ? s.messages : [])
+        }));
+      currentId = sessions.length ? sessions[0].id : null;
+      saveSessions();
+      renderSession();
+    }
+  });
   loadSessions();
   if (sessions.length) currentId = sessions[0].id;
   paintModel();

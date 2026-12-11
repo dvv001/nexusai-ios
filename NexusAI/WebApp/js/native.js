@@ -22,13 +22,23 @@
 
   // Run one shell command in the Alpine sandbox. Returns
   // {stdout, stderr, exitCode, ...} as produced by the native side.
-  async function shell(command, timeoutSeconds) {
-    const data = await call('shell', 'exec', {
-      command: String(command || ''),
-      timeoutSeconds: timeoutSeconds || 120
-    });
-    if (typeof data === 'string') return { stdout: data, stderr: '', exitCode: 0 };
-    return data || { stdout: '', stderr: '', exitCode: 0 };
+  // Serialize shell executions: the guest kernel is single-process, and
+  // agent / terminal / mic / settings firing commands concurrently can
+  // interleave or starve each other. Queue FIFO; a queued command still
+  // runs even if an earlier one fails.
+  let shellQueue = Promise.resolve();
+  function shell(command, timeoutSeconds) {
+    const run = async () => {
+      const data = await call('shell', 'exec', {
+        command: String(command || ''),
+        timeoutSeconds: timeoutSeconds || 120
+      });
+      if (typeof data === 'string') return { stdout: data, stderr: '', exitCode: 0 };
+      return data || { stdout: '', stderr: '', exitCode: 0 };
+    };
+    const result = shellQueue.then(run, run);
+    shellQueue = result.then(() => {}, () => {});
+    return result;
   }
 
   Nexus.native = { available: Boolean(handler), call, shell };

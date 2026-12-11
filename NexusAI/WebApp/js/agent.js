@@ -149,6 +149,14 @@
     if (Array.isArray(memory) && memory.length) {
       memBlock = '\n\n## 长期记忆\n' + memory.slice(-30).map((m) => '- ' + m).join('\n');
     }
+    const skills = store.loadSkillsCache();
+    let skillBlock = '';
+    if (skills.length) {
+      skillBlock = '\n\n## 技能\n沙盒 /var/nexus/skills/ 下有技能文件：' +
+        skills.join('、') + '。任务相关时先用 file_read 读对应 .md 再照做。';
+    }
+    const soul = store.loadSoul().trim();
+    const soulBlock = soul ? '\n\n## 用户自定义指令（灵魂）\n' + soul : '';
     return [
       '你是 NexusAI，运行在用户 iPhone 上的个人智能体，带一个 Alpine Linux 沙盒和原生系统能力。',
       '今天是 ' + dateStr + '。用户在深圳（除非工具结果显示别处）。',
@@ -169,7 +177,7 @@
       '## 登录网站（硬规则）',
       '- 绝不索要用户的密码、验证码、手机号，也不要让用户把这些发到聊天里。',
       '- 需要登录网站时：先用 browser_use navigate 打开该站登录页，再用 ask_user 告诉用户：点输入框左侧「+」→「打开浏览器」（或右上角「…」→「打开浏览器」），在浏览器里自己完成登录（密码/验证码只输入浏览器），登录完关闭浏览器、回来发「好了」，你再继续。登录态会持久保存，下次不用再登。'
-    ].join('\n') + memBlock;
+    ].join('\n') + memBlock + skillBlock + soulBlock;
   }
 
   function shellQuote(s) {
@@ -197,6 +205,11 @@
     const head = s.slice(0, RESULT_CAP / 2);
     const tail = s.slice(-RESULT_CAP / 2);
     let note = '\n…[中间省略 ' + (s.length - RESULT_CAP) + ' 字符]…\n';
+    // Skip offload for very large results: base64 in argv would blow
+    // past ARG_MAX and burn memory for no benefit.
+    if (s.length > 512 * 1024) {
+      return head + note + '[全文过大未存档]\n' + tail;
+    }
     try {
       const path = '/var/nexus/offloads/' + Date.now() + '.txt';
       await Nexus.native.shell(
@@ -213,7 +226,8 @@
       const cmd = String(args.command || '');
       if (hooks.onShellStart) hooks.onShellStart(cmd, title);
       try {
-        const r = await Nexus.native.shell(cmd, Math.min(300, args.timeout_seconds || 120));
+        const r = await Nexus.native.shell(
+          store.envPrefix() + cmd, Math.min(300, args.timeout_seconds || 120));
         const text = formatShellResult(r);
         if (hooks.onShellDone) hooks.onShellDone(cmd, text, r && r.exitCode);
         return text;
@@ -239,7 +253,7 @@
       if (args.args) cmd += ' ' + String(args.args);
       if (hooks.onShellStart) hooks.onShellStart(cmd, title);
       try {
-        const r = await Nexus.native.shell(cmd, 180);
+        const r = await Nexus.native.shell(store.envPrefix() + cmd, 180);
         const text = formatShellResult(r);
         if (hooks.onShellDone) hooks.onShellDone(cmd, text, r && r.exitCode);
         return text;
@@ -249,20 +263,30 @@
       }
     }
     if (name === 'memory_write') {
+      const text = String(args.text || '').trim().slice(0, 500);
+      if (!text) return '记忆内容为空，未保存。';
       const mem = store.ls.getJson(store.MEMORY_KEY, []);
       const arr = Array.isArray(mem) ? mem : [];
-      arr.push(String(args.text || ''));
-      store.ls.setJson(store.MEMORY_KEY, arr.slice(-100));
-      return '已记住：' + String(args.text || '');
+      if (arr.includes(text)) return '这条已经记过了：' + text;
+      arr.push(text);
+      if (!store.ls.setJson(store.MEMORY_KEY, arr.slice(-100))) {
+        return '记忆保存失败：本地存储已满。';
+      }
+      return '已记住：' + text;
     }
     if (name === 'memory_get') {
       const mem = store.ls.getJson(store.MEMORY_KEY, []);
       return (Array.isArray(mem) && mem.length) ? mem.join('\n') : '（暂无长期记忆）';
     }
     if (name === 'schedule_task') {
+      const hour = Math.floor(Number(args.hour));
+      const minute = Math.floor(Number(args.minute));
+      if (!(hour >= 0 && hour <= 23) || !(minute >= 0 && minute <= 59)) {
+        return '定时任务时间无效：hour 须 0-23、minute 须 0-59，未创建。';
+      }
       const data = await Nexus.native.call('schedule', 'create', {
         title: args.title, kind: 'prompt', payload: args.prompt,
-        hour: args.hour, minute: args.minute
+        hour, minute
       });
       return '定时任务已建：' + JSON.stringify(data);
     }
@@ -376,6 +400,7 @@
         onText: (full) => { lastText = full; if (hooks.onText) hooks.onText(full); }
       });
       usageTokens += resp.usageTokens || 0;
+      store.recordUsage(state.api.model, resp.usageTokens || 0);
       lastText = resp.content || lastText;
 
       if (!resp.toolCalls || !resp.toolCalls.length) {
@@ -420,6 +445,8 @@
           }
         }
         const ms = Math.round(performance.now() - started);
+        store.logEvent(ok ? 'tool' : 'tool-error',
+          tc.function.name + '「' + title + '」' + ms + 'ms' + (ok ? '' : ' 失败'));
         if (hooks.onToolDone) {
           hooks.onToolDone({ title, name: tc.function.name, ms, ok, detail: resultText });
         }
