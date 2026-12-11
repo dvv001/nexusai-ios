@@ -1,0 +1,358 @@
+/* NexusAI single-agent loop (Minis-style).
+   One agent, native function calling, ~8 tools. All apple-* native
+   commands, ffmpeg, browser, drives live behind shell_execute.
+   Tool results are truncated to 4000 chars (head+tail) before being
+   fed back; the full text is offloaded to /var/nexus/offloads/. */
+(function (global) {
+  'use strict';
+  const Nexus = (global.Nexus = global.Nexus || {});
+  const { state, util, store } = Nexus;
+
+  const MAX_STEPS = 50;
+  const RESULT_CAP = 4000;
+
+  const TOOLS = [
+    {
+      type: 'function',
+      function: {
+        name: 'shell_execute',
+        description: '在 Alpine Linux 沙盒里执行 shell 命令。原生能力都是命令：apple-weather（天气，裸跑按定位）、apple-calendar list、apple-reminders list、apple-contacts、apple-speak "文字"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-music、ffmpeg、minis-browser-use navigate <url> / screenshot / snapshot、apple-drive（网盘）、nexus-proxy。每个命令加 --help 看用法。工作区 /var/nexus 持久化。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题，5-10 个字，如「获取当前天气」' },
+            command: { type: 'string', description: '要执行的 shell 命令' },
+            timeout_seconds: { type: 'number', description: '超时秒数，默认 120，上限 300' }
+          },
+          required: ['tool_title', 'command']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'file_read',
+        description: '读取沙盒里的文本文件（如 /var/nexus/...）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' },
+            path: { type: 'string', description: '文件路径' }
+          },
+          required: ['tool_title', 'path']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'file_write',
+        description: '把文本写入沙盒文件（覆盖），父目录自动创建。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' },
+            path: { type: 'string', description: '文件路径' },
+            content: { type: 'string', description: '文件内容' }
+          },
+          required: ['tool_title', 'path', 'content']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'browser_use',
+        description: '操作内置浏览器：navigate 打开网址，snapshot 看页面结构，screenshot 截图存 /var/nexus/browser/，click/type/fill 需先 snapshot 拿 ref。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' },
+            action: { type: 'string', description: 'navigate|snapshot|screenshot|click|type|fill|extract|tabs' },
+            url: { type: 'string', description: 'navigate 时的网址' },
+            args: { type: 'string', description: '其他动作的附加参数（原样拼到命令后）' }
+          },
+          required: ['tool_title', 'action']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'memory_write',
+        description: '把一条长期记忆存下来（用户偏好、重要事实），以后对话可读。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' },
+            text: { type: 'string', description: '要记住的内容，一句话' }
+          },
+          required: ['tool_title', 'text']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'memory_get',
+        description: '读取全部长期记忆。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' }
+          },
+          required: ['tool_title']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'schedule_task',
+        description: '建定时任务：每天 hour:minute 执行 prompt（到点发通知并排队运行）。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' },
+            title: { type: 'string', description: '任务名' },
+            prompt: { type: 'string', description: '到点要执行的任务描述' },
+            hour: { type: 'number', description: '时 0-23' },
+            minute: { type: 'number', description: '分 0-59' }
+          },
+          required: ['tool_title', 'title', 'prompt', 'hour', 'minute']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'ask_user',
+        description: '信息不足、必须由用户决定时，向用户提问并结束本轮。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tool_title: { type: 'string', description: '给用户看的简短标题' },
+            question: { type: 'string', description: '要问用户的问题' }
+          },
+          required: ['tool_title', 'question']
+        }
+      }
+    }
+  ];
+
+  function systemPrompt() {
+    const now = new Date();
+    const dateStr = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0') +
+      '-' + String(now.getDate()).padStart(2, '0');
+    const memory = store.ls.getJson(store.MEMORY_KEY, []);
+    let memBlock = '';
+    if (Array.isArray(memory) && memory.length) {
+      memBlock = '\n\n## 长期记忆\n' + memory.slice(-30).map((m) => '- ' + m).join('\n');
+    }
+    return [
+      '你是 NexusAI，运行在用户 iPhone 上的个人智能体，带一个 Alpine Linux 沙盒和原生系统能力。',
+      '今天是 ' + dateStr + '。用户在深圳（除非工具结果显示别处）。',
+      '',
+      '## 工具',
+      '用 shell_execute 跑命令。原生命令：apple-weather（裸跑按定位查天气）、apple-calendar list（日程）、apple-reminders list（提醒）、apple-contacts、apple-speak "文字"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-music、ffmpeg、minis-browser-use（浏览器）、apple-drive（网盘）、nexus-proxy。命令 --help 看用法。工作区 /var/nexus 持久化，/root/workspace 是同一目录。',
+      '每个工具调用必须带 tool_title：5-10 个字、中文、给用户看，如「获取当前天气」。',
+      '',
+      '## 执行纪律',
+      '- 需要数据就立刻调工具，不要描述意图，不要说「我来帮你查」然后停下。',
+      '- 只说查到的。没查的不要提，不要编造日程、新闻、数字。工具失败就如实说失败。',
+      '- 回答简洁：结论先行，Markdown 列表呈现要点，不要写报告、不要复述工具原始 JSON。',
+      '- 一次任务做完再回答；多步任务连续调工具，不要中途停下来汇报进度。',
+      '- 用户要求朗读/播报时，用 apple-speak 朗读你的最终回答全文。',
+      '- 信息不足必须用户决定时用 ask_user。'
+    ].join('\n') + memBlock;
+  }
+
+  function shellQuote(s) {
+    return "'" + String(s).replace(/'/g, "'\\''") + "'";
+  }
+  function b64encode(text) {
+    const bytes = new TextEncoder().encode(String(text));
+    let bin = '';
+    bytes.forEach((b) => { bin += String.fromCharCode(b); });
+    return btoa(bin);
+  }
+
+  function formatShellResult(r) {
+    const parts = [];
+    if (r && r.stdout) parts.push(String(r.stdout));
+    if (r && r.stderr) parts.push('[stderr]\n' + String(r.stderr));
+    const code = r && typeof r.exitCode === 'number' ? r.exitCode : 0;
+    parts.push('[exit ' + code + ']');
+    return parts.join('\n');
+  }
+
+  async function truncateResult(text) {
+    const s = String(text || '');
+    if (s.length <= RESULT_CAP) return s;
+    const head = s.slice(0, RESULT_CAP / 2);
+    const tail = s.slice(-RESULT_CAP / 2);
+    let note = '\n…[中间省略 ' + (s.length - RESULT_CAP) + ' 字符]…\n';
+    try {
+      const path = '/var/nexus/offloads/' + Date.now() + '.txt';
+      await Nexus.native.shell(
+        'mkdir -p /var/nexus/offloads && printf %s ' + shellQuote(b64encode(s)) +
+        ' | base64 -d > ' + shellQuote(path), 60);
+      note += '[全文已存 ' + path + '，需要时用 file_read 读]\n';
+    } catch (_) { /* offload is best-effort */ }
+    return head + note + tail;
+  }
+
+  async function executeTool(name, args, hooks) {
+    const title = (args && args.tool_title) || name;
+    if (name === 'shell_execute') {
+      const cmd = String(args.command || '');
+      if (hooks.onShellStart) hooks.onShellStart(cmd, title);
+      try {
+        const r = await Nexus.native.shell(cmd, Math.min(300, args.timeout_seconds || 120));
+        const text = formatShellResult(r);
+        if (hooks.onShellDone) hooks.onShellDone(cmd, text, r && r.exitCode);
+        return text;
+      } catch (e) {
+        if (hooks.onShellDone) hooks.onShellDone(cmd, String(e.message || e), 1);
+        throw e;
+      }
+    }
+    if (name === 'file_read') {
+      const r = await Nexus.native.shell('cat ' + shellQuote(args.path), 60);
+      return formatShellResult(r);
+    }
+    if (name === 'file_write') {
+      const dir = String(args.path).replace(/\/[^/]*$/, '') || '/';
+      const r = await Nexus.native.shell(
+        'mkdir -p ' + shellQuote(dir) + ' && printf %s ' +
+        shellQuote(b64encode(args.content || '')) + ' | base64 -d > ' + shellQuote(args.path), 60);
+      return formatShellResult(r);
+    }
+    if (name === 'browser_use') {
+      let cmd = 'minis-browser-use ' + String(args.action || 'snapshot');
+      if (args.url) cmd += ' ' + shellQuote(args.url);
+      if (args.args) cmd += ' ' + String(args.args);
+      if (hooks.onShellStart) hooks.onShellStart(cmd, title);
+      try {
+        const r = await Nexus.native.shell(cmd, 180);
+        const text = formatShellResult(r);
+        if (hooks.onShellDone) hooks.onShellDone(cmd, text, r && r.exitCode);
+        return text;
+      } catch (e) {
+        if (hooks.onShellDone) hooks.onShellDone(cmd, String(e.message || e), 1);
+        throw e;
+      }
+    }
+    if (name === 'memory_write') {
+      const mem = store.ls.getJson(store.MEMORY_KEY, []);
+      const arr = Array.isArray(mem) ? mem : [];
+      arr.push(String(args.text || ''));
+      store.ls.setJson(store.MEMORY_KEY, arr.slice(-100));
+      return '已记住：' + String(args.text || '');
+    }
+    if (name === 'memory_get') {
+      const mem = store.ls.getJson(store.MEMORY_KEY, []);
+      return (Array.isArray(mem) && mem.length) ? mem.join('\n') : '（暂无长期记忆）';
+    }
+    if (name === 'schedule_task') {
+      const data = await Nexus.native.call('schedule', 'create', {
+        title: args.title, kind: 'prompt', payload: args.prompt,
+        hour: args.hour, minute: args.minute
+      });
+      return '定时任务已建：' + JSON.stringify(data);
+    }
+    if (name === 'ask_user') {
+      return '__ASK_USER__' + String(args.question || '');
+    }
+    throw new Error('未知工具：' + name);
+  }
+
+  /* Run one user turn. history: prior messages (OpenAI shape, no system).
+     hooks: onText(fullText), onToolStart({title,name}), onToolDone({title,name,ms,ok,detail}),
+            onShellStart(cmd,title), onShellDone(cmd,text,exitCode)
+     Returns {messages: new messages appended this turn, usageTokens}. */
+  async function runTurn(userText, history, hooks) {
+    hooks = hooks || {};
+    const messages = [{ role: 'system', content: systemPrompt() }]
+      .concat(history || [])
+      .concat([{ role: 'user', content: userText }]);
+    const appended = [{ role: 'user', content: userText }];
+    let usageTokens = 0;
+    let lastText = '';
+
+    for (let step = 0; step < MAX_STEPS; step++) {
+      if (state.abortCtrl && state.abortCtrl.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const resp = await Nexus.transport.requestChat({
+        messages,
+        tools: TOOLS,
+        signal: state.abortCtrl ? state.abortCtrl.signal : undefined,
+        onText: (full) => { lastText = full; if (hooks.onText) hooks.onText(full); }
+      });
+      usageTokens += resp.usageTokens || 0;
+      lastText = resp.content || lastText;
+
+      if (!resp.toolCalls || !resp.toolCalls.length) {
+        const finalMsg = { role: 'assistant', content: resp.content || '' };
+        appended.push(finalMsg);
+        return { messages: appended, usageTokens, finalText: resp.content || '' };
+      }
+
+      const assistantMsg = {
+        role: 'assistant',
+        content: resp.content || '',
+        tool_calls: resp.toolCalls
+      };
+      messages.push(assistantMsg);
+      appended.push(assistantMsg);
+
+      let askQuestion = null;
+      for (const tc of resp.toolCalls) {
+        let args = {};
+        try { args = JSON.parse(tc.function.arguments || '{}'); } catch (_) {}
+        const title = args.tool_title || tc.function.name;
+        const started = performance.now();
+        if (hooks.onToolStart) hooks.onToolStart({ title, name: tc.function.name });
+        let resultText;
+        let ok = true;
+        try {
+          resultText = await executeTool(tc.function.name, args, hooks);
+        } catch (e) {
+          if (e && e.name === 'AbortError') throw e;
+          ok = false;
+          resultText = '工具执行失败：' + (e.message || String(e));
+        }
+        const ms = Math.round(performance.now() - started);
+        if (hooks.onToolDone) {
+          hooks.onToolDone({ title, name: tc.function.name, ms, ok, detail: resultText });
+        }
+        if (typeof resultText === 'string' && resultText.startsWith('__ASK_USER__')) {
+          askQuestion = resultText.slice('__ASK_USER__'.length);
+          resultText = '已向用户提问，等待回复。';
+        }
+        const toolMsg = {
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: await truncateResult(resultText)
+        };
+        messages.push(toolMsg);
+        appended.push(toolMsg);
+      }
+      if (askQuestion != null) {
+        const qMsg = { role: 'assistant', content: askQuestion };
+        appended.push(qMsg);
+        if (hooks.onText) hooks.onText(askQuestion);
+        return { messages: appended, usageTokens, finalText: askQuestion };
+      }
+      // Next step: model sees tool results and continues / answers.
+      if (hooks.onText) hooks.onText('');
+      lastText = '';
+    }
+    const limitMsg = { role: 'assistant', content: '（已达单轮步数上限，先停在这里。需要继续就发「继续」。）' };
+    appended.push(limitMsg);
+    return { messages: appended, usageTokens, finalText: limitMsg.content };
+  }
+
+  Nexus.agent = { TOOLS, runTurn, systemPrompt, MAX_STEPS };
+})(window);

@@ -1,434 +1,102 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>NexusAI — 多智能体协同中枢</title>
-  <link rel="manifest" href="manifest.webmanifest">
-  <meta name="theme-color" content="#F5F5F7">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="NexusAI">
-  <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
-  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
-  <link rel="icon" type="image/svg+xml" href="icon.svg">
-  <link rel="stylesheet" href="css/app.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>NexusAI</title>
+<link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-  <div id="appRootShell" class="app-shell">
-    <!-- ===== Top Bar (Batch E): drawer / squad switch / new chat ===== -->
-    <header id="topBar" class="top-bar">
-      <button id="drawerBtn" type="button" class="top-icon-btn" aria-label="打开菜单">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
+<div id="app">
+  <header id="topbar">
+    <button id="drawerBtn" class="icon-btn" aria-label="会话列表">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+    <div id="titleBlock">
+      <div id="sessionTitle">新对话</div>
+      <button id="modelBtn" type="button"><span id="modelDot"></span><span id="modelName">DeepSeek</span><span class="chev">▾</span></button>
+    </div>
+    <button id="menuBtn" class="icon-btn" aria-label="菜单">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+    </button>
+  </header>
+
+  <main id="chatStream"></main>
+
+  <div id="termFloat" class="hidden">
+    <div id="termHead">
+      <span id="termTitle">$ </span>
+      <span id="termElapsed"></span>
+      <button id="termClose" aria-label="关闭终端">×</button>
+    </div>
+    <pre id="termBody"></pre>
+  </div>
+
+  <footer id="composerWrap">
+    <div id="ctxLine">上下文已用 0% · 0 / 128k</div>
+    <div id="composer">
+      <button id="plusBtn" class="round-btn" aria-label="更多">+</button>
+      <button id="slashBtn" class="round-btn" aria-label="快捷命令">/</button>
+      <textarea id="missionTextarea" rows="1" placeholder="输入消息…"></textarea>
+      <button id="micBtn" class="round-btn" aria-label="语音输入">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
       </button>
-      <button id="topSquadBtn" type="button" class="top-squad-btn">
-        <span id="topSquadName" class="truncate">NexusAI</span>
-        <span class="top-squad-chev">▾</span>
+      <button id="runMissionBtn" class="round-btn send" aria-label="发送">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
       </button>
-      <span id="topStatusText" class="top-status truncate"></span>
-      <button id="newChatBtn" type="button" class="top-icon-btn" aria-label="新建对话">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+    </div>
+  </footer>
+
+  <div id="drawerScrim" class="hidden"></div>
+  <aside id="drawer" class="hidden">
+    <div id="drawerHead">
+      <span>对话</span>
+      <button id="newChatBtn" class="text-btn">＋ 新对话</button>
+    </div>
+    <div id="sessionList"></div>
+    <button id="settingsBtn" class="drawer-foot">⚙ 设置</button>
+  </aside>
+
+  <div id="sheetScrim" class="hidden"></div>
+  <div id="sheet" class="hidden"></div>
+
+  <section id="settingsPage" class="hidden">
+    <header class="page-head">
+      <button id="settingsBack" class="icon-btn" aria-label="返回">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
       </button>
+      <span>设置</span><span class="spacer"></span>
     </header>
+    <div class="page-body">
+      <h3>模型 / API</h3>
+      <label>服务商预设
+        <select id="cfgPreset"></select>
+      </label>
+      <label>接口地址<input id="cfgBaseUrl" type="url" autocomplete="off" spellcheck="false"></label>
+      <label>API Key<input id="cfgApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…"></label>
+      <label>模型<input id="cfgModel" type="text" autocomplete="off" spellcheck="false"></label>
+      <label class="row"><span>流式输出</span><input id="cfgStream" type="checkbox"></label>
+      <button id="cfgSave" class="primary-btn">保存</button>
+      <p id="cfgSaved" class="hint"></p>
 
-    <!-- ===== Drawer (Batch E): sessions + everything tucked away ===== -->
-    <div id="drawerScrim" class="drawer-scrim hidden"></div>
-    <aside id="drawer" class="drawer hidden" aria-label="菜单">
-      <div class="drawer-head">
-        <span class="drawer-title">NexusAI</span>
-        <button id="drawerCloseBtn" type="button" class="top-icon-btn" aria-label="关闭菜单">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg>
-        </button>
-      </div>
-      <button id="wsStatusPill" type="button" class="status-pill-row" aria-label="模型 API 状态">
-        <span id="wsStatusDot" class="dot dot-warn"></span>
-        <span id="wsStatusText" class="status-pill-text truncate">待配置模型 API</span>
-        <span id="wsStatusTokens" class="status-pill-tokens">0 tok</span>
-      </button>
-      <div class="drawer-caption">对话</div>
-      <input id="sessionSearch" type="search" class="drawer-search" placeholder="搜索对话">
-      <div id="sessionList" class="session-list"></div>
-      <div class="drawer-caption">切换编队</div>
-      <div id="wsSquadChips" class="chips-row"></div>
-      <div class="drawer-caption">功能</div>
-      <nav class="drawer-nav" aria-label="主导航">
-        <button type="button" data-nav="workspace" class="drawer-nav-btn">聊天</button>
-        <button type="button" data-nav="topology" class="drawer-nav-btn">全息拓扑</button>
-        <button type="button" data-nav="agents" class="drawer-nav-btn">编队管理</button>
-        <button type="button" data-nav="library" class="drawer-nav-btn">扩展库（技能 / MCP / 指令 / 备份）</button>
-        <button type="button" data-nav="settings" class="drawer-nav-btn">模型与 API 设置</button>
-      </nav>
-    </aside>
+      <h3>沙盒</h3>
+      <p id="sandboxStatus" class="hint">检测中…</p>
+      <button id="pickFolderBtn" class="ghost-btn">绑定外部文件夹到 /var/external</button>
 
-    <!-- ===== Main Views ===== -->
-    <main class="app-main">
-      <!-- Home: 聊天 (Batch E chat-first; missionTextarea/runMissionBtn ids
-           preserved for the __nexusInjectTask contract) -->
-      <section id="tabViewWorkspace" class="chat-section hidden">
-        <div id="chatStream" class="chat-stream" aria-live="polite"></div>
+      <h3>定时任务</h3>
+      <div id="scheduleList" class="hint">—</div>
 
-        <details id="runDetails" class="run-details">
-          <summary>运行详情 · 节点 / 日志 / 报告</summary>
-          <div class="section-head">
-            <h2 class="section-title">运行日志</h2>
-            <div class="section-links">
-              <button id="showReportModalBtn" type="button" class="text-btn">导出报告</button>
-              <button id="toggleAllLogsBtn" type="button" class="text-btn">查看全部</button>
-            </div>
-          </div>
-          <p id="wsRunStats" class="section-meta"></p>
-          <div id="pipelineAgentCards" class="grouped-card"></div>
-          <div id="allLogsWrap" class="hidden">
-            <div class="section-head">
-              <h2 class="section-title">调度日志</h2>
-              <button id="clearLogBtn" type="button" class="text-btn">清空</button>
-            </div>
-            <div class="card log-card">
-              <div id="busLogBox" class="log-box safe-wrap">
-                <div class="log-empty">全自动内核待命中。派发任意任务后将自动执行路由、Trident 压缩与 API 推理...</div>
-              </div>
-            </div>
-          </div>
-        </details>
-
-        <div class="composer">
-          <button id="plusBtn" type="button" class="composer-plus" aria-label="接入与打开">+</button>
-          <textarea id="missionTextarea" rows="1" class="composer-input no-resize safe-wrap" placeholder="输入任务，交给编队执行..."></textarea>
-          <button id="abortMissionBtn" type="button" class="btn btn-danger-soft btn-sm hidden">停止</button>
-          <button id="runMissionBtn" type="button" class="btn btn-primary btn-send">发送</button>
-        </div>
-        <input id="attachFileInput" type="file" class="hidden" accept=".txt,.md,.json,.csv,.log,.js,.py,.html,.xml,text/*">
-      </section>
-
-      <!-- Tab 2: 全息拓扑 -->
-      <section id="tabViewTopology" class="topology-view hidden">
-        <div class="topo-screen-head">
-          <h1 class="screen-title">全息拓扑</h1>
-          <p id="topoSubtitle" class="screen-subtitle"></p>
-        </div>
-        <div id="stageCanvasWrap" class="topology-stage">
-          <canvas id="stageCanvas"></canvas>
-          <div class="topology-controls">
-            <button id="toggleFullImmersionBtn" type="button" class="topo-pill-btn"><span class="topo-btn-label">全屏</span></button>
-          </div>
-        </div>
-        <div id="topoAgentStatus" class="grouped-card topo-status-card"></div>
-      </section>
-
-      <!-- Tab 3: 编队 -->
-      <section id="tabViewAgents" class="tab-section hidden">
-        <h1 class="screen-title">编队</h1>
-        <p id="squadScreenSub" class="screen-subtitle"></p>
-        <div id="squadList" class="grouped-card"></div>
-        <button id="newSquadBtn" type="button" class="btn btn-tint btn-block">+ 新建编队</button>
-        <div class="row-wrap">
-          <button id="dupSquadBtn" type="button" class="btn btn-muted btn-xs">复制当前</button>
-          <button id="renameSquadBtn" type="button" class="btn btn-muted btn-xs">重命名</button>
-          <button id="delSquadBtn" type="button" class="btn btn-danger-soft btn-xs">删除编队</button>
-        </div>
-        <div class="section-head">
-          <h2 class="section-title">成员与配置</h2>
-          <button id="openNewAgentBtn" type="button" class="text-btn">+ 新增 Agent</button>
-        </div>
-        <div id="agentConfigContainer" class="stack"></div>
-      </section>
-
-      <!-- Tab 4: API 设置 -->
-      <section id="tabViewSettings" class="tab-section hidden">
-        <h1 class="screen-title">API 设置</h1>
-
-        <div class="section-caption">模型服务</div>
-        <div class="grouped-card">
-          <div class="setting-row">
-            <span class="setting-label">服务商</span>
-            <span id="cfgProviderName" class="setting-value">DeepSeek</span>
-          </div>
-          <div class="preset-grid">
-            <button type="button" data-preset="deepseek" class="preset-btn">DeepSeek 官方</button>
-            <button type="button" data-preset="deepseek_r1" class="preset-btn">DeepSeek R1 (推理)</button>
-            <button type="button" data-preset="claude" class="preset-btn">Anthropic Claude</button>
-            <button type="button" data-preset="siliconflow" class="preset-btn">硅基流动 SiliconFlow</button>
-            <button type="button" data-preset="qwen" class="preset-btn">阿里百炼 (通义千问)</button>
-            <button type="button" data-preset="openai" class="preset-btn">OpenAI 官方 / 中转</button>
-            <button type="button" data-preset="kimi" class="preset-btn">月之暗面 Kimi</button>
-            <button type="button" data-preset="gemini" class="preset-btn">Google Gemini</button>
-          </div>
-          <div class="setting-row">
-            <label class="setting-label" for="cfgBaseUrl">接口地址</label>
-            <input id="cfgBaseUrl" type="url" class="row-input mono" value="https://api.deepseek.com/v1/chat/completions">
-          </div>
-          <div class="setting-row">
-            <label class="setting-label" for="cfgApiKey">API 密钥</label>
-            <input id="cfgApiKey" type="password" class="row-input mono" placeholder="sk-...">
-          </div>
-          <div class="setting-row">
-            <label class="setting-label" for="cfgModel">模型</label>
-            <input id="cfgModel" type="text" class="row-input mono" value="deepseek-chat">
-          </div>
-          <div class="setting-row">
-            <label class="setting-label" for="cfgTemp">温度</label>
-            <input id="cfgTemp" type="number" step="0.05" min="0" max="2" class="row-input mono row-input-num" value="0.3">
-          </div>
-          <div class="setting-row">
-            <span class="setting-label">流式输出</span>
-            <label class="switch">
-              <input id="cfgStream" type="checkbox" checked>
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-        <p class="footnote">密钥仅保存在本机，不会上传到任何服务器。</p>
-
-        <div class="section-caption">扩展服务</div>
-        <div class="grouped-card">
-          <button id="cfgMcpRow" type="button" class="setting-row setting-row-btn">
-            <span class="setting-label">MCP 服务器</span>
-            <span id="cfgMcpStatus" class="setting-value"></span>
-            <span class="chev">›</span>
-          </button>
-          <div class="setting-row">
-            <label class="setting-label" for="cfgCfAccountId">Cloudflare 账号</label>
-            <input id="cfgCfAccountId" type="text" class="row-input mono" placeholder="账号 ID（Kitesurf 抓取）">
-          </div>
-          <div class="setting-row">
-            <label class="setting-label" for="cfgCfToken">Cloudflare 令牌</label>
-            <input id="cfgCfToken" type="password" class="row-input mono" placeholder="仅存本机，勿外传">
-          </div>
-        </div>
-        <p id="nativeBridgeStatus" class="footnote"></p>
-
-        <div class="section-caption">偏好</div>
-        <div class="grouped-card">
-          <div class="setting-row">
-            <span class="setting-label">音效</span>
-            <label class="switch">
-              <input id="sfxToggleBtn" type="checkbox">
-              <span class="switch-track"></span>
-            </label>
-          </div>
-        </div>
-
-        <div class="row" style="padding-top: 4px;">
-          <button id="saveCfgBtn" type="button" class="btn btn-primary btn-block">保存配置</button>
-          <button id="testCfgBtn" type="button" class="btn btn-ghost btn-block">测试连通性</button>
-        </div>
-        <div id="testResultBanner" class="test-banner info safe-wrap hidden"></div>
-      </section>
-
-      <!-- Tab 5: 扩展库 -->
-      <section id="tabViewLibrary" class="tab-section hidden">
-        <h1 class="screen-title">扩展库</h1>
-        <div class="seg-tabs" role="tablist">
-          <button type="button" data-libtab="skills" class="seg-btn active">技能</button>
-          <button type="button" data-libtab="mcp" class="seg-btn">MCP</button>
-          <button type="button" data-libtab="inst" class="seg-btn">指令</button>
-          <button type="button" data-libtab="io" class="seg-btn">备份</button>
-        </div>
-        <p id="libCounts" class="count-line"></p>
-
-        <!-- Library Sub-tab: Skills -->
-        <div id="libPaneSkills" class="stack">
-          <div id="libSkillList" class="grouped-card lib-list"></div>
-          <div class="section-caption">新增技能</div>
-          <div class="card stack-sm">
-            <input id="libSkillName" type="text" class="field-input" placeholder="技能名（智能体用 [[SKILL:技能名]] 加载）">
-            <input id="libSkillDesc" type="text" class="field-input" placeholder="一句话描述（进名录，帮智能体判断何时用）">
-            <textarea id="libSkillBody" rows="5" class="field-textarea mono" placeholder="技能正文：规程、清单、模板等；也可直接粘整份 SKILL.md 后点击下方拆解导入。"></textarea>
-            <div class="field-group">
-              <span class="field-label">分配给</span>
-              <div id="libSkillAgents" class="row-wrap"></div>
-            </div>
-            <label class="checkbox-row">
-              <input id="libSkillForce" type="checkbox">
-              <span>必加载：全文直接注入被分配智能体，不等它主动调用</span>
-            </label>
-            <input id="libSkillEditId" type="hidden">
-            <div class="row">
-              <button id="libSkillSaveBtn" type="button" class="btn btn-primary btn-block">保存技能</button>
-              <button id="libSkillPasteBtn" type="button" class="btn btn-muted btn-block">拆解 SKILL.md</button>
-              <button id="libSkillCancelBtn" type="button" class="btn btn-muted btn-sm hidden">取消</button>
-            </div>
-            <div class="row">
-              <input id="libSkillImportUrl" type="text" class="field-input mono flex-1" placeholder="单个 SKILL.md 的 raw 链接">
-              <button id="libSkillImportBtn" type="button" class="btn btn-ghost btn-sm">导入</button>
-            </div>
-            <div class="row">
-              <input id="libRepoUrl" type="text" class="field-input mono flex-1" placeholder="GitHub 仓库地址（批量导入全部 SKILL.md）">
-              <button id="libRepoImportBtn" type="button" class="btn btn-ghost btn-sm">批量导入</button>
-            </div>
-            <p id="libSkillMsg" class="panel-subtitle safe-wrap"></p>
-          </div>
-        </div>
-
-        <!-- Library Sub-tab: MCP -->
-        <div id="libPaneMcp" class="stack hidden">
-          <div id="libMcpList" class="grouped-card lib-list"></div>
-          <div class="section-caption">新增服务器</div>
-          <div class="card stack-sm">
-            <input id="libMcpName" type="text" class="field-input" placeholder="服务器名（智能体用 [[MCP:服务器名:工具名:{参数}]] 调用）">
-            <input id="libMcpUrl" type="text" class="field-input mono" placeholder="服务器地址（https://...，Streamable HTTP 类 MCP）">
-            <input id="libMcpToken" type="password" class="field-input mono" placeholder="访问令牌（可选，仅存本机）">
-            <div class="field-group">
-              <span class="field-label">分配给</span>
-              <div id="libMcpAgents" class="row-wrap"></div>
-            </div>
-            <input id="libMcpEditId" type="hidden">
-            <div class="row">
-              <button id="libMcpSaveBtn" type="button" class="btn btn-primary btn-block">保存服务器</button>
-              <button id="libMcpTestBtn" type="button" class="btn btn-ghost btn-block">测试连接</button>
-              <button id="libMcpCancelBtn" type="button" class="btn btn-muted btn-sm hidden">取消</button>
-            </div>
-            <p class="panel-subtitle">应用直连目标服务器（Streamable HTTP）；本机 stdio 型 MCP 无法直连。</p>
-            <p id="libMcpMsg" class="panel-subtitle safe-wrap"></p>
-          </div>
-        </div>
-
-        <!-- Library Sub-tab: Instructions -->
-        <div id="libPaneInst" class="stack hidden">
-          <div id="libInstList" class="grouped-card lib-list"></div>
-          <div class="section-caption">新增指令</div>
-          <div class="card stack-sm">
-            <input id="libInstName" type="text" class="field-input" placeholder="指令名（如：团队代码风格）">
-            <textarea id="libInstText" rows="4" class="field-textarea" placeholder="指令正文：将原样注入被分配智能体的上下文"></textarea>
-            <div class="field-group">
-              <span class="field-label">分配给</span>
-              <div id="libInstAgents" class="row-wrap"></div>
-            </div>
-            <input id="libInstEditId" type="hidden">
-            <div class="row">
-              <button id="libInstSaveBtn" type="button" class="btn btn-primary btn-block">保存指令</button>
-              <button id="libInstCancelBtn" type="button" class="btn btn-muted btn-sm hidden">取消</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Library Sub-tab: Import / Export -->
-        <div id="libPaneIo" class="stack hidden">
-          <div class="card stack-sm">
-            <p class="panel-subtitle" style="margin: 0;">一键导出或导入全部技能、MCP 服务器、共享指令与智能体编队（不含 API Key）。</p>
-            <div class="row">
-              <button id="libExportBtn" type="button" class="btn btn-ghost btn-block">生成导出 JSON</button>
-              <button id="libImportBtn" type="button" class="btn btn-muted btn-block">准备导入</button>
-            </div>
-            <textarea id="libIoText" rows="7" class="field-textarea mono" placeholder="导出时 JSON 会出现在这里；导入时把 JSON 粘贴到这里"></textarea>
-            <div class="row">
-              <button id="libIoDoImportBtn" type="button" class="btn btn-primary btn-block">执行合并导入</button>
-              <button id="libIoCopyBtn" type="button" class="btn btn-ghost btn-block">复制 JSON</button>
-            </div>
-          </div>
-        </div>
-      </section>
-    </main>
-
-  </div>
-
-  <!-- ===== Modal: Agent Inspector & Direct Chat ===== -->
-  <div id="agentInspectorModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-sheet">
-      <div class="modal-header">
-        <div class="row flex-1">
-          <span id="modalAgIcon" class="agent-num-badge">01</span>
-          <div class="flex-1">
-            <h3 id="modalAgName" class="panel-title truncate">Nexus-01 架构总控</h3>
-            <p id="modalAgRole" class="panel-subtitle truncate" style="margin-top: 1px;">全局任务拆解与技术纲要</p>
-          </div>
-        </div>
-        <div class="row" style="gap: 6px;">
-          <button id="copyAgOutBtn" type="button" class="btn btn-ghost btn-xs">复制产出</button>
-          <button id="closeAgModalBtn" type="button" class="btn btn-muted btn-xs" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
-        </div>
-      </div>
-      <div id="modalAgOutput" class="modal-terminal safe-wrap"></div>
-      <form id="directChatForm" class="row">
-        <input id="directChatInput" type="text" required class="field-input flex-1" placeholder="向该 Agent 追问或发送单独指令 (真实调用API)...">
-        <button id="directChatSubmitBtn" type="submit" class="btn btn-primary btn-sm">发送</button>
-      </form>
+      <h3>关于</h3>
+      <p class="hint">NexusAI 2.0 · 单 agent + Alpine 沙盒（iSH）<br>原生命令：apple-weather / apple-calendar / apple-reminders / apple-speak / ffmpeg / minis-browser-use 等，全部经 shell 调用。</p>
     </div>
-  </div>
+  </section>
 
-  <!-- ===== Modal: Combined Report ===== -->
-  <div id="reportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-sheet">
-      <div class="modal-header">
-        <h3 class="panel-title truncate flex-1">多智能体交付汇总报告</h3>
-        <div class="row" style="gap: 5px;">
-          <button id="copyReportBtn" type="button" class="btn btn-ghost btn-xs">复制</button>
-          <button id="downloadReportBtn" type="button" class="btn btn-cyan btn-xs">.md</button>
-          <button id="downloadJsonReportBtn" type="button" class="btn btn-violet-soft btn-xs">.json</button>
-          <button id="closeReportModalBtn" type="button" class="btn btn-muted btn-xs" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
-        </div>
-      </div>
-      <div id="reportModalContent" class="modal-terminal safe-wrap"></div>
-    </div>
-  </div>
-
-  <!-- ===== Modal: Squad Prompt / Confirm ===== -->
-  <div id="squadModal" class="modal-backdrop centered hidden" role="dialog" aria-modal="true">
-    <div class="modal-sheet">
-      <h3 id="squadModalTitle" class="panel-title"></h3>
-      <p id="squadModalText" class="panel-subtitle hidden"></p>
-      <input id="squadModalInput" type="text" class="field-input">
-      <div class="row">
-        <button id="squadModalCancel" type="button" class="btn btn-muted btn-block">取消</button>
-        <button id="squadModalOk" type="button" class="btn btn-primary btn-block">确定</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- ===== Modal: Add New Agent ===== -->
-  <div id="newAgentModal" class="modal-backdrop centered hidden" role="dialog" aria-modal="true">
-    <div class="modal-sheet">
-      <div class="modal-header">
-        <h3 class="panel-title">新增专职智能体节点</h3>
-        <button id="closeNewAgentModalBtn" type="button" class="btn btn-muted btn-xs" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
-      </div>
-      <form id="newAgentForm" class="stack">
-        <div class="field-group">
-          <label class="field-label" for="addAgName">智能体名称</label>
-          <input id="addAgName" type="text" required class="field-input" placeholder="例如：Product-06 产品专家">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="addAgRole">职责描述</label>
-          <input id="addAgRole" type="text" required class="field-input" placeholder="例如：交互体验与商业化方案设计">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="addAgPrompt">System Prompt (系统提示词)</label>
-          <textarea id="addAgPrompt" rows="3" required class="field-textarea" placeholder="你是资深产品总监，请基于上游结论输出用户体验流程与商业化闭环方案..."></textarea>
-        </div>
-        <div class="row" style="justify-content: flex-end;">
-          <button id="cancelNewAgentBtn" type="button" class="btn btn-muted btn-sm">取消</button>
-          <button type="submit" class="btn btn-primary btn-sm">添加节点</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-
-  <!-- ===== Sheet: plus menu / pickers (Batch E) ===== -->
-  <div id="sheetModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-sheet sheet-sheet">
-      <div class="modal-header">
-        <h3 id="sheetTitle" class="panel-title truncate flex-1"></h3>
-        <button id="sheetCloseBtn" type="button" class="btn btn-muted btn-xs" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
-      </div>
-      <div id="sheetBody" class="sheet-body"></div>
-    </div>
-  </div>
-
-  <!-- ===== Floating Toast ===== -->
-  <div id="toastBanner" class="toast-banner hidden" role="status" aria-live="polite">
-    <span id="toastText">已保存</span>
-  </div>
-
-  <!-- ===== Layered Modular Scripts (Ordered Classic Scripts: Zero Build, GitHub Pages & file:// Ready) ===== -->
-  <script src="js/store.js"></script>
-  <script src="js/audio.js"></script>
-  <script src="js/transport.js"></script>
-  <script src="js/native.js"></script>
-  <script src="js/engine.js"></script>
-  <script src="js/topology.js"></script>
-  <script src="js/chat.js"></script>
-  <script src="js/ui.js"></script>
+  <div id="toast" class="hidden"></div>
+</div>
+<script src="js/store.js"></script>
+<script src="js/native.js"></script>
+<script src="js/transport.js"></script>
+<script src="js/agent.js"></script>
+<script src="js/app.js"></script>
 </body>
 </html>
