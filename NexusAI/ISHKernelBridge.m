@@ -220,16 +220,16 @@ static void nexus_register_offload_commands(void) {
         int err = native_offload_add_handler(entries[i].name,
                                              entries[i].handler);
         if (err == 0) {
-            if (strcmp(entries[i].name, "ffmpeg") != 0) {
+            {
                 char stub[128];
                 snprintf(stub, sizeof(stub), "/usr/local/bin/%s",
                          entries[i].name);
                 nexus_ensure_guest_stub(stub);
-            } else {
-                // Generic name: no stub (Minis parity). BusyBox PATH
-                // probing execs /usr/local/bin/ffmpeg, the kernel policy
-                // intercepts before file-open, and a stub file would
-                // shadow a real apk-installed guest ffmpeg.
+            }
+            if (strcmp(entries[i].name, "ffmpeg") == 0) {
+                // Stub required: without the file, BusyBox PATH probing
+                // never execs it and the kernel intercept never fires
+                // (verified on-device build 15: ffmpeg: not found).
                 nexus_ffmpeg_register_abort();
             }
             NSLog(@"[ISH] %s offload handler registered", entries[i].name);

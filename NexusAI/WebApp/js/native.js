@@ -83,7 +83,7 @@
       // model; inputSchema is never shown. The description must carry the
       // calling convention and a concrete example within 120 chars.
       name: 'shell_exec', api: 'shell', action: 'exec',
-      description: 'Alpine沙盒shell；apple-*原生命令、ffmpeg、网盘、minis-browser-use浏览器，--help看用法。例[[MCP:本机能力:shell_exec:{"command":"apple-weather"}]]',
+      description: 'Alpine沙盒shell；apple-*原生命令、ffmpeg、网盘、minis-browser-use浏览器，--help看用法。浏览器例：minis-browser-use navigate https://example.com 然后 minis-browser-use screenshot（必须带动作词，裸跑只回帮助）。例[[MCP:本机能力:shell_exec:{"command":"apple-weather"}]]',
       inputSchema: {
         type: 'object',
         properties: {
