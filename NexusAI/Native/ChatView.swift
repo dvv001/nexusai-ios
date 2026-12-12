@@ -37,6 +37,34 @@ struct ChatView: View {
     private var messages: [ChatMessage] { session?.messages ?? [] }
 
     var body: some View {
+        mainContent
+            .animation(.easeOut(duration: 0.18), value: showAttachPanel)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { titleToolbar }
+            // Each presentation modifier on its OWN anchor view:
+            // stacking them on one view makes SwiftUI silently drop
+            // some (build 24 bug). Anchors are separate computed
+            // views so the type checker never sees one giant chain
+            // (build 25: "unable to type-check in reasonable time").
+            .background { fileImporterAnchor }
+            .background { photosPickerAnchor }
+            .background { cameraAnchor }
+            .background { selectTextAnchor }
+            .background { deleteAlertAnchor }
+            .onChange(of: photoItems) { items in
+                guard !items.isEmpty else { return }
+                photoItems = []
+                processPhotos(items)
+            }
+            .alert("提示", isPresented: alertBinding) {
+                Button("好", role: .cancel) { alertMessage = nil }
+            } message: {
+                Text(alertMessage ?? "")
+            }
+    }
+
+    private var mainContent: some View {
         ZStack(alignment: .bottomLeading) {
             VStack(spacing: 0) {
                 messageList
@@ -46,105 +74,113 @@ struct ChatView: View {
                 inputBar
             }
             if showAttachPanel {
-                Color.black.opacity(0.001)
+                attachOverlay
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var attachOverlay: some View {
+        Color.black.opacity(0.001)
+            .ignoresSafeArea()
+            .onTapGesture { showAttachPanel = false }
+        attachPanel
+            .padding(.leading, 12)
+            .padding(.bottom, 76)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private var titleText: String {
+        guard let title = session?.title, !title.isEmpty else {
+            return "新对话"
+        }
+        return title
+    }
+
+    @ToolbarContentBuilder
+    private var titleToolbar: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            VStack(spacing: 1) {
+                Text(titleText)
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var fileImporterAnchor: some View {
+        Color.clear
+            .fileImporter(isPresented: $showFileImporter,
+                          allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls):
+                    processFiles(urls)
+                case .failure(let error):
+                    alertMessage = error.localizedDescription
+                }
+            }
+    }
+
+    private var photosPickerAnchor: some View {
+        Color.clear
+            .photosPicker(isPresented: $showPhotosPicker,
+                          selection: $photoItems,
+                          maxSelectionCount: 10,
+                          matching: .any(of: [.images, .videos]))
+    }
+
+    private var cameraAnchor: some View {
+        Color.clear
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraPicker(
+                    onImage: { data in
+                        showCamera = false
+                        processData(data, name: "photo.jpg", kind: "image")
+                    },
+                    onMovie: { url in
+                        showCamera = false
+                        processFiles([url])
+                    },
+                    onCancel: { showCamera = false })
                     .ignoresSafeArea()
-                    .onTapGesture { showAttachPanel = false }
-                attachPanel
-                    .padding(.leading, 12)
-                    .padding(.bottom, 76)
-                    .transition(.move(edge: .bottom)
-                        .combined(with: .opacity))
+            }
+    }
+
+    private var selectTextAnchor: some View {
+        Color.clear
+            .sheet(item: $selecting) { item in
+                SelectTextView(message: item.message)
+            }
+    }
+
+    private var deleteAlertAnchor: some View {
+        Color.clear
+            .alert("删除这条消息？", isPresented: deleteBinding) {
+                Button("删除", role: .destructive) {
+                    confirmDelete()
+                }
+                Button("取消", role: .cancel) {
+                    deleteCandidate = nil
+                }
+            } message: {
+                Text("删除后不可恢复；带工具调用的消息会连同其工具结果一起删。")
+            }
+    }
+
+    private func confirmDelete() {
+        if let target = deleteCandidate {
+            store.deleteMessage(sessionId: sessionId,
+                                messageId: target.id)
+            if quoting?.id == target.id {
+                quoting = nil
             }
         }
-        .animation(.easeOut(duration: 0.18), value: showAttachPanel)
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 1) {
-                    Text(session?.title.isEmpty == false ? session!.title : "新对话")
-                        .font(.headline)
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-            }
-        }
-        // Each presentation modifier on its OWN anchor view: stacking
-        // fileImporter/photosPicker/fullScreenCover/alert on one view
-        // makes SwiftUI silently drop some of them (build 24 bug).
-        .background {
-            Color.clear
-                .fileImporter(isPresented: $showFileImporter,
-                              allowedContentTypes: [.item],
-                              allowsMultipleSelection: true) { result in
-                    switch result {
-                    case .success(let urls): processFiles(urls)
-                    case .failure(let error):
-                        alertMessage = error.localizedDescription
-                    }
-                }
-        }
-        .background {
-            Color.clear
-                .photosPicker(isPresented: $showPhotosPicker,
-                              selection: $photoItems,
-                              maxSelectionCount: 10,
-                              matching: .any(of: [.images, .videos]))
-        }
-        .background {
-            Color.clear
-                .fullScreenCover(isPresented: $showCamera) {
-                    CameraPicker(
-                        onImage: { data in
-                            showCamera = false
-                            processData(data, name: "photo.jpg",
-                                        kind: "image")
-                        },
-                        onMovie: { url in
-                            showCamera = false
-                            processFiles([url])
-                        },
-                        onCancel: { showCamera = false })
-                        .ignoresSafeArea()
-                }
-        }
-        .background {
-            Color.clear
-                .sheet(item: $selecting) { item in
-                    SelectTextView(message: item.message)
-                }
-        }
-        .background {
-            Color.clear
-                .alert("删除这条消息？", isPresented: deleteBinding) {
-                    Button("删除", role: .destructive) {
-                        if let target = deleteCandidate {
-                            store.deleteMessage(sessionId: sessionId,
-                                                messageId: target.id)
-                            if quoting?.id == target.id { quoting = nil }
-                        }
-                        deleteCandidate = nil
-                    }
-                    Button("取消", role: .cancel) {
-                        deleteCandidate = nil
-                    }
-                } message: {
-                    Text("删除后不可恢复；带工具调用的消息会连同其工具结果一起删。")
-                }
-        }
-        .onChange(of: photoItems) { items in
-            guard !items.isEmpty else { return }
-            photoItems = []
-            processPhotos(items)
-        }
-        .alert("提示", isPresented: alertBinding) {
-            Button("好", role: .cancel) { alertMessage = nil }
-        } message: {
-            Text(alertMessage ?? "")
-        }
+        deleteCandidate = nil
     }
 
     private var deleteBinding: Binding<Bool> {
@@ -187,21 +223,7 @@ struct ChatView: View {
                         welcome
                     }
                     ForEach(messages) { message in
-                        MessageView(
-                            message: message,
-                            previewPaths: previewPathsByMessage[message.id]
-                                ?? [],
-                            canMutate: !engine.isRunning,
-                            onReply: { quoting = $0; inputFocused = true },
-                            onSelect: { selecting = SelectTextItem(message: $0) },
-                            onReact: {
-                                store.toggleReaction(
-                                    sessionId: sessionId,
-                                    messageId: message.id, emoji: $0)
-                            },
-                            onSpeak: { speaker.toggle($0) },
-                            onDelete: { deleteCandidate = $0 })
-                            .id(message.id)
+                        messageRow(message)
                     }
                     if engine.isRunning {
                         streamingView
@@ -219,6 +241,24 @@ struct ChatView: View {
             }
             .onAppear { scrollToBottom(proxy, animated: false) }
         }
+    }
+
+    private func messageRow(_ message: ChatMessage) -> some View {
+        let paths: [String] = previewPathsByMessage[message.id] ?? []
+        return MessageView(
+            message: message,
+            previewPaths: paths,
+            canMutate: !engine.isRunning,
+            onReply: { quoting = $0; inputFocused = true },
+            onSelect: { selecting = SelectTextItem(message: $0) },
+            onReact: { emoji in
+                store.toggleReaction(sessionId: sessionId,
+                                     messageId: message.id,
+                                     emoji: emoji)
+            },
+            onSpeak: { speaker.toggle($0) },
+            onDelete: { deleteCandidate = $0 })
+            .id(message.id)
     }
 
     /// Sandbox images to preview per message: tool-result image
@@ -351,38 +391,52 @@ struct ChatView: View {
             }
             HStack(alignment: .bottom, spacing: 10) {
                 attachMenu
-                TextField("发消息给 NexusAI…", text: $input, axis: .vertical)
-                    .lineLimit(1...5)
-                    .focused($inputFocused)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                if engine.isRunning {
-                    Button {
-                        engine.stop()
-                    } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 32))
-                            .foregroundColor(.red)
-                    }
-                    .accessibilityLabel("停止生成")
-                } else {
-                    Button {
-                        send()
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 32))
-                            .foregroundColor(canSend ? .accentColor : Color(.tertiaryLabel))
-                    }
-                    .disabled(!canSend)
-                    .accessibilityLabel("发送")
-                }
+                inputField
+                sendOrStopButton
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(.bar)
+    }
+
+    private var inputField: some View {
+        TextField("发消息给 NexusAI…", text: $input, axis: .vertical)
+            .lineLimit(1...5)
+            .focused($inputFocused)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 20,
+                                        style: .continuous))
+    }
+
+    @ViewBuilder
+    private var sendOrStopButton: some View {
+        if engine.isRunning {
+            Button {
+                engine.stop()
+            } label: {
+                Image(systemName: "stop.circle.fill")
+                    .font(.system(size: 32))
+                    .foregroundColor(.red)
+            }
+            .accessibilityLabel("停止生成")
+        } else {
+            Button {
+                send()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 32))
+                    .foregroundColor(sendButtonColor)
+            }
+            .disabled(!canSend)
+            .accessibilityLabel("发送")
+        }
+    }
+
+    private var sendButtonColor: Color {
+        canSend ? .accentColor : Color(.tertiaryLabel)
     }
 
     private func quoteBar(_ quoted: ChatMessage) -> some View {
@@ -391,7 +445,7 @@ struct ChatView: View {
                 .fill(Color.accentColor)
                 .frame(width: 3)
             VStack(alignment: .leading, spacing: 1) {
-                Text("回复\(quoted.role == "user" ? "自己" : quoted.role == "tool" ? "工具输出" : "NexusAI")")
+                Text(quoteTitle(for: quoted))
                     .font(.caption2.weight(.semibold))
                     .foregroundColor(.accentColor)
                 Text(quoted.text.isEmpty ? "（附件）" : quoted.text)
@@ -412,6 +466,14 @@ struct ChatView: View {
         .padding(.vertical, 7)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func quoteTitle(for quoted: ChatMessage) -> String {
+        switch quoted.role {
+        case "user": return "回复自己"
+        case "tool": return "回复工具输出"
+        default: return "回复NexusAI"
+        }
     }
 
     private var canSend: Bool {
@@ -711,25 +773,37 @@ private struct MessageView: View {
         case "user":
             userBubble
         case "tool":
-            VStack(alignment: .leading, spacing: 8) {
-                ToolResultPill(name: message.toolName ?? "工具",
-                               text: message.text)
-                SandboxImagePreviews(paths: previewPaths)
-            }
-            .padding(.bottom, message.reaction == nil ? 0 : 12)
-            .overlay(alignment: .bottomLeading) { reactionBadge }
-            .contextMenu { menuItems(full: false) } preview: { menuPreview }
+            toolBody
         case "system-note":
-            Text(message.text)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 2)
-                .contextMenu { menuItems(full: false) } preview: { menuPreview }
+            systemNoteBody
         default: // assistant
             assistantBody
         }
+    }
+
+    private var toolBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ToolResultPill(name: message.toolName ?? "工具",
+                           text: message.text)
+            SandboxImagePreviews(paths: previewPaths)
+        }
+        .padding(.bottom, reactionPadding)
+        .overlay(alignment: .bottomLeading) { reactionBadge }
+        .contextMenu { menuItems(full: false) } preview: { menuPreview }
+    }
+
+    private var systemNoteBody: some View {
+        Text(message.text)
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 2)
+            .contextMenu { menuItems(full: false) } preview: { menuPreview }
+    }
+
+    private var reactionPadding: CGFloat {
+        message.reaction == nil ? 0 : 12
     }
 
     @ViewBuilder
@@ -758,47 +832,68 @@ private struct MessageView: View {
     @ViewBuilder
     private func menuItems(full: Bool) -> some View {
         if canMutate {
-            ControlGroup {
-                ForEach(Self.reactionEmojis, id: \.self) { emoji in
-                    Button(emoji) { onReact(emoji) }
-                }
-            }
+            reactionStrip
         }
         if full {
-            Button {
-                onReply(message)
-            } label: {
-                Label("回复", systemImage: "arrowshape.turn.up.left")
-            }
+            replyButton
         }
         if !plainText.isEmpty {
-            Button {
-                UIPasteboard.general.string = plainText
-            } label: {
-                Label("复制", systemImage: "doc.on.doc")
-            }
-            Button {
-                onSelect(message)
-            } label: {
-                Label("选取", systemImage: "text.cursor")
-            }
-            ShareLink(item: plainText) {
-                Label("分享", systemImage: "square.and.arrow.up")
-            }
+            textActionButtons
         }
         if full, !plainText.isEmpty {
-            Button {
-                onSpeak(plainText)
-            } label: {
-                Label("朗读", systemImage: "speaker.wave.2")
-            }
+            speakButton
         }
         if canMutate {
-            Button(role: .destructive) {
-                onDelete(message)
-            } label: {
-                Label("删除这条", systemImage: "trash")
+            deleteButton
+        }
+    }
+
+    private var reactionStrip: some View {
+        ControlGroup {
+            ForEach(Self.reactionEmojis, id: \.self) { emoji in
+                Button(emoji) { onReact(emoji) }
             }
+        }
+    }
+
+    private var replyButton: some View {
+        Button {
+            onReply(message)
+        } label: {
+            Label("回复", systemImage: "arrowshape.turn.up.left")
+        }
+    }
+
+    @ViewBuilder
+    private var textActionButtons: some View {
+        Button {
+            UIPasteboard.general.string = plainText
+        } label: {
+            Label("复制", systemImage: "doc.on.doc")
+        }
+        Button {
+            onSelect(message)
+        } label: {
+            Label("选取", systemImage: "text.cursor")
+        }
+        ShareLink(item: plainText) {
+            Label("分享", systemImage: "square.and.arrow.up")
+        }
+    }
+
+    private var speakButton: some View {
+        Button {
+            onSpeak(plainText)
+        } label: {
+            Label("朗读", systemImage: "speaker.wave.2")
+        }
+    }
+
+    private var deleteButton: some View {
+        Button(role: .destructive) {
+            onDelete(message)
+        } label: {
+            Label("删除这条", systemImage: "trash")
         }
     }
 
@@ -839,7 +934,7 @@ private struct MessageView: View {
                                                 style: .continuous))
                 }
             }
-            .padding(.bottom, message.reaction == nil ? 0 : 12)
+            .padding(.bottom, reactionPadding)
             .overlay(alignment: .bottomLeading) { reactionBadge }
         }
         .contextMenu { menuItems(full: true) } preview: { menuPreview }
@@ -859,7 +954,7 @@ private struct MessageView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, message.reaction == nil ? 0 : 12)
+        .padding(.bottom, reactionPadding)
         .overlay(alignment: .bottomLeading) { reactionBadge }
         .contextMenu { menuItems(full: true) } preview: { menuPreview }
     }
@@ -964,55 +1059,71 @@ private struct ToolCallPill: View {
     let call: ToolCallRecord
     @State private var expanded = false
 
+    private var displayTitle: String {
+        if call.title.isEmpty || call.title == call.name {
+            return AgentTools.defaultTitle(for: call.name)
+        }
+        return call.title
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    statusIcon
-                    Text(call.title.isEmpty || call.title == call.name
-                         ? AgentTools.defaultTitle(for: call.name)
-                         : call.title)
-                        .font(.footnote)
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    if let ms = call.durationMs, call.status != "running" {
-                        Text(durationText(ms))
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-
+            pillHeader
             if expanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    if !call.argumentsJSON.isEmpty {
-                        detailBlock(title: "参数", body: call.argumentsJSON)
-                    }
-                    if let result = call.resultPreview, !result.isEmpty {
-                        detailBlock(title: "结果", body: result)
-                    }
-                    if call.argumentsJSON.isEmpty
-                        && (call.resultPreview ?? "").isEmpty {
-                        Text("暂无详情")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 10)
+                pillDetail
             }
         }
         .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 16,
+                                    style: .continuous))
+    }
+
+    private var pillHeader: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                expanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                statusIcon
+                Text(displayTitle)
+                    .font(.footnote)
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                if let ms = call.durationMs, call.status != "running" {
+                    Text(durationText(ms))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Image(systemName: expanded
+                      ? "chevron.up" : "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var pillDetail: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !call.argumentsJSON.isEmpty {
+                detailBlock(title: "参数", body: call.argumentsJSON)
+            }
+            if let result = call.resultPreview, !result.isEmpty {
+                detailBlock(title: "结果", body: result)
+            }
+            if call.argumentsJSON.isEmpty
+                && (call.resultPreview ?? "").isEmpty {
+                Text("暂无详情")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
@@ -1266,80 +1377,103 @@ private struct SandboxImageViewer: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(scale)
-                        .offset(offset)
-                        .gesture(magnification)
-                        .simultaneousGesture(drag)
-                        .onTapGesture(count: 2) { toggleZoom() }
-                } else {
-                    VStack(spacing: 12) {
-                        Image(systemName: "photo.badge.exclamationmark")
-                            .font(.largeTitle)
-                            .foregroundColor(.secondary)
-                        Text("图片文件已不在沙盒里")
-                            .foregroundColor(.secondary)
-                        Text(guestPath)
-                            .font(.caption.monospaced())
-                            .foregroundColor(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-                    }
-                }
-                if let saveNote {
-                    VStack {
-                        Spacer()
-                        Text(saveNote)
-                            .font(.footnote.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(Color.black.opacity(0.65))
-                            .clipShape(Capsule())
-                            .padding(.bottom, 28)
-                    }
-                }
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("完成") { dismiss() }
-                }
-                ToolbarItem(placement: .principal) {
-                    Text((guestPath as NSString).lastPathComponent)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 18) {
-                        if let hostURL {
-                            ShareLink(item: hostURL) {
-                                Image(systemName: "square.and.arrow.up")
-                            }
-                            .accessibilityLabel("分享图片")
-                        }
-                        Button {
-                            saveToLibrary()
-                        } label: {
-                            Image(systemName: "square.and.arrow.down")
-                        }
-                        .disabled(image == nil)
-                        .accessibilityLabel("存到相册")
-                    }
-                }
-            }
-            .toolbarBackground(.visible, for: .navigationBar)
+            viewerContent
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { viewerToolbar }
+                .toolbarBackground(.visible, for: .navigationBar)
         }
         .task(id: guestPath) {
             if let hostURL {
                 image = UIImage(contentsOfFile: hostURL.path)
             }
+        }
+    }
+
+    private var viewerContent: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image {
+                zoomableImage(image)
+            } else {
+                missingImageView
+            }
+            if let saveNote {
+                saveNoteView(saveNote)
+            }
+        }
+    }
+
+    private func zoomableImage(_ image: UIImage) -> some View {
+        Image(uiImage: image)
+            .resizable()
+            .scaledToFit()
+            .scaleEffect(scale)
+            .offset(offset)
+            .gesture(magnification)
+            .simultaneousGesture(drag)
+            .onTapGesture(count: 2) { toggleZoom() }
+    }
+
+    private var missingImageView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "photo.badge.exclamationmark")
+                .font(.largeTitle)
+                .foregroundColor(.secondary)
+            Text("图片文件已不在沙盒里")
+                .foregroundColor(.secondary)
+            Text(guestPath)
+                .font(.caption.monospaced())
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+    }
+
+    private func saveNoteView(_ note: String) -> some View {
+        VStack {
+            Spacer()
+            Text(note)
+                .font(.footnote.weight(.semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.65))
+                .clipShape(Capsule())
+                .padding(.bottom, 28)
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var viewerToolbar: some ToolbarContent {
+        ToolbarItem(placement: .navigationBarLeading) {
+            Button("完成") { dismiss() }
+        }
+        ToolbarItem(placement: .principal) {
+            Text((guestPath as NSString).lastPathComponent)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        ToolbarItem(placement: .navigationBarTrailing) {
+            viewerActions
+        }
+    }
+
+    private var viewerActions: some View {
+        HStack(spacing: 18) {
+            if let hostURL {
+                ShareLink(item: hostURL) {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .accessibilityLabel("分享图片")
+            }
+            Button {
+                saveToLibrary()
+            } label: {
+                Image(systemName: "square.and.arrow.down")
+            }
+            .disabled(image == nil)
+            .accessibilityLabel("存到相册")
         }
     }
 
