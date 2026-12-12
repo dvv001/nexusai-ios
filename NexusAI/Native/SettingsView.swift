@@ -224,44 +224,55 @@ private struct ProvidersView: View {
 
     var body: some View {
         List {
-            Section(footer: Text("API Key 只保存在系统钥匙串（Keychain）里，不写入备份文件。点一行编辑，左滑删除。")) {
+            Section(footer: Text("API Key 只保存在系统钥匙串（Keychain）里，不写入备份文件。点一行设为当前，点右侧箭头编辑，左滑删除。")) {
                 if store.providers.isEmpty {
                     Text("还没有服务商，点右上角 + 添加。")
                         .foregroundColor(.secondary)
                 }
                 ForEach(store.providers) { provider in
-                    Button {
-                        editing = ProviderDraft(
-                            id: provider.id, name: provider.name,
-                            baseURL: provider.baseURL, model: provider.model,
-                            kind: provider.kind, streaming: provider.streaming,
-                            isNew: false, baseline: provider,
-                            wasActive: provider.id == store.activeProviderId)
-                    } label: {
-                        HStack(spacing: 12) {
-                            NXRowIcon(systemName: "server.rack",
-                                      color: provider.id == store.activeProviderId
-                                          ? .blue : .gray)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(provider.name)
-                                    .foregroundColor(.primary)
-                                Text("\(provider.model) · \(provider.kind == "anthropic" ? "Anthropic" : "OpenAI 兼容")")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(1)
+                    HStack(spacing: 12) {
+                        // Row body tap = switch to this provider
+                        // (no-op when already active). Editing lives
+                        // on the separate chevron button at right.
+                        Button {
+                            activate(provider)
+                        } label: {
+                            HStack(spacing: 12) {
+                                NXRowIcon(systemName: "server.rack",
+                                          color: provider.id == store.activeProviderId
+                                              ? .blue : .gray)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(provider.name)
+                                        .foregroundColor(.primary)
+                                    Text("\(provider.model) · \(provider.kind == "anthropic" ? "Anthropic" : "OpenAI 兼容")")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if provider.id == store.activeProviderId {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(.blue)
+                                }
                             }
-                            Spacer()
-                            if provider.id == store.activeProviderId {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundColor(.blue)
-                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(provider.id == store.activeProviderId
+                            ? "\(provider.name)，当前服务商"
+                            : "设为当前服务商：\(provider.name)")
+                        Button {
+                            edit(provider)
+                        } label: {
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(Color(.tertiaryLabel))
+                                .frame(width: 32, height: 44)
+                                .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("编辑服务商：\(provider.name)")
                     }
-                    .buttonStyle(.plain)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             pendingDelete = provider
@@ -271,15 +282,7 @@ private struct ProvidersView: View {
                         .disabled(store.providers.count <= 1)
                         if provider.id != store.activeProviderId {
                             Button {
-                                let previousActive = store.activeProviderId
-                                store.activeProviderId = provider.id
-                                if !store.save(force: true) {
-                                    // Refused (read-only): roll memory
-                                    // back so UI never shows a switch
-                                    // that will revert on restart.
-                                    store.activeProviderId = previousActive
-                                    alertMessage = store.lastSaveError ?? "保存失败"
-                                }
+                                activate(provider)
                             } label: {
                                 Label("设为当前", systemImage: "checkmark")
                             }
@@ -364,6 +367,29 @@ private struct ProvidersView: View {
 
     private func addPreset(_ draft: ProviderDraft) {
         editing = draft
+    }
+
+    /// Switch the active provider. Tapping the already-active row
+    /// is a no-op (no save, no alert).
+    private func activate(_ provider: ProviderConfig) {
+        guard provider.id != store.activeProviderId else { return }
+        let previousActive = store.activeProviderId
+        store.activeProviderId = provider.id
+        if !store.save(force: true) {
+            // Refused (read-only): roll memory back so UI never
+            // shows a switch that will revert on restart.
+            store.activeProviderId = previousActive
+            alertMessage = store.lastSaveError ?? "保存失败"
+        }
+    }
+
+    private func edit(_ provider: ProviderConfig) {
+        editing = ProviderDraft(
+            id: provider.id, name: provider.name,
+            baseURL: provider.baseURL, model: provider.model,
+            kind: provider.kind, streaming: provider.streaming,
+            isNew: false, baseline: provider,
+            wasActive: provider.id == store.activeProviderId)
     }
 
     private func delete(_ provider: ProviderConfig) {
@@ -457,7 +483,7 @@ private struct ProviderEditView: View {
                     Toggle("设为当前服务商", isOn: $makeActive)
                         .disabled(isAlreadyActive)
                     if isAlreadyActive {
-                        Text("这已经是当前服务商；要切换请编辑另一个服务商并打开此开关。")
+                        Text("这已经是当前服务商；要切换请在列表里点另一个服务商。")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }

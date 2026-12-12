@@ -33,6 +33,10 @@ struct WireToolCall: Sendable {
     var id: String
     var name: String
     var argumentsJSON: String
+    /// Gemini 3 thought signature from
+    /// tool_calls[].extra_content.google.thought_signature;
+    /// echoed verbatim on replay (Gemini endpoints only).
+    var thoughtSignature: String = ""
 }
 
 struct WireMessage: Sendable {
@@ -359,6 +363,30 @@ enum AgentTransport {
             || model.contains("kimi-k2-thinking") || model.contains("qwq")
     }
 
+    /// Whether this endpoint/model accepts Gemini's
+    /// extra_content.google.thought_signature on replayed
+    /// tool_calls. Strict OpenAI endpoints may 400 on the
+    /// unknown field, so signatures captured from Gemini are
+    /// only sent back to Gemini-shaped endpoints/models.
+    private static func echoesThoughtSignature(provider: ProviderConfig,
+                                               endpoint: URL) -> Bool {
+        let host = (endpoint.host ?? "").lowercased()
+        if host.contains("generativelanguage.googleapis.com") {
+            return true
+        }
+        return provider.model.lowercased().contains("gemini")
+    }
+
+    /// Extract extra_content.google.thought_signature from a
+    /// tool_call (or delta/message) dictionary, if present.
+    static func thoughtSignature(in dict: [String: Any]) -> String? {
+        guard let extra = dict["extra_content"] as? [String: Any],
+              let google = extra["google"] as? [String: Any],
+              let signature = google["thought_signature"] as? String,
+              !signature.isEmpty else { return nil }
+        return signature
+    }
+
     // MARK: - Tool-call normalisation (entry point, anti-poisoning)
 
     /// Canonical arguments JSON: a parseable JSON *object* is
@@ -544,8 +572,8 @@ enum AgentTransport {
                 var assistant: [String: Any] = [
                     "role": "assistant",
                     "content": msg.text,
-                    "tool_calls": msg.toolCalls.map { call in
-                        [
+                    "tool_calls": msg.toolCalls.map { call -> [String: Any] in
+                        var entry: [String: Any] = [
                             // Never mint a fresh id here: it would
                             // not match the tool result's id.
                             "id": call.id,
@@ -555,7 +583,21 @@ enum AgentTransport {
                                 "arguments": normalizedArgumentsJSON(
                                     call.argumentsJSON)
                             ]
-                        ] as [String: Any]
+                        ]
+                        // Gemini 3 strict-validates thought
+                        // signatures on replayed function calls
+                        // in the current turn; echo verbatim.
+                        if !call.thoughtSignature.isEmpty,
+                           echoesThoughtSignature(provider: provider,
+                                                  endpoint: endpoint) {
+                            entry["extra_content"] = [
+                                "google": [
+                                    "thought_signature":
+                                        call.thoughtSignature
+                                ]
+                            ]
+                        }
+                        return entry
                     }
                 ]
                 // Thinking models require reasoning_content echoed
@@ -1116,6 +1158,9 @@ enum AgentTransport {
         private var sawFinish = false
         // OpenAI: tool_calls keyed by delta index.
         private var openAICalls: [Int: WireToolCall] = [:]
+        /// Delta-level Gemini thought signature awaiting its
+        /// tool call (see consumeLockedOpenAI).
+        private var pendingThoughtSignature: String? = nil
         // Anthropic: content blocks keyed by block index.
         private var anthropicCalls: [Int: WireToolCall] = [:]
 
@@ -1234,6 +1279,12 @@ enum AgentTransport {
                     reasoning = Self.mergeFragment(reasoning, chunk)
                 }
             }
+            // Gemini may put the signature on the delta itself
+            // (text part) before the tool call arrives; stash it
+            // for the first call that lacks one.
+            if let signature = Self.thoughtSignature(in: delta) {
+                pendingThoughtSignature = signature
+            }
             if let calls = delta["tool_calls"] as? [[String: Any]] {
                 for call in calls {
                     let index = resolveOpenAIIndex(call)
@@ -1241,6 +1292,13 @@ enum AgentTransport {
                         ?? WireToolCall(id: "", name: "", argumentsJSON: "")
                     if let id = call["id"] as? String, !id.isEmpty {
                         current.id = id
+                    }
+                    if let signature = Self.thoughtSignature(in: call) {
+                        current.thoughtSignature = signature
+                    } else if current.thoughtSignature.isEmpty,
+                              let pending = pendingThoughtSignature {
+                        current.thoughtSignature = pending
+                        pendingThoughtSignature = nil
                     }
                     if let fn = call["function"] as? [String: Any] {
                         if let name = fn["name"] as? String {
@@ -1543,7 +1601,14 @@ enum AgentTransport {
             calls.append(WireToolCall(
                 id: (raw["id"] as? String) ?? "call_" + UUID().uuidString,
                 name: name,
-                argumentsJSON: argumentsJSON))
+                argumentsJSON: argumentsJSON,
+                thoughtSignature: thoughtSignature(in: raw) ?? ""))
+        }
+        // Signature may ride on the message itself instead of
+        // the first tool call; attach it there.
+        if !calls.isEmpty, calls[0].thoughtSignature.isEmpty,
+           let signature = thoughtSignature(in: message) {
+            calls[0].thoughtSignature = signature
         }
         // Content may be a string or an array of parts; refusal
         // rides in its own field/part and must surface as refusal,

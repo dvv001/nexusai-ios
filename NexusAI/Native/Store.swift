@@ -108,7 +108,7 @@ final class AppStore: ObservableObject {
     nonisolated static let maxImportBytes = 50 * 1024 * 1024
     private static let debounceSeconds: Double = 0.5
     nonisolated private static let supportedStoreVersion = 1
-    nonisolated private static let supportedBackupVersion = 27
+    nonisolated private static let supportedBackupVersion = 28
 
     private var pendingSave: DispatchWorkItem?
     private let writerQueue = DispatchQueue(label: "com.nexusai.store.writer", qos: .utility)
@@ -730,6 +730,13 @@ final class AppStore: ObservableObject {
                     record.title = String(record.title.prefix(500))
                     fieldsTruncated += 1
                 }
+                // Thought signatures are a few KB; an absurd one
+                // is dropped whole (truncating would corrupt it).
+                if let signature = record.thoughtSignature,
+                   signature.count > 65_536 {
+                    record.thoughtSignature = nil
+                    fieldsTruncated += 1
+                }
                 out[i].toolCalls[j] = record
             }
         }
@@ -1155,7 +1162,7 @@ extension AppStore {
             var activeId: String
         }
         var app: String = "NexusAI"
-        var version: Int = 27
+        var version: Int = 28
         var format: String = "native"
         var exportedAt: String
         var attachmentsIncluded: Bool = false
@@ -1866,7 +1873,9 @@ extension AppStore {
                             min(max(0, $0), 86_400_000)
                         },
                         status: try optionalString(tc, "status", path: callPath)
-                            ?? "done"))
+                            ?? "done",
+                        thoughtSignature: try optionalString(
+                            tc, "thoughtSignature", path: callPath)))
                 }
             } else if let rawCalls = m["tool_calls"], !(rawCalls is NSNull) {
                 guard let legacyCalls = rawCalls as? [Any] else {
@@ -1887,7 +1896,11 @@ extension AppStore {
                         name: name,
                         title: toolTitle(fromArgumentsJSON: arguments) ?? name,
                         argumentsJSON: arguments,
-                        status: "done"))
+                        status: "done",
+                        thoughtSignature: ((tc["extra_content"]
+                            as? [String: Any])?["google"]
+                            as? [String: Any])?["thought_signature"]
+                            as? String))
                 }
             }
 

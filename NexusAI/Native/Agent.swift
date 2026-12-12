@@ -590,7 +590,9 @@ final class AgentEngine: ObservableObject {
                     id: call.id, name: call.name,
                     title: callTitles[index],
                     argumentsJSON: Self.stubLargeArguments(call.argumentsJSON),
-                    resultPreview: nil, durationMs: nil, status: "running")
+                    resultPreview: nil, durationMs: nil, status: "running",
+                    thoughtSignature: call.thoughtSignature.isEmpty
+                        ? nil : call.thoughtSignature)
             }
             session.messages.append(ChatMessage(
                 id: assistantMessageId, role: "assistant", text: response.text,
@@ -1083,6 +1085,7 @@ final class AgentEngine: ObservableObject {
         for call in message.toolCalls {
             total += estimateTokens(call.name)
                 + estimateTokens(call.argumentsJSON)
+                + estimateTokens(call.thoughtSignature)
         }
         total += message.images.count * 1500
         return total
@@ -1208,8 +1211,10 @@ final class AgentEngine: ObservableObject {
                 // sanitize() normalises + stubs arguments once;
                 // stubbing here too would parse every payload twice.
                 let calls = message.toolCalls.map { record in
-                    WireToolCall(id: record.id, name: record.name,
-                                 argumentsJSON: record.argumentsJSON)
+                    WireToolCall(
+                        id: record.id, name: record.name,
+                        argumentsJSON: record.argumentsJSON,
+                        thoughtSignature: record.thoughtSignature ?? "")
                 }
                 wire.append(WireMessage(role: "assistant", text: message.text,
                                         toolCalls: calls))

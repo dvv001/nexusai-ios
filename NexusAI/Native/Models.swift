@@ -159,6 +159,11 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
     var resultPreview: String?
     var durationMs: Int?
     var status: String // running | done | error | blocked
+    /// Gemini 3 thought signature (build 28): opaque token from
+    /// tool_calls[].extra_content.google.thought_signature that
+    /// MUST be echoed verbatim when this call is replayed in
+    /// history, or Gemini 400s. Optional for old-data compat.
+    var thoughtSignature: String?
 
     init(id: String = UUID().uuidString,
          name: String,
@@ -166,7 +171,8 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
          argumentsJSON: String = "{}",
          resultPreview: String? = nil,
          durationMs: Int? = nil,
-         status: String = "running") {
+         status: String = "running",
+         thoughtSignature: String? = nil) {
         self.id = id
         self.name = name
         self.title = title.isEmpty ? name : title
@@ -174,6 +180,7 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.resultPreview = resultPreview
         self.durationMs = durationMs.map { min(max(0, $0), 86_400_000) }
         self.status = ToolCallRecord.normalizedStatus(status)
+        self.thoughtSignature = thoughtSignature
     }
 
     static func normalizedStatus(_ status: String) -> String {
@@ -184,7 +191,8 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, title, argumentsJSON, resultPreview, durationMs, status
+        case id, name, title, argumentsJSON, resultPreview, durationMs, status,
+             thoughtSignature
     }
 
     init(from decoder: Decoder) throws {
@@ -197,6 +205,8 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
         durationMs = (try c.decodeIfPresent(Int.self, forKey: .durationMs)).map { min(max(0, $0), 86_400_000) }
         status = ToolCallRecord.normalizedStatus(
             try c.decodeIfPresent(String.self, forKey: .status) ?? "done")
+        thoughtSignature = try c.decodeIfPresent(
+            String.self, forKey: .thoughtSignature)
     }
 }
 
