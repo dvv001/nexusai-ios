@@ -566,7 +566,7 @@ enum AttachProcessor {
         }
         let safeKind = kind == "video" ? "video" : "file"
         var ext = (suggestedName as NSString).pathExtension
-        if ext.isEmpty || kind(forExtension: ext) == "image" {
+        if ext.isEmpty || Self.kind(forExtension: ext) == "image" {
             // Non-image bytes must not land under an image
             // extension (content sniffing said otherwise).
             ext = safeKind == "video" ? "mov" : "bin"
@@ -636,8 +636,8 @@ enum AttachProcessor {
 
         // Not an image by content (whatever the extension claims).
         var ext = url.pathExtension
-        let kind = kind(forExtension: ext) == "video" ? "video" : "file"
-        if kind(forExtension: ext) == "image" { ext = "bin" }
+        let kind = Self.kind(forExtension: ext) == "video" ? "video" : "file"
+        if Self.kind(forExtension: ext) == "image" { ext = "bin" }
         guard let copied = copyToInbox(from: url, base: base, ext: ext,
                                        knownSize: fileSize) else {
             return .failure(.copyFailed)

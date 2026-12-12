@@ -82,7 +82,7 @@ final class TerminalEmulator: ObservableObject {
     /// the cap overwrites the oldest line in O(1) instead of the old
     /// Array.removeFirst O(n) shift on every scrolled line.
     private let scrollbackCap = 2000
-    private var scrollbackRing: [[[TermCell]]?] =
+    private var scrollbackRing: [[TermCell]?] =
         Array(repeating: nil, count: 2000)
     private var scrollbackHead = 0        // ring index of oldest line
     private(set) var scrollbackCount = 0
@@ -976,7 +976,7 @@ final class TerminalSession: ObservableObject {
                     extraEnvironment: extraEnv,
                     outputHandler: { data, callbackGen in
                         guard callbackGen == gen else { return }
-                        TerminalSession.shared.enqueueOutput(
+                        self?.enqueueOutput(
                             data, generation: callbackGen)
                     },
                     exitHandler: { code, callbackGen in

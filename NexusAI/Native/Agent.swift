@@ -68,15 +68,15 @@ final class AgentEngine: ObservableObject {
     @Published var lastPersistError: String? = nil
 
     // Guardrail constants.
-    static let maxSteps = 50
-    static let wrapWarnStep = 42
-    static let maxToolCallsPerStep = 8
-    static let turnTokenHardBudget = 150_000
-    static let historyTokenBudget = 48_000   // est. tokens, chars/2
-    static let repeatLimit = 3               // 4th identical call blocked
-    static let familyLimit = 2               // 3rd same-family call blocked
-    static let blockForceFinishLimit = 3     // total blocks -> wrap up
-    static let inlineImageTotalCapBytes = 8 * 1024 * 1024
+    nonisolated static let maxSteps = 50
+    nonisolated static let wrapWarnStep = 42
+    nonisolated static let maxToolCallsPerStep = 8
+    nonisolated static let turnTokenHardBudget = 150_000
+    nonisolated static let historyTokenBudget = 48_000   // est. tokens, chars/2
+    nonisolated static let repeatLimit = 3               // 4th identical call blocked
+    nonisolated static let familyLimit = 2               // 3rd same-family call blocked
+    nonisolated static let blockForceFinishLimit = 3     // total blocks -> wrap up
+    nonisolated static let inlineImageTotalCapBytes = 8 * 1024 * 1024
 
     private var runTask: Task<Void, Never>?
     private var stopRequested = false
