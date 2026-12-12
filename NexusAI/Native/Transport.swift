@@ -1282,7 +1282,7 @@ enum AgentTransport {
             // Gemini may put the signature on the delta itself
             // (text part) before the tool call arrives; stash it
             // for the first call that lacks one.
-            if let signature = Self.thoughtSignature(in: delta) {
+            if let signature = AgentTransport.thoughtSignature(in: delta) {
                 pendingThoughtSignature = signature
             }
             if let calls = delta["tool_calls"] as? [[String: Any]] {
@@ -1293,7 +1293,7 @@ enum AgentTransport {
                     if let id = call["id"] as? String, !id.isEmpty {
                         current.id = id
                     }
-                    if let signature = Self.thoughtSignature(in: call) {
+                    if let signature = AgentTransport.thoughtSignature(in: call) {
                         current.thoughtSignature = signature
                     } else if current.thoughtSignature.isEmpty,
                               let pending = pendingThoughtSignature {
