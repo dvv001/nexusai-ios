@@ -944,7 +944,7 @@ extension ISHBrowserCommand {
                         "截图失败: \(error?.localizedDescription ?? "无图像")")))
                     return
                 }
-                let name = "screenshot_\(Int(Date().timeIntervalSince1970 * 1000)).png"
+                let name = ISHOffload.uniqueFileName(prefix: "screenshot_", extension: "png")
                 let fileURL = browserDir().appendingPathComponent(name)
                 do {
                     try png.write(to: fileURL)

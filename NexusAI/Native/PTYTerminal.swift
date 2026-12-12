@@ -38,8 +38,16 @@ struct TermCell: Equatable {
 }
 
 /// One screen (main or alternate): grid + cursor + modes that are
-/// per-screen in xterm.
-private struct TermScreen {
+/// per-screen in xterm. A class, not a struct: the parser mutates
+/// the current screen per printed scalar via a local alias
+/// (`var s = screen`), and with a struct every mutation COW-copied
+/// the outer grid array plus the touched row — thousands of cell
+/// copies per feed slice on the main actor. Reference semantics are
+/// safe here because screens are only ever replaced wholesale
+/// (resize/reset/alt-enter) and never snapshotted by value; the one
+/// shared-grid case (enterAlt clear:false) still COWs at the array
+/// level when either screen writes.
+private final class TermScreen {
     var grid: [[TermCell]]
     var cursorRow = 0
     var cursorCol = 0
@@ -70,9 +78,46 @@ final class TerminalEmulator: ObservableObject {
     private(set) var cursorVisible = true
     private(set) var applicationCursorKeys = false
     private(set) var bracketedPaste = false
-    /// Scrollback lines (main screen only), oldest first.
-    private(set) var scrollback: [[TermCell]] = []
+    /// Scrollback (main screen only) as a ring buffer: appending past
+    /// the cap overwrites the oldest line in O(1) instead of the old
+    /// Array.removeFirst O(n) shift on every scrolled line.
     private let scrollbackCap = 2000
+    private var scrollbackRing: [[[TermCell]]?] =
+        Array(repeating: nil, count: 2000)
+    private var scrollbackHead = 0        // ring index of oldest line
+    private(set) var scrollbackCount = 0
+    /// Cumulative lines ever appended to scrollback. Monotonic:
+    /// ring eviction, clearScrollback() and CSI 3J never decrease
+    /// it. TerminalView anchors on this — the absolute index of
+    /// scrollback line i is (totalAppendedLines - scrollbackCount
+    /// + i), stable as old lines are evicted, unlike a raw
+    /// scrollback index which shifts under the reader.
+    private(set) var totalAppendedLines = 0
+    /// Ordered snapshot for compatibility; hot paths use
+    /// scrollbackCount / line(at:) and never materialize this.
+    var scrollback: [[TermCell]] {
+        (0..<scrollbackCount).compactMap { scrollbackLine(at: $0) }
+    }
+    private func scrollbackLine(at index: Int) -> [TermCell]? {
+        guard index >= 0, index < scrollbackCount else { return nil }
+        return scrollbackRing[(scrollbackHead + index) % scrollbackCap]
+    }
+    private func appendScrollback(_ line: [TermCell]) {
+        totalAppendedLines += 1
+        if scrollbackCount < scrollbackCap {
+            scrollbackRing[(scrollbackHead + scrollbackCount)
+                           % scrollbackCap] = line
+            scrollbackCount += 1
+        } else {
+            scrollbackRing[scrollbackHead] = line
+            scrollbackHead = (scrollbackHead + 1) % scrollbackCap
+        }
+    }
+    private func resetScrollback() {
+        scrollbackRing = Array(repeating: nil, count: scrollbackCap)
+        scrollbackHead = 0
+        scrollbackCount = 0
+    }
 
     // Parser state.
     private enum ParseState {
@@ -83,6 +128,14 @@ final class TerminalEmulator: ObservableObject {
     private var csiCurrent: Int? = nil
     private var csiPrivate = false
     private var utf8Pending: [UInt8] = []
+    /// Hard parser caps: a hostile/buggy guest stream must not grow
+    /// parser state or overflow Int (CSI digit accumulation used to
+    /// trap on overflow with e.g. ESC[99999999999999999999m).
+    private static let csiParamValueCap = 9999
+    private static let csiParamCountCap = 32
+    private static let csiByteCap = 256
+    private static let oscByteCap = 8192
+    private var sequenceBytes = 0
 
     init(cols: Int = 80, rows: Int = 24) {
         self.cols = max(cols, 10)
@@ -101,12 +154,12 @@ final class TerminalEmulator: ObservableObject {
     /// Visible row `index` counting scrollback: 0 is the oldest
     /// scrollback line, scrollback.count is the top screen row.
     func line(at index: Int) -> [TermCell]? {
-        if index < scrollback.count { return scrollback[index] }
-        let row = index - scrollback.count
+        if index < scrollbackCount { return scrollbackLine(at: index) }
+        let row = index - scrollbackCount
         guard row >= 0, row < rows else { return nil }
         return screen.grid[row]
     }
-    var totalLines: Int { scrollback.count + rows }
+    var totalLines: Int { scrollbackCount + rows }
 
     func resize(cols newCols: Int, rows newRows: Int) {
         let c = max(newCols, 10), r = max(newRows, 4)
@@ -136,7 +189,7 @@ final class TerminalEmulator: ObservableObject {
     }
 
     func clearScrollback() {
-        scrollback.removeAll()
+        resetScrollback()
         version += 1
     }
 
@@ -156,9 +209,74 @@ final class TerminalEmulator: ObservableObject {
 
     // MARK: - Feeding bytes
 
+    /// Bounded, time-sliced feeding. A `yes`-style flood used to run
+    /// the whole chunk synchronously on the main actor (UI freeze,
+    /// unbounded pending Data). Now: at most feedByteSlice bytes /
+    /// feedTimeSlice seconds per main-actor turn, the remainder is
+    /// queued (capped; oldest bytes dropped past the cap) and a
+    /// continuation is scheduled, so input/rendering interleave.
+    private var pendingFeed = Data()
+    private var feedContinuationScheduled = false
+    private var pendingDroppedBytes = 0
+    private static let feedByteSlice = 32 * 1024
+    private static let feedTimeSlice: TimeInterval = 0.006
+    private static let pendingFeedCap = 512 * 1024
+
     func feed(_ data: Data) {
-        for byte in data { consume(byte) }
+        if !data.isEmpty {
+            pendingFeed.append(data)
+            if pendingFeed.count > Self.pendingFeedCap {
+                let drop = pendingFeed.count - Self.pendingFeedCap
+                pendingFeed.removeFirst(drop)
+                pendingDroppedBytes += drop
+                // The cut may land inside an escape/UTF-8 sequence;
+                // reset the parser so the tail parses cleanly.
+                state = .ground
+                utf8Pending.removeAll()
+            }
+        }
+        processPendingFeed()
+    }
+
+    /// Insert a visible marker for output dropped under backpressure
+    /// (called by the session layer, which owns the drop accounting).
+    func noteDroppedOutput(bytes: Int) {
+        guard bytes > 0 else { return }
+        state = .ground
+        utf8Pending.removeAll()
+        let marker = "\r\n[输出过多，已丢弃 \(bytes) 字节]\r\n"
+        for byte in marker.utf8 { consume(byte) }
         version += 1
+    }
+
+    private func processPendingFeed() {
+        if pendingDroppedBytes > 0 {
+            let dropped = pendingDroppedBytes
+            pendingDroppedBytes = 0
+            noteDroppedOutput(bytes: dropped)
+        }
+        guard !pendingFeed.isEmpty else { return }
+        let deadline = Date().addingTimeInterval(Self.feedTimeSlice)
+        var consumed = 0
+        // Iterate a snapshot slice; removeFirst once at the end.
+        let slice = pendingFeed.prefix(Self.feedByteSlice)
+        for byte in slice {
+            consume(byte)
+            consumed += 1
+            if consumed % 4096 == 0, Date() >= deadline { break }
+        }
+        pendingFeed.removeFirst(consumed)
+        version += 1
+        if !pendingFeed.isEmpty, !feedContinuationScheduled {
+            feedContinuationScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.feedContinuationScheduled = false
+                    self.processPendingFeed()
+                }
+            }
+        }
     }
 
     private func consume(_ byte: UInt8) {
@@ -170,7 +288,12 @@ final class TerminalEmulator: ObservableObject {
         case .csi:
             consumeCSI(byte)
         case .osc:
-            if byte == 0x07 { state = .ground }          // BEL ends OSC
+            sequenceBytes += 1
+            if sequenceBytes > Self.oscByteCap {
+                // Unterminated/oversized OSC: abandon it instead of
+                // swallowing the rest of the stream forever.
+                state = .ground
+            } else if byte == 0x07 { state = .ground }  // BEL ends OSC
             else if byte == 0x1B { state = .oscEscape }  // maybe ST
         case .oscEscape:
             state = .ground
@@ -238,7 +361,8 @@ final class TerminalEmulator: ObservableObject {
         case 0x5B: // [
             state = .csi
             csiParams = []; csiCurrent = nil; csiPrivate = false
-        case 0x5D: state = .osc // ]
+            sequenceBytes = 0
+        case 0x5D: state = .osc; sequenceBytes = 0 // ]
         case 0x28, 0x29, 0x2A, 0x2B: state = .charset // ( ) * +
         case 0x23: state = .escIntermediate            // # (DECALN etc.)
         case 0x37: saveCursor()                        // 7
@@ -253,18 +377,34 @@ final class TerminalEmulator: ObservableObject {
     }
 
     private func consumeCSI(_ byte: UInt8) {
+        sequenceBytes += 1
+        if sequenceBytes > Self.csiByteCap {
+            // Abandon the sequence; reprocess this byte as ground input
+            // so a following ESC still starts a fresh sequence.
+            state = .ground
+            csiParams = []; csiCurrent = nil
+            consume(byte)
+            return
+        }
         switch byte {
         case 0x30...0x39:
-            csiCurrent = (csiCurrent ?? 0) * 10 + Int(byte - 0x30)
-        case 0x3B: // ;
-            csiParams.append(csiCurrent ?? -1); csiCurrent = nil
+            // Clamp every step: value never exceeds the cap, so the
+            // multiply can never overflow Int.
+            csiCurrent = min(Self.csiParamValueCap,
+                             (csiCurrent ?? 0) * 10 + Int(byte - 0x30))
+        case 0x3B, 0x3A: // ; and : (sub-parameter) separators
+            if csiParams.count < Self.csiParamCountCap {
+                csiParams.append(csiCurrent ?? -1)
+            } // else: extra params are consumed and dropped
+            csiCurrent = nil
         case 0x3F: csiPrivate = true // ?
-        case 0x3A: // : sub-parameter separator: treat like ;
-            csiParams.append(csiCurrent ?? -1); csiCurrent = nil
         case 0x20...0x2F:
             break // intermediates (space, !, ", $...) ignored
         case 0x40...0x7E:
-            csiParams.append(csiCurrent ?? -1); csiCurrent = nil
+            if csiParams.count < Self.csiParamCountCap {
+                csiParams.append(csiCurrent ?? -1)
+            }
+            csiCurrent = nil
             state = .ground
             handleCSI(final: byte, params: csiParams, priv: csiPrivate)
         default:
@@ -405,10 +545,14 @@ final class TerminalEmulator: ObservableObject {
         screen = s
     }
 
-    private func blankLine() -> [TermCell] {
+    private func blankCell() -> TermCell {
         var cell = TermCell.blank
         cell.attrs.bg = attrs.bg
-        return Array(repeating: cell, count: cols)
+        return cell
+    }
+
+    private func blankLine() -> [TermCell] {
+        Array(repeating: blankCell(), count: cols)
     }
 
     private func scrollUp(_ n: Int, _ s: inout TermScreen,
@@ -417,10 +561,7 @@ final class TerminalEmulator: ObservableObject {
         guard count > 0 else { return }
         if saveToScrollback {
             for i in 0..<count {
-                scrollback.append(s.grid[s.scrollTop + i])
-            }
-            if scrollback.count > scrollbackCap {
-                scrollback.removeFirst(scrollback.count - scrollbackCap)
+                appendScrollback(s.grid[s.scrollTop + i])
             }
         }
         s.grid.removeSubrange(s.scrollTop..<(s.scrollTop + count))
@@ -468,7 +609,7 @@ final class TerminalEmulator: ObservableObject {
             for r in 0..<rows { s.grid[r] = blankLine() }
         case 3:
             for r in 0..<rows { s.grid[r] = blankLine() }
-            scrollback.removeAll()
+            resetScrollback()
         default: break
         }
     }
@@ -491,19 +632,19 @@ final class TerminalEmulator: ObservableObject {
         let count = min(n, cols - s.cursorCol)
         s.grid[row].removeSubrange(s.cursorCol..<(s.cursorCol + count))
         s.grid[row].append(contentsOf: Array(
-            repeating: blankLine()[0], count: count))
+            repeating: blankCell(), count: count))
     }
 
     private func insertBlankChars(_ n: Int, _ s: inout TermScreen) {
         let row = s.cursorRow
         let count = min(n, cols - s.cursorCol)
         s.grid[row].insert(contentsOf: Array(
-            repeating: blankLine()[0], count: count), at: s.cursorCol)
+            repeating: blankCell(), count: count), at: s.cursorCol)
         s.grid[row] = Array(s.grid[row].prefix(cols))
     }
 
     private func eraseChars(_ n: Int, _ s: inout TermScreen) {
-        let blank = blankLine()[0]
+        let blank = blankCell()
         let end = min(cols, s.cursorCol + n)
         for c in s.cursorCol..<end { s.grid[s.cursorRow][c] = blank }
     }
@@ -559,7 +700,11 @@ final class TerminalEmulator: ObservableObject {
             // Combining mark: attach to the previous cell.
             var s = screen
             let col = s.wrapPending ? cols - 1 : max(0, s.cursorCol - 1)
-            s.grid[s.cursorRow][col].glyph += String(scalar)
+            // Cap combining-mark accumulation: an endless stream of
+            // zero-width marks must not grow one cell without bound.
+            if s.grid[s.cursorRow][col].glyph.utf8.count < 64 {
+                s.grid[s.cursorRow][col].glyph += String(scalar)
+            }
             screen = s
             return
         }
@@ -572,7 +717,7 @@ final class TerminalEmulator: ObservableObject {
         }
         if width == 2 && s.cursorCol == cols - 1 {
             // Wide char does not fit: blank the last cell, wrap.
-            s.grid[s.cursorRow][s.cursorCol] = blankLine()[0]
+            s.grid[s.cursorRow][s.cursorCol] = blankCell()
             s.cursorCol = 0
             screen = s
             lineFeed()
@@ -629,6 +774,15 @@ final class TerminalEmulator: ObservableObject {
 /// Owns the one interactive shell session. Lives for the process so
 /// leaving the terminal page does not kill the shell (like Minis);
 /// output keeps accumulating in the emulator.
+///
+/// Generation isolation: every start allocates a fresh, monotonically
+/// increasing generation number which is passed to the bridge and
+/// echoed back on every output/exit callback; input and resize carry
+/// it too. Callbacks or queued input from a previous incarnation are
+/// dropped by generation mismatch — restart no longer sleeps and
+/// hopes the old shell died (the old 0.6 s guess): it waits for the
+/// bridge's kill-confirmation completion, then starts the new
+/// generation.
 @MainActor
 final class TerminalSession: ObservableObject {
     static let shared = TerminalSession()
@@ -642,122 +796,323 @@ final class TerminalSession: ObservableObject {
         case exited(Int)     // shell exited with code; can restart
         case failed(String)
     }
+    /// Current incarnation. 0 = never started. Only ever increases.
+    private(set) var generation: UInt64 = 0
 
     private let inputQueue = DispatchQueue(
         label: "com.example.nexusai.terminal.input", qos: .userInitiated)
+    /// Queued-but-unsent input, guarded by inputLock. Kept as an
+    /// explicit queue (not fire-and-forget queue.async blocks) so a
+    /// Ctrl-C/Ctrl-Z can jump ahead of a large queued paste instead
+    /// of waiting behind every segment, and so restart can purge
+    /// stale-generation input.
+    /// Lock-boxed so the drain loop can run off the main actor.
+    private final class InputBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pending: [(generation: UInt64, data: Data)] = []
+        private var draining = false
+        /// Enqueue; returns (truncatedBytes, shouldStartDrain).
+        func enqueue(generation: UInt64, data: Data,
+                     isInterrupt: Bool, maxQueuedBytes: Int)
+            -> (truncated: Int, startDrain: Bool)
+        {
+            lock.lock(); defer { lock.unlock() }
+            var truncated = 0
+            if isInterrupt {
+                pending.removeAll { $0.generation == generation }
+                pending.insert((generation, data), at: 0)
+            } else {
+                let queued = pending.reduce(0) { $0 + $1.data.count }
+                if queued + data.count > maxQueuedBytes {
+                    truncated = data.count
+                } else {
+                    pending.append((generation, data))
+                }
+            }
+            let start = !draining && !pending.isEmpty
+            if start { draining = true }
+            return (truncated, start)
+        }
+        func purge(except generation: UInt64) {
+            lock.lock()
+            pending.removeAll { $0.generation != generation }
+            lock.unlock()
+        }
+        func next() -> (generation: UInt64, data: Data)? {
+            lock.lock(); defer { lock.unlock() }
+            guard !pending.isEmpty else {
+                draining = false
+                return nil
+            }
+            return pending.removeFirst()
+        }
+    }
+    private let inputBox = InputBox()
+    /// True while a restart's kill-confirmation is in flight; blocks
+    /// a manual start from racing the old shell's termination.
+    private var restartInFlight = false
+    private static let maxSingleInputBytes = 64 * 1024
+    private static let maxQueuedInputBytes = 256 * 1024
 
     // Output arrives on the bridge's serial queue in chunks that may
     // split escape sequences; buffer + coalesce onto the main queue so
-    // chunk order is preserved exactly (unstructured Tasks would not
-    // guarantee it) and redraws batch up.
+    // chunk order is preserved exactly. The buffer is BOUNDED: past
+    // the cap the oldest bytes are dropped and the drop is surfaced
+    // as a visible marker (never unbounded growth behind a slow UI).
     private final class OutputBuffer: @unchecked Sendable {
         private let lock = NSLock()
         private var pending = Data()
         private var scheduled = false
-        /// Append; returns true when the caller must schedule a flush.
-        func append(_ data: Data) -> Bool {
+        private var droppedBytes = 0
+        /// The only generation whose output is accepted. The bridge
+        /// handler closure gates on its captured generation, which a
+        /// dead incarnation's handler still passes — without this
+        /// check, output dispatched just before a restart but
+        /// appended after the buffer reset landed in the new
+        /// session. beginGeneration is called on every generation
+        /// change (start/restart) and also clears the backlog.
+        private var acceptedGeneration: UInt64 = 0
+        private static let cap = 256 * 1024
+        func beginGeneration(_ generation: UInt64) {
             lock.lock(); defer { lock.unlock() }
+            acceptedGeneration = generation
+            pending = Data()
+            droppedBytes = 0
+        }
+        /// Append; returns true when the caller must schedule a flush.
+        func append(_ data: Data, generation: UInt64) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard generation == acceptedGeneration else { return false }
             pending.append(data)
+            if pending.count > Self.cap {
+                let drop = pending.count - Self.cap
+                pending.removeFirst(drop)
+                droppedBytes += drop
+            }
             if scheduled { return false }
             scheduled = true
             return true
         }
-        func drain() -> Data {
+        func drain() -> (data: Data, dropped: Int) {
             lock.lock(); defer { lock.unlock() }
             let data = pending
+            let dropped = droppedBytes
             pending = Data()
+            droppedBytes = 0
             scheduled = false
-            return data
+            return (data, dropped)
         }
     }
     private let outputBuffer = OutputBuffer()
 
     private init() {}
 
-    nonisolated func enqueueOutput(_ data: Data) {
-        if outputBuffer.append(data) {
+    nonisolated func enqueueOutput(_ data: Data, generation gen: UInt64) {
+        // Generation-gated inside the buffer (see acceptedGeneration):
+        // a stale incarnation's chunk is dropped whenever it arrives.
+        if outputBuffer.append(data, generation: gen) {
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { TerminalSession.shared.flushOutput() }
+                MainActor.assumeIsolated {
+                    TerminalSession.shared.flushOutput()
+                }
             }
         }
     }
 
     private func flushOutput() {
-        let data = outputBuffer.drain()
+        let (data, dropped) = outputBuffer.drain()
+        if dropped > 0 { emulator.noteDroppedOutput(bytes: dropped) }
         if !data.isEmpty { emulator.feed(data) }
     }
 
     func startIfNeeded() {
+        if restartInFlight { return }
         switch state {
         case .running, .starting: return
         default: break
         }
+        generation &+= 1
+        let gen = generation
         state = .starting
+        outputBuffer.beginGeneration(gen)
+        purgePendingInput(except: gen)
         let cols = emulator.cols, rows = emulator.rows
         let extraEnv = AppStore.validEnv(AppStore.shared.envVars)
             .map { "\($0.key)=\($0.value)" }
         ISHSandbox.shared.ensureBooted { [weak self] result in
             // Completion on the sandbox queue; bridge launch is
-            // synchronous execve+task_start, fine off-main.
+            // synchronous execve+task_start, fine off-main. The
+            // generation is re-checked on the main actor before
+            // launching: a restart that superseded this attempt
+            // while booting must not launch a stale shell.
             switch result {
             case .failure(let error):
                 Task { @MainActor in
-                    self?.state = .failed(error.localizedDescription)
+                    guard let self, self.generation == gen,
+                          self.state == .starting else { return }
+                    self.state = .failed(error.localizedDescription)
                 }
             case .success:
-                do {
-                    try ISHKernelBridge.shared().startTerminalSession(
-                        withColumns: Int32(cols), rows: Int32(rows),
-                        extraEnvironment: extraEnv,
-                        outputHandler: { data in
-                            TerminalSession.shared.enqueueOutput(data)
-                        },
-                        exitHandler: { code in
-                            DispatchQueue.main.async {
-                                MainActor.assumeIsolated {
-                                    let session = TerminalSession.shared
-                                    session.flushOutput()
-                                    session.emulator.feed(Data(
-                                        "\r\n[会话已结束，退出码 \(code)，点右上角重启]\r\n"
-                                            .utf8))
-                                    if session.state == .running
-                                        || session.state == .starting {
-                                        session.state = .exited(Int(code))
-                                    }
+                Task { @MainActor in
+                    guard let self, self.generation == gen,
+                          self.state == .starting else { return }
+                    self.launch(generation: gen, cols: cols, rows: rows,
+                                extraEnv: extraEnv)
+                }
+            }
+        }
+    }
+
+    /// Launch on the main actor is avoided: the bridge call blocks
+    /// for execve+task_start, so hop to a background queue, then
+    /// publish .running only if this generation is still current.
+    private func launch(generation gen: UInt64, cols: Int, rows: Int,
+                        extraEnv: [String]) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                _ = try ISHKernelBridge.shared().startTerminalSession(
+                    withColumns: Int32(cols), rows: Int32(rows),
+                    generation: gen,
+                    extraEnvironment: extraEnv,
+                    outputHandler: { data, callbackGen in
+                        guard callbackGen == gen else { return }
+                        TerminalSession.shared.enqueueOutput(
+                            data, generation: callbackGen)
+                    },
+                    exitHandler: { code, callbackGen in
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated {
+                                let session = TerminalSession.shared
+                                guard session.generation == callbackGen
+                                else { return }  // stale incarnation
+                                session.flushOutput()
+                                session.emulator.feed(Data(
+                                    "\r\n[会话已结束，退出码 \(code)，点右上角重启]\r\n"
+                                        .utf8))
+                                if session.state == .running
+                                    || session.state == .starting {
+                                    session.state = .exited(Int(code))
                                 }
                             }
-                        })
-                    Task { @MainActor in
-                        guard let self = self else { return }
-                        self.state = .running
-                        // Geometry may have changed while booting.
-                        self.resize(cols: self.emulator.cols,
-                                    rows: self.emulator.rows)
+                        }
+                    })
+                Task { @MainActor in
+                    guard let self, self.generation == gen else {
+                        // Superseded while launching: kill the shell
+                        // we just started instead of orphaning it.
+                        ISHKernelBridge.shared()
+                            .terminateTerminalSession(withGeneration: gen) { _ in }
+                        return
                     }
-                } catch {
-                    Task { @MainActor in
-                        self?.state = .failed(error.localizedDescription)
-                    }
+                    self.state = .running
+                    self.resize(cols: self.emulator.cols,
+                                rows: self.emulator.rows)
+                }
+            } catch {
+                Task { @MainActor in
+                    guard let self, self.generation == gen else { return }
+                    self.state = .failed(error.localizedDescription)
                 }
             }
         }
     }
 
     func restart() {
-        ISHKernelBridge.shared().terminateTerminalSession()
+        if restartInFlight { return }
+        let oldGeneration = generation
+        // From .failed, the bridge may still hold a live residual
+        // shell under an older generation (unconfirmed kill, then
+        // the replacement launch was refused as "already running").
+        // Terminating oldGeneration would match nothing, complete
+        // YES, and the next launch would be refused again — a
+        // restart loop with no way out. Generation 0 terminates
+        // whatever session the bridge actually holds.
+        let isFailed: Bool
+        if case .failed = state { isFailed = true } else { isFailed = false }
+        let terminateTarget: UInt64 = isFailed ? 0 : oldGeneration
+        // Invalidate the old incarnation immediately: its output,
+        // exit and queued input are stale from this moment, whatever
+        // the bridge still delivers.
+        generation &+= 1
         state = .idle
+        outputBuffer.beginGeneration(generation)
+        purgePendingInput(except: generation)
         emulator.feed(Data("\r\n[重启会话]\r\n".utf8))
-        // Give the old shell a moment to die so the bridge does not see
-        // it as still running and no-op the start.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.startIfNeeded()
+        guard oldGeneration != 0 else {
+            startIfNeeded()
+            return
+        }
+        restartInFlight = true
+        // Start the new shell only after the bridge confirms the old
+        // process group is dead (or its bounded kill deadline
+        // expires, reported honestly) — no fixed sleep guessing.
+        ISHKernelBridge.shared().terminateTerminalSession(withGeneration: terminateTarget) { [weak self] confirmed in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.restartInFlight = false
+                    if !confirmed {
+                        self.emulator.feed(Data(
+                            "[旧会话未能确认完全终止，可能仍有残留进程]\r\n"
+                                .utf8))
+                    }
+                    self.startIfNeeded()
+                }
+            }
         }
     }
 
+    private func purgePendingInput(except gen: UInt64) {
+        inputBox.purge(except: gen)
+    }
+
     func send(_ data: Data) {
-        guard state == .running else { return }
-        inputQueue.async {
-            ISHKernelBridge.shared().sendTerminalInput(data)
+        guard state == .running, !data.isEmpty else { return }
+        let gen = generation
+        var payload = data
+        var truncated = 0
+        if payload.count > Self.maxSingleInputBytes {
+            truncated = payload.count - Self.maxSingleInputBytes
+            payload = payload.prefix(Self.maxSingleInputBytes)
+        }
+        // Interrupt/suspend keys jump the queue: purge queued paste
+        // segments for this generation and send the control byte
+        // first, instead of waiting behind megabytes of paste.
+        let isInterrupt = payload.count <= 2
+            && payload.contains(where: { $0 == 0x03 || $0 == 0x1A })
+        let queued = inputBox.enqueue(
+            generation: gen, data: payload, isInterrupt: isInterrupt,
+            maxQueuedBytes: Self.maxQueuedInputBytes)
+        truncated += queued.truncated
+        if truncated > 0 {
+            emulator.feed(Data(
+                "\r\n[输入过长，已截断 \(truncated) 字节]\r\n".utf8))
+        }
+        if queued.startDrain {
+            inputQueue.async { [weak self] in self?.drainInput() }
+        }
+    }
+
+    /// Runs on inputQueue. Each segment is handed to the bridge with
+    /// its generation; the bridge itself is bounded (it reports how
+    /// many bytes it dropped instead of blocking for seconds), and a
+    /// drop is surfaced in the terminal.
+    private nonisolated func drainInput() {
+        while let item = inputBox.next() {
+            let dropped = ISHKernelBridge.shared().sendTerminalInput(
+                item.data, generation: item.generation)
+            if dropped > 0 {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        let session = TerminalSession.shared
+                        guard session.generation == item.generation
+                        else { return }
+                        session.emulator.feed(Data(
+                            "\r\n[终端输入缓冲已满，丢弃 \(dropped) 字节]\r\n"
+                                .utf8))
+                    }
+                }
+            }
         }
     }
 
@@ -765,7 +1120,16 @@ final class TerminalSession: ObservableObject {
 
     func resize(cols: Int, rows: Int) {
         emulator.resize(cols: cols, rows: rows)
-        ISHKernelBridge.shared().setTerminalColumns(
-            Int32(emulator.cols), rows: Int32(emulator.rows))
+        // Off the main actor: the bridge call takes the terminal
+        // lock and signals the foreground group (pids_lock inside
+        // the engine), so a wedged engine lock would freeze the UI
+        // if this ran synchronously from a geometry change. The
+        // input queue keeps resizes ordered with keystrokes.
+        let cols = Int32(emulator.cols), rows = Int32(emulator.rows)
+        let gen = generation
+        inputQueue.async {
+            ISHKernelBridge.shared().setTerminalColumns(
+                cols, rows: rows, generation: gen)
+        }
     }
 }

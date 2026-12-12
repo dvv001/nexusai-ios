@@ -15,6 +15,12 @@ struct TerminalView: View {
 
     @State private var scrollOffset = 0        // lines above the live screen
     @State private var lastScrollbackCount = 0
+    /// Baseline for emulator.totalAppendedLines (monotonic count
+    /// of lines ever appended to scrollback). scrollbackCount
+    /// alone cannot anchor once the ring is full: it stops
+    /// growing while each append evicts the oldest line, so the
+    /// scrolled-up view drifted one line per append.
+    @State private var lastTotalAppendedLines = 0
     @State private var dragAccumulator: CGFloat = 0
     @State private var lastDragHeight: CGFloat = 0
     @State private var ctrlArmed = false
@@ -40,6 +46,8 @@ struct TerminalView: View {
                     .accessibilityLabel("复制全部输出")
                 Button {
                     scrollOffset = 0
+                    lastScrollbackCount = emulator.scrollbackCount
+                    lastTotalAppendedLines = emulator.totalAppendedLines
                     session.restart()
                 } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("重启会话")
@@ -50,19 +58,63 @@ struct TerminalView: View {
             }
         }
         .onAppear {
-            session.startIfNeeded()
-            focusToken += 1
+            // Fix 37: recalibrate the scrollback anchor on entry.
+            // scrollOffset is view state (reset on re-push) while
+            // scrollback lives in the session; without this the
+            // first output burst after re-entering shifts the
+            // view by the whole pre-existing scrollback.
+            lastScrollbackCount = emulator.scrollbackCount
+            lastTotalAppendedLines = emulator.totalAppendedLines
+            scrollOffset = min(scrollOffset, lastScrollbackCount)
+            // An exited shell stays exited until the user taps
+            // restart in the banner — re-entering must not
+            // silently relaunch it and hide the exit.
+            if case .idle = session.state {
+                session.startIfNeeded()
+            }
+            switch session.state {
+            case .exited, .failed:
+                // No keyboard for a dead shell.
+                break
+            case .idle, .starting, .running:
+                focusToken += 1
+            }
         }
         .onChange(of: emulator.version) { _ in
             // Keep the scrolled-up view anchored while new output
-            // pushes lines into scrollback.
-            let count = emulator.scrollback.count
-            if scrollOffset > 0 {
+            // pushes lines into scrollback. Anchor by lines
+            // APPENDED (totalAppendedLines), not by scrollbackCount
+            // growth: once the ring is full the count stops growing
+            // while appends evict the oldest lines, and a
+            // count-based anchor drifted with every new line. The
+            // max() keeps the old behaviour for count growth that
+            // appends don't explain (e.g. resize reflow).
+            let count = emulator.scrollbackCount
+            let appended = emulator.totalAppendedLines
+            let appendedDelta = appended - lastTotalAppendedLines
+            if appendedDelta < 0 || count < lastScrollbackCount {
+                // Scrollback cleared/reset: clamp, don't anchor
+                // into lines that no longer exist.
+                scrollOffset = min(scrollOffset, count)
+            } else if scrollOffset > 0 {
                 scrollOffset = min(
-                    scrollOffset + max(0, count - lastScrollbackCount),
+                    scrollOffset + max(
+                        appendedDelta,
+                        count - lastScrollbackCount),
                     count)
             }
             lastScrollbackCount = count
+            lastTotalAppendedLines = appended
+        }
+        .onChange(of: session.state) { state in
+            // Shell died under an open keyboard: drop it, or
+            // keystrokes vanish into send()'s running guard.
+            switch state {
+            case .exited, .failed:
+                resignToken += 1
+            case .idle, .starting, .running:
+                break
+            }
         }
     }
 
@@ -77,12 +129,17 @@ struct TerminalView: View {
             : Color(red: 0.10, green: 0.10, blue: 0.10)
     }
 
-    private var cellSize: CGSize {
-        let font = UIFont.monospacedSystemFont(ofSize: fontSize,
+    /// Measured once: cellSize is read on every draw/gesture,
+    /// and font metrics for a fixed size never change.
+    private static let measuredCellSize: CGSize = {
+        let font = UIFont.monospacedSystemFont(ofSize: 13,
                                                weight: .regular)
-        let width = ("M" as NSString).size(withAttributes: [.font: font]).width
-        return CGSize(width: ceil(width), height: ceil(font.lineHeight))
-    }
+        let width = ("M" as NSString)
+            .size(withAttributes: [.font: font]).width
+        return CGSize(width: ceil(width),
+                      height: ceil(font.lineHeight))
+    }()
+    private var cellSize: CGSize { Self.measuredCellSize }
 
     private var terminalCanvas: some View {
         GeometryReader { geo in
@@ -94,8 +151,13 @@ struct TerminalView: View {
                 TerminalInputView(
                     focusToken: focusToken,
                     resignToken: resignToken,
+                    keyboardAppearance: colorScheme == .dark
+                        ? .dark : .light,
                     onInsert: handleInsert,
-                    onDelete: { session.send(Data([0x7F])) },
+                    onDelete: {
+                        ctrlArmed = false
+                        session.send(Data([0x7F]))
+                    },
                     onKeyCommand: handleKeyCommand)
                     .frame(width: 1, height: 1)
                     .opacity(0.01)
@@ -103,6 +165,8 @@ struct TerminalView: View {
                     statusOverlay("正在启动沙盒终端…")
                 } else if case .failed(let message) = session.state {
                     statusOverlay(message)
+                } else if case .exited(let code) = session.state {
+                    exitedBanner(code: code)
                 }
             }
             .contentShape(Rectangle())
@@ -111,6 +175,47 @@ struct TerminalView: View {
             .onAppear { scheduleResize(size: geo.size) }
             .onChange(of: geo.size) { scheduleResize(size: $0) }
         }
+    }
+
+    /// Fix 37: shell exit is explicit, with a restart entry —
+    /// a bottom banner so scrollback stays readable/copyable
+    /// instead of a full-screen cover.
+    private func exitedBanner(code: Int) -> some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 10) {
+                Image(systemName: "terminal")
+                    .foregroundColor(.orange)
+                Text("会话已结束（退出码 \(code)）")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.primary)
+                Spacer()
+                Button("重启会话") {
+                    scrollOffset = 0
+                    lastScrollbackCount = emulator.scrollbackCount
+                    lastTotalAppendedLines = emulator.totalAppendedLines
+                    session.restart()
+                    focusToken += 1
+                }
+                .font(.footnote.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14,
+                                        style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14,
+                                 style: .continuous)
+                    .stroke(Color.primary.opacity(0.10),
+                            lineWidth: 1))
+            .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func statusOverlay(_ text: String) -> some View {
@@ -141,7 +246,7 @@ struct TerminalView: View {
                     // Drag down = look at older output.
                     scrollOffset = min(
                         max(0, scrollOffset + lines),
-                        emulator.scrollback.count)
+                        emulator.scrollbackCount)
                     dragAccumulator -= CGFloat(lines) * lineHeight
                 }
             }
@@ -168,7 +273,13 @@ struct TerminalView: View {
     private func draw(context: GraphicsContext, size: CGSize) {
         let cell = cellSize
         let total = emulator.totalLines
-        let end = total - scrollOffset          // exclusive
+        // Alt screen (vim/top) always shows the live screen,
+        // even if the user had scrolled up in the main screen
+        // before it started. Clamp both ends: a stale offset
+        // past a cleared scrollback must never form start..<end
+        // with end < start (crash) before onChange clamps it.
+        let offset = emulator.isAltScreen ? 0 : scrollOffset
+        let end = min(total, max(0, total - offset))  // exclusive
         let start = max(0, end - emulator.rows)
         context.fill(Path(CGRect(origin: .zero, size: size)),
                      with: .color(backgroundColor))
@@ -178,7 +289,7 @@ struct TerminalView: View {
             drawRow(cells, y: y, cell: cell, context: context)
         }
         // Cursor (live screen only).
-        if scrollOffset == 0, emulator.cursorVisible {
+        if offset == 0, emulator.cursorVisible {
             let x = CGFloat(emulator.cursorCol) * cell.width
             let y = CGFloat(emulator.cursorRow) * cell.height
             let rect = CGRect(x: x, y: y, width: cell.width,
@@ -234,10 +345,12 @@ struct TerminalView: View {
                 text += cells[endCol].glyph
                 endCol += 1
             }
-            let trimmed = text.replacingOccurrences(
-                of: " +$", with: "", options: .regularExpression)
+            // Manual trailing-space trim: this runs per text run
+            // per redraw, a regex here is pure hot-path waste.
+            var trimmed = Substring(text)
+            while trimmed.last == " " { trimmed.removeLast() }
             if !trimmed.isEmpty {
-                drawText(trimmed, attrs: first.attrs,
+                drawText(String(trimmed), attrs: first.attrs,
                          x: CGFloat(col) * cell.width, y: y,
                          context: context)
                 if first.attrs.underline {
@@ -282,37 +395,64 @@ struct TerminalView: View {
         case .default:
             return isBackground ? backgroundColor : foregroundColor
         case .rgb(let r, let g, let b):
-            return Color(red: Double(r) / 255, green: Double(g) / 255,
-                         blue: Double(b) / 255)
+            return readable(red: Double(r) / 255,
+                            green: Double(g) / 255,
+                            blue: Double(b) / 255,
+                            isBackground: isBackground)
         case .ansi(let index):
-            return Self.paletteColor(index)
+            let c = Self.paletteRGB(index)
+            return readable(red: c.0, green: c.1, blue: c.2,
+                            isBackground: isBackground)
         }
     }
 
-    /// xterm 256-color palette.
-    static func paletteColor(_ index: Int) -> Color {
-        let base: [(Double, Double, Double)] = [
-            (0, 0, 0), (0.80, 0, 0), (0, 0.80, 0), (0.80, 0.50, 0),
-            (0, 0, 0.93), (0.80, 0, 0.80), (0, 0.80, 0.80), (0.75, 0.75, 0.75),
-            (0.50, 0.50, 0.50), (1, 0.33, 0.33), (0.33, 1, 0.33),
-            (1, 1, 0.33), (0.33, 0.33, 1), (1, 0.33, 1),
-            (0.33, 1, 1), (1, 1, 1),
-        ]
+    /// Fix 58: ANSI/RGB colors are authored for dark terminals;
+    /// bright yellow/cyan/white text is unreadable on the light
+    /// background. In light mode, foreground colors above a
+    /// luminance ceiling are scaled down (hue preserved) until
+    /// they read on white. Backgrounds are left as authored.
+    private func readable(red: Double, green: Double, blue: Double,
+                          isBackground: Bool) -> Color {
+        guard !isBackground, colorScheme != .dark else {
+            return Color(red: red, green: green, blue: blue)
+        }
+        let luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+        let ceiling = 0.45
+        guard luminance > ceiling, luminance > 0 else {
+            return Color(red: red, green: green, blue: blue)
+        }
+        let scale = ceiling / luminance
+        return Color(red: red * scale, green: green * scale,
+                     blue: blue * scale)
+    }
+
+    /// xterm 256-color palette as RGB triples.
+    /// Static: paletteRGB is called per cell run per redraw;
+    /// rebuilding this table each call was hot-path waste.
+    private static let basePalette: [(Double, Double, Double)] = [
+        (0, 0, 0), (0.80, 0, 0), (0, 0.80, 0), (0.80, 0.50, 0),
+        (0, 0, 0.93), (0.80, 0, 0.80), (0, 0.80, 0.80), (0.75, 0.75, 0.75),
+        (0.50, 0.50, 0.50), (1, 0.33, 0.33), (0.33, 1, 0.33),
+        (1, 1, 0.33), (0.33, 0.33, 1), (1, 0.33, 1),
+        (0.33, 1, 1), (1, 1, 1),
+    ]
+
+    static func paletteRGB(
+        _ index: Int) -> (Double, Double, Double) {
         if index < 16 {
-            let c = base[max(0, index)]
-            return Color(red: c.0, green: c.1, blue: c.2)
+            return basePalette[max(0, index)]
         }
         if index < 232 {
             let n = index - 16
             func component(_ v: Int) -> Double {
                 v == 0 ? 0 : Double(55 + v * 40) / 255
             }
-            return Color(red: component(n / 36),
-                         green: component((n / 6) % 6),
-                         blue: component(n % 6))
+            return (component(n / 36),
+                    component((n / 6) % 6),
+                    component(n % 6))
         }
         let gray = Double(8 + (index - 232) * 10) / 255
-        return Color(red: gray, green: gray, blue: gray)
+        return (gray, gray, gray)
     }
 
     // MARK: - Input
@@ -328,11 +468,16 @@ struct TerminalView: View {
             }
         }
         if text.count > 1 {
-            // Paste.
+            // Paste. A ctrl arm does not survive a paste.
+            ctrlArmed = false
             let normalized = text.replacingOccurrences(of: "\r\n", with: "\r")
                 .replacingOccurrences(of: "\n", with: "\r")
             if emulator.bracketedPaste {
-                session.send(text: "\u{1B}[200~" + normalized + "\u{1B}[201~")
+                // Strip ESC so pasted content cannot forge the
+                // closing bracket and inject raw keystrokes.
+                let safe = normalized.replacingOccurrences(
+                    of: "\u{1B}", with: "")
+                session.send(text: "\u{1B}[200~" + safe + "\u{1B}[201~")
             } else {
                 session.send(text: normalized)
             }
@@ -400,7 +545,13 @@ struct TerminalView: View {
         Button {
             scrollOffset = 0
             action()
-            focusToken += 1
+            // No keyboard summon for a dead shell.
+            switch session.state {
+            case .exited, .failed:
+                break
+            case .idle, .starting, .running:
+                focusToken += 1
+            }
         } label: {
             Text(label)
                 .font(.system(size: 14, design: .monospaced))
@@ -424,6 +575,7 @@ enum TerminalKeyCommand {
 struct TerminalInputView: UIViewRepresentable {
     var focusToken: Int
     var resignToken: Int
+    var keyboardAppearance: UIKeyboardAppearance = .dark
     var onInsert: (String) -> Void
     var onDelete: () -> Void
     var onKeyCommand: (TerminalKeyCommand) -> Void
@@ -435,6 +587,12 @@ struct TerminalInputView: UIViewRepresentable {
     }
 
     func updateUIView(_ view: KeyCatcherView, context: Context) {
+        if view.keyboardAppearance != keyboardAppearance {
+            view.keyboardAppearance = keyboardAppearance
+            if view.isFirstResponder {
+                view.reloadInputViews()
+            }
+        }
         view.onInsert = onInsert
         view.onDelete = onDelete
         view.onKeyCommand = onKeyCommand

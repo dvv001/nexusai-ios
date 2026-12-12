@@ -32,6 +32,16 @@ final class ISHInbox {
     /// Upper bound on queued prompts; oldest are dropped past this so a
     /// runaway Shortcut cannot grow the queue without limit.
     private static let maxQueued = 100
+    /// Per-prompt text cap (chars). External text is untrusted and the
+    /// queue is persisted as JSON; an unbounded prompt bloats both.
+    private static let maxPromptChars = 32_000
+    /// Upper bound on pending external-confirmation requests.
+    private static let maxPendingExternal = 20
+    /// Serial background queue for attachment copies and queue-file
+    /// writes: neither may block the main thread (a large shared file
+    /// used to freeze the UI for the whole copy).
+    private let ioQueue = DispatchQueue(
+        label: "com.example.nexusai.inbox.io", qos: .utility)
 
     private struct QueuedPrompt: Codable {
         var id: String
@@ -48,33 +58,86 @@ final class ISHInbox {
     /// Native UI handler (build 24): receives prompt text on main queue.
     var onNativePrompt: (@MainActor (String) -> Void)?
 
-    /// Pending external URL action awaiting user confirmation.
-    /// Posted via NotificationCenter "ISHInboxConfirmExternal" with
-    /// userInfo title/body; UI calls confirmPendingExternal(true/false).
-    private var pendingExternal: (() -> Void)?
+    /// Pending external URL actions awaiting user confirmation, as a
+    /// FIFO queue. The old single slot silently overwrote an earlier
+    /// unconfirmed request when a second URL arrived. Only the head
+    /// is presented (NotificationCenter "ISHInboxConfirmExternal",
+    /// userInfo id/title/body); confirmPendingExternal resolves the
+    /// head and presents the next one. The id is additive: a
+    /// consumer that ignores it (or a notification without one)
+    /// keeps the old title/body behaviour.
+    private struct PendingExternal {
+        let id: String
+        let title: String
+        let body: String
+        let action: () -> Void
+    }
+    private var pendingExternalQueue: [PendingExternal] = []
+    private(set) var pendingExternalID: String = ""
     private(set) var pendingExternalTitle: String = ""
     private(set) var pendingExternalBody: String = ""
+    /// Id of the head most recently posted, so re-presenting the
+    /// same head never posts a duplicate confirmation.
+    private var lastPresentedExternalID: String?
 
     func requestExternalConfirmation(title: String, body: String,
                                      action: @escaping () -> Void) {
         onMain { [self] in
-            pendingExternal = action
-            pendingExternalTitle = title
-            pendingExternalBody = body
-            NotificationCenter.default.post(
-                name: Notification.Name("ISHInboxConfirmExternal"),
-                object: nil,
-                userInfo: ["title": title, "body": body])
+            guard pendingExternalQueue.count
+                    < Self.maxPendingExternal else {
+                NSLog("[ISHInbox] 外部确认队列已满，拒绝新的请求：%@", title)
+                return
+            }
+            pendingExternalQueue.append(PendingExternal(
+                id: UUID().uuidString,
+                title: title,
+                body: String(body.prefix(Self.maxPromptChars)),
+                action: action))
+            if pendingExternalQueue.count == 1 {
+                presentHeadExternal()
+            }
         }
     }
 
-    func confirmPendingExternal(_ approved: Bool) {
-        onMain { [self] in
-            let action = pendingExternal
-            pendingExternal = nil
+    /// Main queue only: publish the queue head to the UI.
+    private func presentHeadExternal() {
+        guard let head = pendingExternalQueue.first else {
+            pendingExternalID = ""
             pendingExternalTitle = ""
             pendingExternalBody = ""
-            if approved { action?() }
+            lastPresentedExternalID = nil
+            return
+        }
+        pendingExternalID = head.id
+        pendingExternalTitle = head.title
+        pendingExternalBody = head.body
+        // De-duplicate by request id: the same head presented again
+        // (re-entrant enqueue, foreground recovery) must not stack a
+        // second alert for one request. The pending* fields above
+        // still reflect the head for pull-based recovery.
+        guard lastPresentedExternalID != head.id else { return }
+        lastPresentedExternalID = head.id
+        NotificationCenter.default.post(
+            name: Notification.Name("ISHInboxConfirmExternal"),
+            object: nil,
+            userInfo: ["id": head.id,
+                       "title": head.title, "body": head.body])
+    }
+
+    /// Resolve the queue head. Passing the id from the notification
+    /// guards against a stale/duplicate alert answering the NEXT
+    /// request: a non-empty id that no longer matches the head is
+    /// ignored. nil/empty id keeps the legacy head-only behaviour.
+    func confirmPendingExternal(_ approved: Bool, id: String? = nil) {
+        onMain { [self] in
+            guard let head = pendingExternalQueue.first else { return }
+            if let id, !id.isEmpty, id != head.id {
+                NSLog("[ISHInbox] 忽略过期的外部确认（id 不匹配队首）")
+                return
+            }
+            pendingExternalQueue.removeFirst()
+            if approved { head.action() }
+            presentHeadExternal()
         }
     }
 
@@ -115,6 +178,10 @@ final class ISHInbox {
                        attachmentGuestPaths: [String] = []) {
         onMain { [self] in
             var fullText = text
+            if fullText.count > Self.maxPromptChars {
+                fullText = String(fullText.prefix(Self.maxPromptChars))
+                    + "\n…[提示词过长，已截断]"
+            }
             if !attachmentGuestPaths.isEmpty {
                 fullText += "\n\n沙盒路径："
                     + attachmentGuestPaths.joined(separator: ", ")
@@ -122,7 +189,7 @@ final class ISHInbox {
             queue.append(QueuedPrompt(
                 id: UUID().uuidString,
                 text: fullText,
-                source: source,
+                source: String(source.prefix(128)),
                 autoRun: autoRun,
                 createdAt: Date().timeIntervalSince1970))
             if queue.count > Self.maxQueued {
@@ -135,29 +202,40 @@ final class ISHInbox {
         }
     }
 
-    /// Dispatch every queued prompt into the page, then remove exactly
-    /// the dispatched items (anything enqueued re-entrantly during
-    /// dispatch stays queued) and persist the remainder.
-    /// No-op when no evaluator is registered or the queue is empty.
+    /// Dispatch queued prompts one at a time, removing (and
+    /// persisting) each item only after its own dispatch returns.
+    /// The old batch flush dispatched everything and removed the
+    /// whole batch afterwards: a crash or a handler failure mid-batch
+    /// lost or duplicated the backlog. Here, whatever was not yet
+    /// dispatched stays queued, in order. Re-entrant enqueues during
+    /// dispatch are picked up by the loop, bounded per flush so a
+    /// handler that enqueues unconditionally cannot spin forever;
+    /// any remainder is flushed on the next main-queue turn.
     func flush() {
         onMain { [self] in
-            guard !queue.isEmpty else { return }
-            if let onNativePrompt {
-                let batch = queue
-                for item in batch { MainActor.assumeIsolated { onNativePrompt(item.text) } }
-                let dispatchedIDs = Set(batch.map { $0.id })
-                queue.removeAll { dispatchedIDs.contains($0.id) }
+            var dispatched = 0
+            while !queue.isEmpty, dispatched < Self.maxQueued {
+                guard onNativePrompt != nil || evaluator != nil else {
+                    return  // no consumer yet: keep the whole backlog
+                }
+                let item = queue[0]
+                // Remove BEFORE dispatch: a handler that re-entrantly
+                // enqueues/flushes must not see (and re-dispatch) this
+                // item. Persist AFTER dispatch: a crash in between
+                // re-delivers on next launch (at-least-once) instead
+                // of losing the prompt.
+                queue.removeAll { $0.id == item.id }
+                if let onNativePrompt {
+                    MainActor.assumeIsolated { onNativePrompt(item.text) }
+                } else if let evaluator {
+                    evaluator(Self.injectScript(for: item))
+                }
                 persistQueue()
-                return
+                dispatched += 1
             }
-            guard let evaluator else { return }
-            let batch = queue
-            for item in batch {
-                evaluator(Self.injectScript(for: item))
+            if !queue.isEmpty, onNativePrompt != nil || evaluator != nil {
+                DispatchQueue.main.async { [weak self] in self?.flush() }
             }
-            let dispatchedIDs = Set(batch.map { $0.id })
-            queue.removeAll { dispatchedIDs.contains($0.id) }
-            persistQueue()
         }
     }
 
@@ -208,7 +286,14 @@ final class ISHInbox {
         guard let data = try? Data(contentsOf: file) else { return [] }
         if let decoded = try? JSONDecoder().decode([QueuedPrompt].self,
                                                    from: data) {
-            return decoded
+            // Enforce today's caps on yesterday's file too.
+            return decoded.suffix(maxQueued).map { item in
+                var item = item
+                if item.text.count > maxPromptChars {
+                    item.text = String(item.text.prefix(maxPromptChars))
+                }
+                return item
+            }
         }
         // Corrupt queue file: move it aside instead of silently
         // overwriting whatever prompts it held, then start empty.
@@ -219,13 +304,20 @@ final class ISHInbox {
         return []
     }
 
-    /// Main queue only.
+    /// Snapshot on the main queue, encode+write on the IO queue
+    /// (serial, so writes stay in order; atomic replace). A crash in
+    /// the tiny window before the write lands can re-deliver one
+    /// prompt — preferable to blocking the UI on every enqueue.
     private func persistQueue() {
-        do {
-            let data = try JSONEncoder().encode(queue)
-            try data.write(to: Self.queueFileURL, options: [.atomic])
-        } catch {
-            NSLog("[ISHInbox] 保存队列失败：%@", error.localizedDescription)
+        let snapshot = queue
+        ioQueue.async {
+            do {
+                let data = try JSONEncoder().encode(snapshot)
+                try data.write(to: Self.queueFileURL, options: [.atomic])
+            } catch {
+                NSLog("[ISHInbox] 保存队列失败：%@",
+                      error.localizedDescription)
+            }
         }
     }
 
@@ -391,6 +483,13 @@ final class ISHInbox {
 
     // MARK: - Share payloads
 
+    /// Payload ids currently being copied on the IO queue
+    /// (main-queue confined). consumeSharePayloads is called on
+    /// every foreground AND on share URLs; without claiming, a
+    /// second call during a large attachment copy re-read the same
+    /// not-yet-consumed payloads and queued every prompt twice.
+    private var sharePayloadsInFlight: Set<String> = []
+
     /// Consume every pending share payload: copy attachments into the
     /// shared workspace (guest /var/nexus/inbox/), build a prompt per
     /// payload, queue it, and mark the payload consumed. Failures are
@@ -398,14 +497,30 @@ final class ISHInbox {
     /// what actually happened instead of a silent drop.
     func consumeSharePayloads() {
         onMain { [self] in
-            for payload in ShareHandoff.pendingPayloads() {
-                let prompt = promptText(for: payload)
-                enqueuePrompt(prompt, source: "share", autoRun: true)
-                // Consume even when the attachment copy failed: the
-                // failure is already in the prompt, and leaving the
-                // payload would re-queue the same failure on every
-                // foreground. The group-container attachment is kept.
-                ShareHandoff.consume(payload)
+            let payloads = ShareHandoff.pendingPayloads()
+                .filter { !sharePayloadsInFlight.contains($0.id) }
+            guard !payloads.isEmpty else { return }
+            sharePayloadsInFlight.formUnion(payloads.map(\.id))
+            // Attachment copies run on the IO queue (serial, order
+            // preserved); only the enqueue + consume bookkeeping hop
+            // back to main. A large shared file no longer freezes UI.
+            ioQueue.async { [self] in
+                for payload in payloads {
+                    let prompt = promptText(for: payload)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        sharePayloadsInFlight.remove(payload.id)
+                        enqueuePrompt(prompt, source: "share",
+                                      autoRun: true)
+                        // Consume even when the attachment copy
+                        // failed: the failure is already in the
+                        // prompt, and leaving the payload would
+                        // re-queue the same failure on every
+                        // foreground. The group-container attachment
+                        // is kept.
+                        ShareHandoff.consume(payload)
+                    }
+                }
             }
         }
     }
@@ -424,21 +539,27 @@ final class ISHInbox {
                    .isEmpty {
                 text = raw
             }
-            if let image = pasteboard.image,
-               let png = image.pngData() {
-                let name = "share-\(Int(Date().timeIntervalSince1970)).png"
-                var prompt: String
-                if let guestPath = saveToWorkspaceInbox(data: png,
-                                                        fileName: name) {
-                    prompt = "用户分享了图片，已保存到沙盒 "
-                        + "\(guestPath)，请查看并处理。"
-                } else {
-                    prompt = "用户分享了图片，但保存到沙盒失败，"
-                        + "无法处理该图片。"
+            if let image = pasteboard.image {
+                // PNG encoding + file write off the main thread.
+                let name = "share-\(UUID().uuidString).png"
+                ioQueue.async { [self] in
+                    var prompt: String
+                    if let png = image.pngData(),
+                       let guestPath = saveToWorkspaceInbox(
+                           data: png, fileName: name) {
+                        prompt = "用户分享了图片，已保存到沙盒 "
+                            + "\(guestPath)，请查看并处理。"
+                    } else {
+                        prompt = "用户分享了图片，但保存到沙盒失败，"
+                            + "无法处理该图片。"
+                    }
+                    if let text { prompt += "\n\(text)" }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.enqueuePrompt(
+                            prompt, source: "share-pasteboard",
+                            autoRun: true)
+                    }
                 }
-                if let text { prompt += "\n\(text)" }
-                enqueuePrompt(prompt, source: "share-pasteboard",
-                              autoRun: true)
                 return
             }
             if let text {
@@ -451,7 +572,8 @@ final class ISHInbox {
     }
 
     /// Build the agent prompt for one payload, copying its attachment
-    /// into the workspace first when it has one. Main queue only.
+    /// into the workspace first when it has one. IO queue only
+    /// (the copy may be large).
     private func promptText(for payload: ShareHandoff.Payload) -> String {
         let accompanying = payload.text?
             .trimmingCharacters(in: .whitespacesAndNewlines)

@@ -308,9 +308,19 @@ final class ShareViewController: UIViewController {
 
     private func loadFile(_ provider: NSItemProvider) async throws
         -> (data: Data, fileName: String) {
+        // File representation first: size is checked on disk BEFORE
+        // the bytes are read into the extension's ~120 MB budget.
+        if let loaded = try await loadFileRepresentation(
+            provider, forTypeIdentifier: TypeID.fileURL) {
+            return (loaded.data,
+                    fileName(provider: provider,
+                             fallback: loaded.fileName))
+        }
         let item = try await provider.loadItem(
             forTypeIdentifier: TypeID.fileURL, options: nil)
         if let data = item as? Data {
+            // Already materialised by the system; the cap can only be
+            // enforced after the fact on this fallback path.
             try checkSize(data.count)
             return (data, fileName(provider: provider, fallback: "shared-file"))
         }
@@ -318,6 +328,51 @@ final class ShareViewController: UIViewController {
             throw ShareError.message("无法读取分享的文件。")
         }
         return (try readFile(at: url), url.lastPathComponent)
+    }
+
+    /// Load via a temporary file representation so the size cap is
+    /// enforced before reading. Returns nil when the provider has no
+    /// file representation (caller falls back); throws ShareError
+    /// when the file is over the cap — that must NOT fall back to an
+    /// in-memory load of the same oversized payload. The temp file
+    /// is deleted when the completion handler returns, so the read
+    /// happens inside it.
+    private func loadFileRepresentation(
+        _ provider: NSItemProvider,
+        forTypeIdentifier typeID: String
+    ) async throws -> (data: Data, fileName: String)? {
+        try await withCheckedThrowingContinuation { cont in
+            provider.loadFileRepresentation(
+                forTypeIdentifier: typeID) { [self] url, _ in
+                guard let url else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                do {
+                    let data = try readFile(at: url)
+                    cont.resume(returning: (data, url.lastPathComponent))
+                } catch let error as ShareError {
+                    cont.resume(throwing: error)
+                } catch {
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// Size-checked data load: file representation (check-then-read)
+    /// first, in-memory representation only as fallback.
+    private func loadDataChecked(
+        _ provider: NSItemProvider,
+        forTypeIdentifier typeID: String
+    ) async throws -> Data {
+        if let loaded = try await loadFileRepresentation(
+            provider, forTypeIdentifier: typeID) {
+            return loaded.data
+        }
+        let data = try await loadData(provider, forTypeIdentifier: typeID)
+        try checkSize(data.count)
+        return data
     }
 
     /// NSItemProvider has no async loadDataRepresentation; bridge it.
@@ -338,15 +393,20 @@ final class ShareViewController: UIViewController {
         let concreteType = provider.registeredTypeIdentifiers.first {
             $0 != TypeID.image && UTType($0)?.conforms(to: .image) == true
         }
-        if let concreteType,
-           let data = try? await loadData(provider,
-               forTypeIdentifier: concreteType) {
-            try checkSize(data.count)
-            let ext = UTType(concreteType)?.preferredFilenameExtension
-                ?? "jpg"
-            return (data, fileName(provider: provider,
-                                   fallback: "shared-image.\(ext)",
-                                   ensuringExtension: ext))
+        if let concreteType {
+            do {
+                let data = try await loadDataChecked(
+                    provider, forTypeIdentifier: concreteType)
+                let ext = UTType(concreteType)?.preferredFilenameExtension
+                    ?? "jpg"
+                return (data, fileName(provider: provider,
+                                       fallback: "shared-image.\(ext)",
+                                       ensuringExtension: ext))
+            } catch let error as ShareError {
+                throw error // oversized: do not retry in memory
+            } catch {
+                // No usable data representation; fall through.
+            }
         }
 
         let item = try await provider.loadItem(
@@ -378,17 +438,20 @@ final class ShareViewController: UIViewController {
             UTType($0)?.conforms(to: .data) == true
         } ?? TypeID.data
         let data: Data
-        if let loaded = try? await loadData(provider,
-            forTypeIdentifier: typeID) {
+        do {
+            data = try await loadDataChecked(provider,
+                                             forTypeIdentifier: typeID)
+        } catch let error as ShareError {
+            throw error // oversized: do not retry in memory
+        } catch {
+            guard let item = try? await provider.loadItem(
+                forTypeIdentifier: typeID, options: nil),
+                  let loaded = item as? Data else {
+                throw ShareError.message("无法读取分享的文件。")
+            }
+            try checkSize(loaded.count)
             data = loaded
-        } else if let item = try? await provider.loadItem(
-            forTypeIdentifier: typeID, options: nil),
-                  let loaded = item as? Data {
-            data = loaded
-        } else {
-            throw ShareError.message("无法读取分享的文件。")
         }
-        try checkSize(data.count)
         let ext = UTType(typeID)?.preferredFilenameExtension ?? "bin"
         return (data, fileName(provider: provider,
                                fallback: "shared-file.\(ext)",
@@ -452,8 +515,18 @@ final class ShareViewController: UIViewController {
         var name = provider.suggestedName?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if name.isEmpty { name = fallback }
-        if let ext, (name as NSString).pathExtension.isEmpty {
-            name += ".\(ext)"
+        if let ext {
+            let current = (name as NSString).pathExtension.lowercased()
+            let equivalent = (current == "jpg" && ext == "jpeg")
+                || (current == "jpeg" && ext == "jpg")
+            if current.isEmpty {
+                name += ".\(ext)"
+            } else if current != ext && !equivalent {
+                // Suggested name disagrees with the actual type:
+                // trust the type so the main app is not misled.
+                name = (name as NSString).deletingPathExtension
+                    + ".\(ext)"
+            }
         }
         return name
     }

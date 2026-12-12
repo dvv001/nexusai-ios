@@ -62,6 +62,20 @@ import Foundation
     private static var cachedEntry: Entry?
     private static var cachedPassword: String = ""
     private static var rcloneProxyApplied = false
+    /// Precomputed guestEnvironment() result, refreshed by apply()
+    /// / stopEntry() only. Guarded by its own brief lock, never by
+    /// `lock`: guestEnvironment() is called with current == guest
+    /// task (kernel bridge env build during execve), where taking
+    /// the heavy lock — held across Go nethub calls in apply() —
+    /// or triggering a lazy apply() is unsafe.
+    private static let guestEnvLock = NSLock()
+    private static var cachedGuestEnvironment: [String] = []
+
+    private static func setCachedGuestEnvironment(_ env: [String]) {
+        guestEnvLock.lock()
+        cachedGuestEnvironment = env
+        guestEnvLock.unlock()
+    }
 
     // MARK: - Settings persistence
 
@@ -156,12 +170,18 @@ import Foundation
         lock.lock()
         defer { lock.unlock() }
         let settings = loadSettings()
+        // Shell back to direct takes effect for new guests at once,
+        // even if the entry reconfigure below then throws.
+        if settings.shellRoute == "direct" {
+            setCachedGuestEnvironment([])
+        }
 
         if !settings.anyRouteActive && !settings.tailscaleEnabled {
             _ = try ISHGo.decodeEnvelope(
                 ISHGo.takeTsString(MinisNetStop()))
             cachedEntry = nil
             cachedPassword = ""
+            setCachedGuestEnvironment([])
             if rcloneProxyApplied {
                 try ISHRcloneSupport.applyProxy(socks: nil, httpProxy: nil)
                 rcloneProxyApplied = false
@@ -203,6 +223,12 @@ import Foundation
         }
         cachedEntry = entry
         cachedPassword = result["password"] as? String ?? ""
+        // Refresh the guest-env cache now (before the rclone step,
+        // which may throw): the entry is already listening with
+        // these credentials.
+        setCachedGuestEnvironment(
+            makeGuestEnvironment(settings: settings, entry: entry,
+                                 password: cachedPassword))
 
         // apple-drive follows the backup tag through the same entry,
         // authenticating as user "backup".
@@ -227,6 +253,7 @@ import Foundation
     static func stopEntry() throws {
         lock.lock()
         defer { lock.unlock() }
+        setCachedGuestEnvironment([])
         _ = try ISHGo.decodeEnvelope(ISHGo.takeTsString(MinisNetStop()))
         cachedEntry = nil
         cachedPassword = ""
@@ -246,23 +273,29 @@ import Foundation
 
     /// Proxy environment for a newly spawned guest shell, as
     /// "KEY=value" strings. Empty unless the shell route is non-direct
-    /// AND the local entry is listening. Lazily applies settings once
-    /// after an app restart (the entry cache is process-local); a failed
-    /// apply yields no variables rather than a broken shell — the guest
-    /// then connects direct, and nexus-proxy status shows the problem.
+    /// AND the local entry is listening. Cache-only read: the result
+    /// is precomputed by apply()/stopEntry() (see
+    /// cachedGuestEnvironment), so this never triggers apply() and
+    /// never takes the heavy lock — it runs with current == guest
+    /// task while the kernel builds the execve environment. Until
+    /// the first apply() after an app restart it therefore returns
+    /// [] (guest connects direct) instead of lazily applying.
     /// Note this only covers proxy-aware programs (curl, wget, apk,
     /// Python requests, ...); arbitrary sockets are NOT forwarded.
     @objc public static func guestEnvironment() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        let settings = loadSettings()
-        guard settings.shellRoute != "direct" else { return [] }
-        if cachedEntry == nil {
-            _ = try? apply()
-        }
-        guard let entry = cachedEntry, entry.port > 0,
-              !cachedPassword.isEmpty else { return [] }
-        let password = urlEscaped(cachedPassword)
+        guestEnvLock.lock()
+        defer { guestEnvLock.unlock() }
+        return cachedGuestEnvironment
+    }
+
+    /// Pure builder for the cached guest environment; called from
+    /// apply() under `lock` with the just-configured entry.
+    private static func makeGuestEnvironment(
+        settings: Settings, entry: Entry, password rawPassword: String
+    ) -> [String] {
+        guard settings.shellRoute != "direct",
+              entry.port > 0, !rawPassword.isEmpty else { return [] }
+        let password = urlEscaped(rawPassword)
         let socks = "socks5h://shell:\(password)@127.0.0.1:\(entry.port)"
         var env = [
             "ALL_PROXY=\(socks)",

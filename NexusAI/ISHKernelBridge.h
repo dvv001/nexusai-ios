@@ -35,10 +35,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSData *stdoutData;
 @property (nonatomic, readonly) NSData *stderrData;
 /// YES if the per-stream byte cap was hit and the tail was discarded
-/// (the pipe keeps draining so the guest never blocks on a full pipe).
+/// (the pipe keeps draining so the guest never blocks on a full pipe),
+/// OR the stream never reached EOF within the post-exit drain window
+/// (a grandchild kept the pipe open) and the tail may be missing.
 @property (nonatomic, readonly) BOOL stdoutTruncated;
 @property (nonatomic, readonly) BOOL stderrTruncated;
 @property (nonatomic, readonly) long long durationMs;
+/// YES if cancelCurrentCommand stopped this command.
+@property (nonatomic, readonly) BOOL cancelled;
+/// YES if a resource limit (guest process-count cap or disk quota)
+/// refused or terminated this command; see limitNote.
+@property (nonatomic, readonly) BOOL resourceLimited;
+/// Human-readable (Chinese) limit/kill diagnostic, or nil.
+@property (nonatomic, readonly, nullable) NSString *limitNote;
+/// For timed-out / cancelled / resource-killed commands: YES only if
+/// the whole process group was confirmed dead before this result was
+/// returned. NO means residual guest processes may still exist
+/// (ptr-validated follow-up sweeps keep trying in the background).
+@property (nonatomic, readonly) BOOL killConfirmed;
 
 @end
 
@@ -64,6 +78,38 @@ NS_ASSUME_NONNULL_BEGIN
 - (ISHShellResult *)executeCommand:(NSString *)command
                            timeout:(NSTimeInterval)timeout
                          outputCap:(NSUInteger)outputCap;
+
+/// executeCommand: with a caller-chosen non-zero token identifying
+/// this command for cancelCommandWithToken:. token 0 means "no token"
+/// (only cancelCurrentCommand can stop it). A cancel that arrives
+/// before the command has registered is remembered and honoured at
+/// registration, so cancelling during caller-side boot/pre-flight
+/// is not lost.
+- (ISHShellResult *)executeCommand:(NSString *)command
+                           timeout:(NSTimeInterval)timeout
+                         outputCap:(NSUInteger)outputCap
+                             token:(uint64_t)token;
+
+/// Ask the currently running executeCommand: to stop: its process
+/// group is killed (with confirmation) and it returns promptly with
+/// cancelled=YES and partial output. Safe from any thread; no-op when
+/// no command is running. Serial execution means "current" is
+/// unambiguous.
+- (void)cancelCurrentCommand;
+
+/// Token-checked cancel: only stops the running command if its token
+/// matches, so a late cancel cannot kill the next command.
+- (void)cancelCommandWithToken:(uint64_t)token;
+
+/// Live guest process count (leaders only) as tracked for the
+/// process-count cap. Diagnostics; safe from any thread.
++ (NSUInteger)guestProcessCount;
+
+/// Last engine die()/fault diagnostic ("pid …: message"), or nil if
+/// the engine never died in this process. A guest thread that hits
+/// die() is parked (it may hold engine locks), so this is the readable
+/// record of that corrupted state. Safe from any thread.
++ (NSString * _Nullable)lastEngineDieMessage;
 
 // MARK: - Workspace bind mounts (Batch A group 3)
 //
@@ -102,36 +148,71 @@ NS_ASSUME_NONNULL_BEGIN
 // Threading: startTerminalSession... launches synchronously (execve +
 // task_start) and returns once the shell thread is running; call it
 // from a background queue, never main. outputHandler is called on a
-// private serial queue with raw output bytes (escape sequences intact).
-// exitHandler is called on that same queue when the shell exits.
-// sendTerminalInput: / setTerminalColumns:rows: /
-// terminateTerminalSession are safe from any thread.
+// private serial queue with raw output bytes (escape sequences intact)
+// and the session generation. exitHandler is called on that same
+// queue when the shell exits. Input/resize/terminate are safe from
+// any thread.
 
 /// YES while a terminal shell session is alive.
 @property (nonatomic, readonly) BOOL terminalRunning;
+/// Generation of the live (or most recent) terminal session; 0 if none
+/// ever started. Generations are caller-allocated, strictly increasing
+/// across restarts, and echoed on every callback.
+@property (nonatomic, readonly) uint64_t terminalGeneration;
 
-/// Start the terminal shell if none is running (no-op success if one
-/// already is; handlers are replaced). extraEnvironment entries are
-/// "KEY=value" strings layered over the default guest environment
-/// (NO_COLOR is dropped for the terminal so colors work). Initial cwd
-/// is /var/nexus. Returns NO with error if the kernel is not booted or
-/// the shell could not launch.
+/// Start the terminal shell for `generation` (must be non-zero;
+/// generation 0 is reserved for the legacy wrappers' "whatever is
+/// current"). Atomic: concurrent
+/// starts are serialized, and starting a different generation while a
+/// session is alive (or still terminating) fails with an explicit
+/// error instead of orphaning the old shell — terminate the old
+/// generation and wait for its completion first. Re-starting the SAME
+/// live generation just replaces the handlers. extraEnvironment
+/// entries are "KEY=value" strings layered over the default guest
+/// environment (NO_COLOR is dropped for the terminal so colors work).
+/// Initial cwd is /var/nexus. The PTY slave is opened by path and
+/// verified (char device, exact tty, getpath round-trip, controlling
+/// terminal); on any mismatch this fails loudly with diagnostics —
+/// it never silently substitutes a pipe/adhoc fd (the build-25
+/// "not a tty" failure). Call from a background queue, never main.
+- (BOOL)startTerminalSessionWithColumns:(int)columns
+                                   rows:(int)rows
+                             generation:(uint64_t)generation
+                       extraEnvironment:(NSArray<NSString *> *)extraEnvironment
+                          outputHandler:(void (^)(NSData *data, uint64_t generation))outputHandler
+                            exitHandler:(void (^)(int exitCode, uint64_t generation))exitHandler
+                                  error:(NSError **)error;
+
+/// Feed raw input bytes to the PTY of `generation`. Bounded: never
+/// blocks the caller for more than ~250 ms; returns the number of
+/// bytes dropped (buffer full, stale generation, or no session) so
+/// the UI can say so instead of silently losing keystrokes/paste.
+- (NSUInteger)sendTerminalInput:(NSData *)data generation:(uint64_t)generation;
+
+/// Resize the PTY of `generation` (stale generations are ignored).
+- (void)setTerminalColumns:(int)columns rows:(int)rows
+                generation:(uint64_t)generation;
+
+/// Kill the process group of `generation` (SIGTERM, grace, SIGKILL,
+/// dynamic re-collection of descendants/orphans) and call completion
+/// on a utility queue once the group is confirmed dead — or with NO
+/// when the bounded kill budget expires with residuals. Restart flows
+/// must wait for this completion instead of sleeping a guessed delay.
+/// Terminating an already-dead/superseded generation completes YES.
+- (void)terminateTerminalSessionWithGeneration:(uint64_t)generation
+                                    completion:(void (^)(BOOL confirmed))completion;
+
+// Legacy generation-less wrappers (generation 0 = whatever is current).
+// Prefer the generation API above; these remain for callers that do
+// not manage restarts.
 - (BOOL)startTerminalSessionWithColumns:(int)columns
                                    rows:(int)rows
                        extraEnvironment:(NSArray<NSString *> *)extraEnvironment
                           outputHandler:(void (^)(NSData *data))outputHandler
                             exitHandler:(void (^)(int exitCode))exitHandler
                                   error:(NSError **)error;
-
-/// Feed raw input bytes (keystrokes, control codes, paste) to the PTY.
-/// Line discipline handles echo/ISIG/canonical editing per termios.
 - (void)sendTerminalInput:(NSData *)data;
-
-/// Resize the PTY (TIOCSWINSZ semantics; foreground group gets SIGWINCH).
 - (void)setTerminalColumns:(int)columns rows:(int)rows;
-
-/// Kill the terminal shell's whole process group (SIGTERM, then SIGKILL).
-/// exitHandler still fires. No-op when no session is running.
 - (void)terminateTerminalSession;
 
 @end

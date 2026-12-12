@@ -6,6 +6,15 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    # Build 26 compile hygiene (warnings only; CI has no
+    # warnings-as-errors, so these cannot break the build):
+    # - warn-long-*: surface expressions/function bodies whose type
+    #   checking is slow, at 100 ms each.
+    # - SWIFT_STRICT_CONCURRENCY targeted: concurrency checking for
+    #   code that adopts concurrency features, without the warning
+    #   flood (and churn) of "complete" across the whole codebase.
+    OTHER_SWIFT_FLAGS: ["$(inherited)", "-Xfrontend", "-warn-long-expression-type-checking=100", "-Xfrontend", "-warn-long-function-bodies=100"]
+    SWIFT_STRICT_CONCURRENCY: targeted
 targets:
   NexusAI:
     type: application
@@ -87,11 +96,31 @@ targets:
       path: NexusAI/Info.plist
       properties:
         CFBundleDisplayName: NexusAI
+        # Build 26: declare zh-Hans so SYSTEM UI (text-selection
+        # Copy/Share menu, share sheet, system buttons) renders in
+        # Simplified Chinese on a Chinese device. Without any
+        # localization declaration iOS treats the app as
+        # English-only and system menus stay English even though
+        # every in-app string is hardcoded Chinese. Declaration
+        # only — no .lproj resources, app strings are not localized
+        # through string tables, so nothing else changes.
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
+          - en
         UILaunchScreen: {}
         NSCalendarsUsageDescription: "NexusAI 需要访问日历，以便编队读取和安排你的日程。"
         NSRemindersUsageDescription: "NexusAI 需要访问提醒事项，以便编队查看和创建提醒。"
         NSCalendarsFullAccessUsageDescription: "NexusAI 需要访问日历，以便编队读取和安排你的日程。"
         NSRemindersFullAccessUsageDescription: "NexusAI 需要访问提醒事项，以便编队查看和创建提醒。"
+        # Build 26: write-only calendar access (iOS 17+ EventKit
+        # split) so adding an event does not demand full access, and
+        # local-network access for LAN services the agent connects to
+        # (rclone/LAN file services). No NSBonjourServices: nothing
+        # browses Bonjour, and declaring unused service types would
+        # only widen the prompt.
+        NSCalendarsWriteOnlyAccessUsageDescription: "NexusAI 需要把日程写入你的日历，以便智能体通过 apple-calendar 添加日程。只写入，不读取已有日程。"
+        NSLocalNetworkUsageDescription: "NexusAI 需要访问本地网络，以便智能体连接你局域网内的设备和服务（例如局域网文件服务）。"
         # Phase 2 apple-weather: CoreLocation when-in-use only. No
         # entitlement needed (unlike WeatherKit, which a free sideload
         # profile cannot carry — see ISHWeatherCommand.swift header).
@@ -146,7 +175,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "25"
+        CURRENT_PROJECT_VERSION: "26"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -200,6 +229,12 @@ targets:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: NexusAI
+        # Same zh-Hans declaration as the app (build 26) so the
+        # extension's system UI is Chinese too.
+        CFBundleDevelopmentRegion: zh-Hans
+        CFBundleLocalizations:
+          - zh-Hans
+          - en
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSExtension:
@@ -216,6 +251,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "25"
+        CURRENT_PROJECT_VERSION: "26"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"

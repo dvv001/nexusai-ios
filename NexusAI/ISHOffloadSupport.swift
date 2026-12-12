@@ -202,14 +202,25 @@ enum ISHOffload {
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var offset = 0
+            // Bounded: a non-blocking fd whose reader stopped draining
+            // must not spin or wedge the guest thread forever.
+            let deadline = Date().addingTimeInterval(5)
             while offset < data.count {
                 let written = Darwin.write(fd, base + offset,
                                            data.count - offset)
-                if written <= 0 {
-                    if errno == EINTR { continue }
-                    break
+                if written > 0 {
+                    offset += written
+                    continue
                 }
-                offset += written
+                if written < 0, errno == EINTR { continue }
+                if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                    if Date() >= deadline { break }
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT),
+                                     revents: 0)
+                    _ = Darwin.poll(&pfd, 1, 100)
+                    continue
+                }
+                break
             }
         }
     }
@@ -260,14 +271,20 @@ enum ISHOffload {
     /// bind-mounted into the guest at /var/nexus and /root/workspace.
     /// Created on demand. Commands that export files (photos, vision
     /// input) resolve guest paths under these prefixes to host paths.
-    static var workspaceHostURL: URL {
+    static var workspaceHostURL: URL { cachedWorkspaceHostURL }
+
+    /// Computed once: this was a createDirectory syscall on every
+    /// access, including SwiftUI body evaluations that read it.
+    /// The directory is also created by the bridge at boot; if it
+    /// is deleted mid-session the guest bind mount is broken anyway.
+    private static let cachedWorkspaceHostURL: URL = {
         let docs = FileManager.default.urls(for: .documentDirectory,
                                             in: .userDomainMask)[0]
         let url = docs.appendingPathComponent("workspace", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: url, withIntermediateDirectories: true)
         return url
-    }
+    }()
 
     /// Translate a guest path to a host path when it lives under a known
     /// bind mount (/var/nexus, /root/workspace, /var/external). Returns
@@ -275,31 +292,74 @@ enum ISHOffload {
     /// Note: offload argv absolute paths arrive already translated by the
     /// engine when they resolve through a bind mount; this is the fallback
     /// for relative or untranslated paths.
+    ///
+    /// Containment is checked AFTER standardizing AND resolving
+    /// symlinks on both sides, with a trailing-slash boundary: the old
+    /// bare hasPrefix(base.path) accepted a sibling like
+    /// "workspace-evil" for base "workspace", and a symlink inside the
+    /// workspace pointing outside escaped entirely. For a not-yet-
+    /// existing leaf (output file), resolvingSymlinksInPath still
+    /// resolves the existing parent chain, which is what matters.
     static func hostPath(forGuestPath path: String) -> String? {
-        let prefixes: [(String, URL)] = [
+        var prefixes: [(String, URL)] = [
             ("/var/nexus", workspaceHostURL),
             ("/root/workspace", workspaceHostURL),
         ]
+        // The external folder bind (/var/external) was documented
+        // above but never actually translated: every guest path
+        // under it returned nil and callers reported the file
+        // missing. Resolve it only while it is really mounted.
+        if let external = ISHKernelBridge.workspaceExternalPath() {
+            prefixes.append(("/var/external",
+                             URL(fileURLWithPath: external,
+                                 isDirectory: true)))
+        }
         for (prefix, base) in prefixes {
-            if path == prefix { return base.path }
+            if path == prefix {
+                return resolvedContained(base, in: base)
+            }
             if path.hasPrefix(prefix + "/") {
                 let rest = String(path.dropFirst(prefix.count + 1))
-                // Reject traversal outside the shared folder.
-                let joined = base.appendingPathComponent(rest)
-                    .standardizedFileURL
-                if joined.path.hasPrefix(base.standardizedFileURL.path) {
-                    return joined.path
-                }
-                return nil
+                return resolvedContained(
+                    base.appendingPathComponent(rest), in: base)
             }
         }
         if path.hasPrefix("/") { return nil }
-        // Relative path: resolve inside the workspace.
-        let joined = workspaceHostURL.appendingPathComponent(path)
-            .standardizedFileURL
-        if joined.path.hasPrefix(workspaceHostURL.standardizedFileURL.path) {
-            return joined.path
+        // Relative path: resolve inside the workspace. An empty or
+        // "." path is the workspace itself.
+        if path.isEmpty || path == "." {
+            return resolvedContained(workspaceHostURL,
+                                     in: workspaceHostURL)
         }
+        return resolvedContained(
+            workspaceHostURL.appendingPathComponent(path),
+            in: workspaceHostURL)
+    }
+
+    /// Standardize + resolve symlinks, then require the result to be
+    /// the base itself or strictly under base + "/".
+    private static func resolvedContained(_ candidate: URL,
+                                          in base: URL) -> String? {
+        let resolvedBase = base.standardizedFileURL
+            .resolvingSymlinksInPath().path
+        let resolved = candidate.standardizedFileURL
+            .resolvingSymlinksInPath().path
+        if resolved == resolvedBase { return resolved }
+        if resolved.hasPrefix(resolvedBase + "/") { return resolved }
         return nil
+    }
+
+    // MARK: - Collision-free file names
+
+    /// Unique file name for offload artifacts. Millisecond timestamps
+    /// collide when two results are offloaded in the same millisecond
+    /// (parallel tool calls, retry loops) and silently overwrite each
+    /// other; a UUID suffix cannot collide in practice.
+    static func uniqueFileName(prefix: String = "",
+                               extension ext: String = "") -> String {
+        let stem = prefix.isEmpty
+            ? UUID().uuidString
+            : "\(prefix)-\(UUID().uuidString)"
+        return ext.isEmpty ? stem : "\(stem).\(ext)"
     }
 }

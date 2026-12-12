@@ -19,7 +19,7 @@ import Foundation
 // - Decoding is tolerant: missing fields fall back to defaults, so older
 //   store.json files and hand-edited backups do not fail the whole load.
 
-struct ChatSession: Codable, Identifiable, Equatable, Hashable {
+struct ChatSession: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var title: String
     var createdAt: Double
@@ -56,7 +56,7 @@ struct ChatSession: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
+struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var role: String // user | assistant | tool | system-note
     var text: String
@@ -119,7 +119,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable {
+struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var name: String
     var title: String
@@ -143,7 +143,7 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable {
         self.title = title.isEmpty ? name : title
         self.argumentsJSON = argumentsJSON
         self.resultPreview = resultPreview
-        self.durationMs = durationMs
+        self.durationMs = durationMs.map { min(max(0, $0), 86_400_000) }
         self.status = status
     }
 
@@ -158,7 +158,7 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable {
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? name
         argumentsJSON = try c.decodeIfPresent(String.self, forKey: .argumentsJSON) ?? "{}"
         resultPreview = try c.decodeIfPresent(String.self, forKey: .resultPreview)
-        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+        durationMs = (try c.decodeIfPresent(Int.self, forKey: .durationMs)).map { min(max(0, $0), 86_400_000) }
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "done"
     }
 }
@@ -178,7 +178,7 @@ struct AttachmentRef: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.id = id
         self.name = name
         self.guestPath = guestPath
-        self.sizeBytes = sizeBytes
+        self.sizeBytes = min(max(0, sizeBytes), 2_000_000_000)
         self.kind = kind
     }
 
@@ -191,12 +191,12 @@ struct AttachmentRef: Codable, Identifiable, Equatable, Hashable, Sendable {
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "附件"
         guestPath = try c.decodeIfPresent(String.self, forKey: .guestPath) ?? ""
-        sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0
+        sizeBytes = min(max(0, try c.decodeIfPresent(Int.self, forKey: .sizeBytes) ?? 0), 2_000_000_000)
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "file"
     }
 }
 
-struct ProviderConfig: Codable, Identifiable, Equatable, Hashable {
+struct ProviderConfig: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var name: String
     var baseURL: String
@@ -235,7 +235,7 @@ struct ProviderConfig: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-struct UsageDay: Codable, Equatable, Hashable {
+struct UsageDay: Codable, Equatable, Hashable, Sendable {
     /// Local calendar day, "yyyy-MM-dd".
     var day: String
     var promptTokens: Int
@@ -243,16 +243,37 @@ struct UsageDay: Codable, Equatable, Hashable {
     /// model -> prompt+completion tokens that day.
     var byModel: [String: Int]
 
-    var totalTokens: Int { promptTokens + completionTokens }
+    /// Saturating: imported/hand-edited counts can be near Int.max,
+    /// and a plain `+` would trap. Values are also clamped on decode
+    /// and again by the store, this is the last line of defence.
+    var totalTokens: Int {
+        let (sum, overflow) = promptTokens.addingReportingOverflow(completionTokens)
+        return overflow ? Int.max : max(0, sum)
+    }
 
     init(day: String,
          promptTokens: Int = 0,
          completionTokens: Int = 0,
          byModel: [String: Int] = [:]) {
         self.day = day
-        self.promptTokens = promptTokens
-        self.completionTokens = completionTokens
+        self.promptTokens = UsageDay.clampTokens(promptTokens)
+        self.completionTokens = UsageDay.clampTokens(completionTokens)
         self.byModel = byModel
+            .mapValues { UsageDay.clampTokens($0) }
+            .filter { $0.value > 0 }
+    }
+
+    static let maxTokensPerField = 2_000_000_000
+
+    static func clampTokens(_ value: Int) -> Int {
+        return min(max(0, value), maxTokensPerField)
+    }
+
+    /// Saturating add capped at `maxTokensPerField`.
+    static func saturatingAdd(_ a: Int, _ b: Int) -> Int {
+        let x = clampTokens(a)
+        let y = clampTokens(b)
+        return x >= maxTokensPerField - y ? maxTokensPerField : x + y
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -262,8 +283,14 @@ struct UsageDay: Codable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         day = try c.decodeIfPresent(String.self, forKey: .day) ?? ""
-        promptTokens = try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0
-        completionTokens = try c.decodeIfPresent(Int.self, forKey: .completionTokens) ?? 0
-        byModel = try c.decodeIfPresent([String: Int].self, forKey: .byModel) ?? [:]
+        // Clamp to a plausible per-day ceiling so later sums cannot
+        // overflow even if the file was hand-edited to Int.max.
+        promptTokens = UsageDay.clampTokens(
+            try c.decodeIfPresent(Int.self, forKey: .promptTokens) ?? 0)
+        completionTokens = UsageDay.clampTokens(
+            try c.decodeIfPresent(Int.self, forKey: .completionTokens) ?? 0)
+        byModel = (try c.decodeIfPresent([String: Int].self, forKey: .byModel) ?? [:])
+            .mapValues { UsageDay.clampTokens($0) }
+            .filter { $0.value > 0 }
     }
 }

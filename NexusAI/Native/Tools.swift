@@ -18,7 +18,7 @@
 
 import Foundation
 
-struct ToolDef {
+struct ToolDef: Sendable {
     var name: String
     var description: String
     var schemaJSON: String
@@ -151,12 +151,41 @@ enum AgentTools {
     }
 
     static func title(of call: WireToolCall) -> String {
+        // Large payloads (file_write content): a full JSON parse
+        // just for the title is main-thread jank, and the engine
+        // asks more than once per call. Extract tool_title
+        // textually (the lookbehind keeps an escaped quote inside
+        // a string value from matching).
+        if call.argumentsJSON.count > 8192 {
+            return extractToolTitle(call.argumentsJSON)
+                ?? defaultTitle(for: call.name)
+        }
         let args = parseArgs(call.argumentsJSON)
         if let title = args["tool_title"] as? String,
            !title.trimmingCharacters(in: .whitespaces).isEmpty {
             return title
         }
         return defaultTitle(for: call.name)
+    }
+
+    private static func extractToolTitle(_ json: String) -> String? {
+        let pattern = "(?<!\\\\)\"tool_title\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                in: json, range: NSRange(json.startIndex..., in: json)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: json) else {
+            return nil
+        }
+        let raw = String(json[range])
+        // Unescape via JSON fragment parsing.
+        if let data = ("\"" + raw + "\"").data(using: .utf8),
+           let value = try? JSONSerialization.jsonObject(
+               with: data, options: [.allowFragments]) as? String,
+           !value.trimmingCharacters(in: .whitespaces).isEmpty {
+            return value
+        }
+        return raw.isEmpty ? nil : raw
     }
 
     // MARK: - Sandbox image detection (chat previews)
@@ -175,6 +204,10 @@ enum AgentTools {
     /// never renders a broken preview. Handles /var/nexus/...,
     /// /root/workspace/... and nexus://... spellings.
     static func existingImagePaths(in text: String) -> [String] {
+        // Scan only the tail of a huge result: the produced-image
+        // path is printed at the end, and a full regex pass over
+        // megabytes on the main actor is jank.
+        let text = text.count > 16_000 ? String(text.suffix(16_000)) : text
         guard text.contains("nexus") else { return [] }
         var found: [String] = []
         let pattern = "(?:/var/nexus|/root/workspace|nexus://)"
@@ -234,6 +267,25 @@ enum AgentTools {
         private var resumed = false
         private var continuation: CheckedContinuation<ToolOutcome, Never>?
         private var pending: ToolOutcome?
+        private var handle: SandboxExecHandle?
+        private var cancelRequested = false
+        func setHandle(_ handle: SandboxExecHandle) {
+            lock.lock()
+            self.handle = handle
+            let cancel = cancelRequested
+            lock.unlock()
+            if cancel { handle.cancel() }
+        }
+        /// Actually cancel the sandbox job (queued: never runs;
+        /// running: process group killed), not just abandon the
+        /// wait and leave it hogging the serial queue.
+        func cancelSandbox() {
+            lock.lock()
+            cancelRequested = true
+            let handle = self.handle
+            lock.unlock()
+            handle?.cancel()
+        }
         func install(_ continuation: CheckedContinuation<ToolOutcome, Never>) {
             lock.lock()
             if let pending {
@@ -265,21 +317,25 @@ enum AgentTools {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 box.install(continuation)
-                ISHSandbox.shared.exec(command: command, timeout: timeout) { result in
+                let handle = ISHSandbox.shared.exec(
+                    command: command, timeout: timeout) { result in
                     switch result {
                     case .success(let shellResult):
                         box.resume(ToolOutcome(
                             text: formatShellResult(shellResult, command: command),
-                            isError: shellResult.exitCode != 0))
+                            isError: shellResult.exitCode != 0
+                                || shellResult.cancelled))
                     case .failure(let error):
                         box.resume(ToolOutcome(
                             text: "沙盒执行失败：\(error.localizedDescription)",
                             isError: true))
                     }
                 }
+                box.setHandle(handle)
             }
         } onCancel: {
-            box.resume(ToolOutcome(text: "（已停止等待；沙盒队列里的命令可能仍会跑完，结果已丢弃）",
+            box.cancelSandbox()
+            box.resume(ToolOutcome(text: "（已停止，沙盒命令已请求取消，结果已丢弃）",
                                    isError: true))
         }
     }
@@ -288,6 +344,7 @@ enum AgentTools {
         var parts: [String] = []
         if !result.stdout.isEmpty { parts.append(result.stdout) }
         if !result.stderr.isEmpty { parts.append("[stderr]\n" + result.stderr) }
+        if result.cancelled { parts.append("[已取消]") }
         if result.timedOut { parts.append("[超时，已被沙盒终止]") }
         if result.truncated { parts.append("[输出过长，已在源头截断]") }
         parts.append("[exit \(result.exitCode)]")
@@ -337,7 +394,7 @@ enum AgentTools {
         if text.count <= 512 * 1024 {
             let dir = ISHOffload.workspaceHostURL
                 .appendingPathComponent("offloads", isDirectory: true)
-            let name = "\(Int(Date().timeIntervalSince1970 * 1000)).txt"
+            let name = ISHOffload.uniqueFileName(extension: "txt")
             do {
                 try FileManager.default.createDirectory(
                     at: dir, withIntermediateDirectories: true)
@@ -351,6 +408,26 @@ enum AgentTools {
             note += "[全文过大未存档]\n"
         }
         return head + note + tail
+    }
+
+    /// Upper bound the engine waits for one tool call before
+    /// abandoning the wait (the sandbox serial queue itself cannot
+    /// be cancelled; its result is discarded). Without this a hung
+    /// tool wedges isRunning forever. Shell gets its own timeout
+    /// plus queue-wait headroom.
+    static func watchdogSeconds(name: String,
+                                argumentsJSON: String) -> Double {
+        switch name {
+        case "shell_execute":
+            let raw = (parseArgs(argumentsJSON)["timeout_seconds"]
+                as? NSNumber)?.doubleValue ?? 120
+            let timeout = raw.isFinite ? min(300, max(1, raw)) : 120
+            return timeout + 90
+        case "browser_use":
+            return 270
+        default:
+            return 90
+        }
     }
 
     // MARK: - Execution
@@ -377,6 +454,15 @@ enum AgentTools {
     @MainActor
     private static func executeInner(name: String,
                                      argumentsJSON: String) async -> ToolOutcome {
+        // Entry normalisation: malformed/truncated arguments JSON
+        // must fail loudly here, never degrade to {} and execute
+        // with silently-empty fields (file_write truncating a file
+        // to empty was the worst case).
+        guard AgentTransport.isValidArgumentsJSON(argumentsJSON) else {
+            return ToolOutcome(
+                text: "工具参数不是合法 JSON 对象，未执行。请重新调用并给出完整参数。",
+                isError: true)
+        }
         let args = parseArgs(argumentsJSON)
         switch name {
         case "shell_execute":
@@ -386,7 +472,8 @@ enum AgentTools {
                 return ToolOutcome(text: "命令为空，未执行。", isError: true)
             }
             let rawTimeout = (args["timeout_seconds"] as? NSNumber)?.doubleValue ?? 120
-            let timeout = min(300, max(1, rawTimeout))
+            let timeout = rawTimeout.isFinite
+                ? min(300, max(1, rawTimeout)) : 120
             return await shell(envPrefix() + command, timeout: timeout)
 
         case "file_read":
@@ -399,7 +486,16 @@ enum AgentTools {
             guard let path = args["path"] as? String, !path.isEmpty else {
                 return ToolOutcome(text: "缺少 path，未执行。", isError: true)
             }
-            return await writeFile(path: path, content: (args["content"] as? String) ?? "")
+            // Missing/non-string content must never become "" —
+            // that would truncate the target file to empty. An
+            // explicit empty string is a deliberate clear and is
+            // allowed.
+            guard let content = args["content"] as? String else {
+                return ToolOutcome(
+                    text: "缺少 content（或 content 不是字符串），未执行，文件未被改动。请带上完整 content 重新调用。",
+                    isError: true)
+            }
+            return await writeFile(path: path, content: content)
 
         case "browser_use":
             return await browser(args: args)
@@ -419,7 +515,7 @@ enum AgentTools {
             if store.memories.count > 100 {
                 store.memories.removeFirst(store.memories.count - 100)
             }
-            store.save()
+            store.save(force: true)
             return ToolOutcome(text: "已记住：\(clipped)")
 
         case "memory_get":
@@ -434,8 +530,11 @@ enum AgentTools {
                 return ToolOutcome(text: "定时任务时间无效：hour 须 0-23、minute 须 0-59，未创建。",
                                    isError: true)
             }
-            guard let title = args["title"] as? String, !title.isEmpty,
-                  let prompt = args["prompt"] as? String, !prompt.isEmpty else {
+            let title = ((args["title"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = ((args["prompt"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, !prompt.isEmpty else {
                 return ToolOutcome(text: "定时任务缺少 title/prompt，未创建。", isError: true)
             }
             var weekdays: [Int] = []
@@ -489,10 +588,14 @@ enum AgentTools {
                 let handle = try FileHandle(forReadingFrom: url)
                 defer { try? handle.close() }
                 let data = try handle.read(upToCount: fileReadCapBytes) ?? Data()
-                var text = String(decoding: data, as: UTF8.self)
                 let attributes = try? FileManager.default
                     .attributesOfItem(atPath: hostPath)
                 let size = (attributes?[.size] as? NSNumber)?.intValue ?? data.count
+                if data.contains(0) {
+                    return ToolOutcome(
+                        text: "二进制文件 \(path)（\(size) 字节），不是文本，未返回内容。需要时用 shell 处理（如 file/xxd/ffmpeg）。")
+                }
+                var text = String(decoding: data, as: UTF8.self)
                 if size > data.count {
                     text += "\n[文件共 \(size) 字节，只读了前 \(data.count) 字节]"
                 }
@@ -595,8 +698,9 @@ enum AgentPrompt {
         - 信息不足必须用户决定时用 ask_user。
 
         ## 图片（硬规则）
-        - 附件图片若已随消息发送，你能直接看，不要再跑 OCR。
-        - 当前模型不能直接看图时：对每张图最多跑一次全图 apple-vision ocr 加一次 apple-vision classify，然后立刻根据结果回答。
+        - 附件图片若已随消息发送，你能直接看，不要再跑 OCR。图片只随本轮第一条请求发送，之后会从请求中剥离；剥离后不要声称现在还能直接看到图，需要细节时按沙盒路径读取或 OCR 一次。
+        - 标注「未内联」的图片（超过 8MB 内联上限）没有随消息发送，你看不到它：对每张这样的图最多跑一次全图 apple-vision ocr 加一次 apple-vision classify，然后立刻根据结果回答。
+        - 历史消息里的附件图片不会随新一轮请求重发，消息里会标注路径；不要因为看到历史附件标注就重新 OCR，只有用户本轮问到那张图时才按路径处理。
         - 严禁反复裁剪、分段、换区域/参数重试 OCR——裁剪识别不会变清楚，只会烧步数和 token。
         - OCR/classify 结果不足以确定答案时，如实说看不清、给出基于已有文字的推测并标注不确定，建议用户换视觉模型或补一张更清晰的图；不要继续调工具硬猜。
 
@@ -635,17 +739,54 @@ enum AgentPrompt {
     }
 
     /// Text block appended to the wire user message so the model
-    /// knows where attachments live. `vision` = images ride inline
-    /// with this request.
-    static func attachmentNote(_ attachments: [AttachmentRef], vision: Bool) -> String {
+    /// knows where attachments live.
+    ///
+    /// Image wording must match what actually rides the wire:
+    /// - `inlinedImageCount`: how many of the image attachments (in
+    ///   order) are inline in this request; the rest are over the
+    ///   8MB cap and are explicitly marked 未内联. nil = legacy
+    ///   behaviour driven by `vision` alone.
+    /// - `stripped`: images were inline on the first request of the
+    ///   turn and have since been removed from the wire; the note
+    ///   is rewritten so it no longer claims they are visible.
+    /// - `isHistory`: a past turn's attachments. The note is
+    ///   neutral — it must not claim the model cannot see images
+    ///   (that induced a fresh OCR loop every turn).
+    static func attachmentNote(_ attachments: [AttachmentRef],
+                               vision: Bool,
+                               inlinedImageCount: Int? = nil,
+                               inlinedImageFlags: [Bool]? = nil,
+                               stripped: Bool = false,
+                               isHistory: Bool = false) -> String {
         guard !attachments.isEmpty else { return "" }
+        var imageIndex = 0
         let lines = attachments.map { item -> String in
             let how: String
             switch item.kind {
-            case "image" where vision:
-                how = "图片已随消息发送，可直接看；沙盒里也有原文件"
             case "image":
-                how = "当前模型不能直接看图。最多跑一次全图 apple-vision ocr 加一次 apple-vision classify 就直接回答；严禁裁剪/分段/换参数反复 OCR。结果不足就如实说看不清、标注不确定，建议换视觉模型"
+                let index = imageIndex
+                imageIndex += 1
+                if isHistory {
+                    how = "历史附件图片，本轮未随消息发送；不要因此重新 OCR，用户本轮问到时再按此路径读取"
+                } else if stripped {
+                    how = "图片不在当前请求中（内联图片只随首轮请求发送、之后剥离），不要声称现在还能直接看到；需要细节时按此路径读取或最多 OCR/classify 各一次"
+                } else if let inlinedImageFlags {
+                    // Per-image truth: an over-cap image is skipped
+                    // and a later smaller one still rides, so a
+                    // plain count would label them backwards.
+                    how = index < inlinedImageFlags.count
+                        && inlinedImageFlags[index]
+                        ? "图片已随消息发送，可直接看；沙盒里也有原文件"
+                        : "未内联：超过 8MB 内联上限，未随消息发送，你看不到这张图。最多跑一次全图 apple-vision ocr 加一次 apple-vision classify 就直接回答；严禁裁剪/分段/换参数反复 OCR。结果不足就如实说看不清、标注不确定"
+                } else if let inlinedImageCount {
+                    how = index < inlinedImageCount
+                        ? "图片已随消息发送，可直接看；沙盒里也有原文件"
+                        : "未内联：超过 8MB 内联上限，未随消息发送，你看不到这张图。最多跑一次全图 apple-vision ocr 加一次 apple-vision classify 就直接回答；严禁裁剪/分段/换参数反复 OCR。结果不足就如实说看不清、标注不确定"
+                } else if vision {
+                    how = "图片已随消息发送，可直接看；沙盒里也有原文件"
+                } else {
+                    how = "未内联：未随消息发送，你看不到这张图。最多跑一次全图 apple-vision ocr 加一次 apple-vision classify 就直接回答；严禁裁剪/分段/换参数反复 OCR。结果不足就如实说看不清、标注不确定"
+                }
             case "video":
                 how = "视频文件；需要时用 ffmpeg 抽帧/转码/提取音频"
             default:

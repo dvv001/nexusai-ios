@@ -20,7 +20,33 @@ struct ChatView: View {
 
     @State private var input = ""
     @State private var pending: [PendingAttachment] = []
-    @State private var processing = false
+    /// Attachment jobs queued or running (fix 15): a counter, not a
+    /// Bool, so overlapping batches cannot clear each other's flag
+    /// and re-enable send mid-processing.
+    @State private var attachJobs = 0
+    /// Serial chain: each batch waits for the previous one, so the
+    /// inline-image budget is always recomputed against settled
+    /// `pending` instead of a stale snapshot.
+    @State private var attachChain: Task<Void, Never>? = nil
+    private var processing: Bool { attachJobs > 0 }
+    /// Sandbox-image previews per message, recomputed only when the
+    /// message list changes — never per row / per streaming tick
+    /// (fix 35).
+    @State private var previewCache: [String: [String]] = [:]
+    /// Context-estimate chars for persisted messages (fix 35);
+    /// streaming chars are added on top in `subtitle`.
+    @State private var baseContextChars = 0
+    /// True while the message list is stuck to the bottom; only
+    /// then does streaming auto-scroll (fix 33).
+    @State private var pinnedToBottom = true
+    @State private var scrollDragging = false
+    @State private var lastMessageCount = 0
+    @State private var didInitialScroll = false
+    /// Measured input-bar height so the + panel anchors to it
+    /// instead of a hardcoded offset (fix 34).
+    @State private var inputBarHeight: CGFloat = 64
+    @State private var lastNavAt = Date.distantPast
+    @State private var scrollViewportHeight: CGFloat = 0
     @State private var showFileImporter = false
     @State private var showPhotosPicker = false
     @State private var photoItems: [PhotosPickerItem] = []
@@ -30,11 +56,31 @@ struct ChatView: View {
     @State private var quoting: ChatMessage? = nil
     @State private var selecting: SelectTextItem? = nil
     @State private var deleteCandidate: ChatMessage? = nil
+    /// Custom long-press action panel target (build 26). Replaces
+    /// .contextMenu: ControlGroup inside a context menu scattered
+    /// the 7 reaction emojis vertically over half the screen on
+    /// device, so the panel is drawn by hand instead.
+    @State private var actionTarget: MessageActionTarget? = nil
     @StateObject private var speaker = MessageSpeaker()
     @FocusState private var inputFocused: Bool
 
     private var session: ChatSession? { store.session(id: sessionId) }
     private var messages: [ChatMessage] { session?.messages ?? [] }
+
+    /// Fix 13: the engine's streaming state belongs to ONE session.
+    /// Gate every running UI (streaming bubble, stop button,
+    /// mutation lock) on the running session so session B never
+    /// shows session A's stream and B's stop key cannot stop A.
+    /// Uses isRunning(sessionId:) / runningSessionKey, NOT the
+    /// UUID runningSessionId: legacy/imported session ids are not
+    /// UUIDs, and the UUID gate silently read "not running here"
+    /// for them (no stream, no stop, mutation lock open).
+    private var isRunningHere: Bool {
+        engine.isRunning(sessionId: sessionId)
+    }
+    private var isRunningElsewhere: Bool {
+        engine.isRunning && !isRunningHere
+    }
 
     var body: some View {
         mainContent
@@ -52,6 +98,7 @@ struct ChatView: View {
             .background { cameraAnchor }
             .background { selectTextAnchor }
             .background { deleteAlertAnchor }
+            .overlay { messageActionOverlay }
             .onChange(of: photoItems) { items in
                 guard !items.isEmpty else { return }
                 photoItems = []
@@ -62,32 +109,212 @@ struct ChatView: View {
             } message: {
                 Text(alertMessage ?? "")
             }
+            .onAppear { refreshDerivedCaches() }
+            .onChange(of: messages) { _ in refreshDerivedCaches() }
+            .onChange(of: isRunningHere) { running in
+                // A finished turn may have produced image files the
+                // preview scan could not see while it was running.
+                if !running { refreshDerivedCaches() }
+            }
+            .onDisappear { speaker.stop() }
+    }
+
+    /// Recompute per-message preview paths + context size once per
+    /// message-list change (fix 35), not inside row bodies.
+    private func refreshDerivedCaches() {
+        previewCache = Self.previewPaths(in: messages)
+        var chars = 0
+        for message in messages {
+            chars += message.text.count
+            for call in message.toolCalls {
+                chars += call.argumentsJSON.count
+                chars += call.resultPreview?.count ?? 0
+            }
+        }
+        baseContextChars = chars
+    }
+
+    /// Sandbox images to preview per message: tool-result image
+    /// attachments plus image paths mentioned in tool/assistant
+    /// text (covers build-24 sessions). Deduped conversation-wide
+    /// so a screenshot shows once, where it was produced.
+    private static func previewPaths(
+        in messages: [ChatMessage]) -> [String: [String]] {
+        var seen = Set<String>()
+        var out: [String: [String]] = [:]
+        for message in messages where message.role != "user" {
+            var paths = message.attachments
+                .filter { $0.kind == "image" }
+                .map { $0.guestPath }
+            paths += AgentTools.existingImagePaths(in: message.text)
+            let fresh = paths.filter { seen.insert($0).inserted }
+            if !fresh.isEmpty { out[message.id] = fresh }
+        }
+        return out
     }
 
     private var mainContent: some View {
-        ZStack(alignment: .bottomLeading) {
-            VStack(spacing: 0) {
-                messageList
-                if store.activeProvider() == nil {
-                    providerBanner
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                VStack(spacing: 0) {
+                    messageList
+                    if store.activeProvider() == nil {
+                        providerBanner
+                    }
+                    inputBar
                 }
-                inputBar
-            }
-            if showAttachPanel {
-                attachOverlay
+                if showAttachPanel {
+                    attachOverlay(available: geo.size)
+                }
             }
         }
     }
 
+    /// Fix 34: the + panel anchors to the measured input-bar height
+    /// and caps its height to the space actually available (small
+    /// screens / landscape scroll instead of clipping).
     @ViewBuilder
-    private var attachOverlay: some View {
+    private func attachOverlay(available: CGSize) -> some View {
         Color.black.opacity(0.001)
             .ignoresSafeArea()
             .onTapGesture { showAttachPanel = false }
-        attachPanel
+        attachPanel(maxHeight: max(150, available.height
+                                   - inputBarHeight - 24),
+                    width: min(232, available.width - 24))
             .padding(.leading, 12)
-            .padding(.bottom, 76)
+            .padding(.bottom, inputBarHeight + 8)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    /// Dimmed backdrop + centered action panel. Tapping anywhere
+    /// outside the panel dismisses it.
+    @ViewBuilder
+    private var messageActionOverlay: some View {
+        if let target = actionTarget {
+            GeometryReader { geo in
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture { dismissActionPanel() }
+                    // Fix 31: read the message and the mutation lock
+                    // LIVE at render time, not from the long-press
+                    // snapshot — a turn starting/stopping while the
+                    // panel is up updates the panel immediately.
+                    MessageActionPanel(
+                        message: messages.first {
+                            $0.id == target.message.id
+                        } ?? target.message,
+                        full: target.full,
+                        canMutate: !isRunningHere,
+                        isSpeaking: speaker.isSpeaking,
+                        maxHeight: max(200, geo.size.height - 48),
+                        maxWidth: min(340, geo.size.width - 32)
+                    ) { action in
+                        handleMessageAction(action, target: target)
+                    }
+                    .transition(.scale(scale: 0.92)
+                        .combined(with: .opacity))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func presentActionPanel(_ message: ChatMessage,
+                                    full: Bool) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        inputFocused = false
+        showAttachPanel = false
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+            actionTarget = MessageActionTarget(
+                message: message, full: full)
+        }
+    }
+
+    private func dismissActionPanel() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            actionTarget = nil
+        }
+    }
+
+    /// Text the panel actions act on (copy/share/speak): the raw
+    /// message text, or attachment names for attachment-only rows.
+    private func actionText(_ message: ChatMessage) -> String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map { $0.name }
+            .joined(separator: "\n")
+    }
+
+    private func handleMessageAction(_ action: MessageAction,
+                                     target: MessageActionTarget) {
+        // Fix 31: re-read the live message and re-check the
+        // mutation lock at execution time; the snapshot taken at
+        // long-press may be stale by the time the user taps.
+        let message = messages.first { $0.id == target.message.id }
+            ?? target.message
+        dismissActionPanel()
+        switch action {
+        case .react(let emoji):
+            guard !isRunningHere else {
+                alertMessage = "正在生成，结束后再加表情。"
+                return
+            }
+            store.toggleReaction(sessionId: sessionId,
+                                 messageId: message.id,
+                                 emoji: emoji)
+        case .reply:
+            quoting = message
+            inputFocused = true
+        case .copy:
+            UIPasteboard.general.string = actionText(message)
+        case .select:
+            // Next runloop turn so the sheet never races the
+            // panel dismissal (same pattern as performAttach).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                selecting = SelectTextItem(message: message)
+            }
+        case .share:
+            let text = actionText(message)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                presentShareSheet(text)
+            }
+        case .speak:
+            speaker.toggle(actionText(message))
+        case .delete:
+            guard !isRunningHere else {
+                alertMessage = "正在生成，结束后再删除。"
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                deleteCandidate = message
+            }
+        }
+    }
+
+    /// UIKit share sheet (ShareLink cannot live in the hand-drawn
+    /// panel: removing the panel would cancel its presentation).
+    private func presentShareSheet(_ text: String) {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+        let scene = scenes.first {
+            $0.activationState == .foregroundActive
+        } ?? scenes.first
+        guard let root = scene?.windows
+            .first(where: { $0.isKeyWindow })?.rootViewController
+        else { return }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        let sheet = UIActivityViewController(
+            activityItems: [text], applicationActivities: nil)
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = top.view
+            popover.sourceRect = CGRect(
+                x: top.view.bounds.midX, y: top.view.bounds.midY,
+                width: 0, height: 0)
+        }
+        top.present(sheet, animated: true)
     }
 
     private var titleText: String {
@@ -121,6 +348,12 @@ struct ChatView: View {
                 case .success(let urls):
                     processFiles(urls)
                 case .failure(let error):
+                    // Fix 55: user cancellation is not an error.
+                    let nsError = error as NSError
+                    if nsError.domain == NSCocoaErrorDomain
+                        && nsError.code == NSUserCancelledError {
+                        return
+                    }
                     alertMessage = error.localizedDescription
                 }
             }
@@ -143,8 +376,29 @@ struct ChatView: View {
                         processData(data, name: "photo.jpg", kind: "image")
                     },
                     onMovie: { url in
+                        // The picker owns `url` and may delete the
+                        // temp movie as soon as the cover dismisses,
+                        // while processFiles only enqueues on the
+                        // serial attach chain — copy synchronously
+                        // to our own staging BEFORE dismissing, and
+                        // delete the staging copy after processing.
+                        let ext = url.pathExtension.isEmpty
+                            ? "mov" : url.pathExtension
+                        let staging = FileManager.default
+                            .temporaryDirectory
+                            .appendingPathComponent(
+                                "camera-movie-\(UUID().uuidString).\(ext)")
+                        do {
+                            try FileManager.default.copyItem(
+                                at: url, to: staging)
+                        } catch {
+                            showCamera = false
+                            alertMessage = "视频未能添加，请重试。"
+                            return
+                        }
                         showCamera = false
-                        processFiles([url])
+                        processFiles([staging],
+                                     deleteAfterProcessing: true)
                     },
                     onCancel: { showCamera = false })
                     .ignoresSafeArea()
@@ -174,11 +428,40 @@ struct ChatView: View {
 
     private func confirmDelete() {
         if let target = deleteCandidate {
+            // Fix 31: a turn may have started while the alert was
+            // up; deleting now would be clobbered by the engine's
+            // session copy.
+            guard !isRunningHere else {
+                deleteCandidate = nil
+                // Alert-after-alert: present only once the delete
+                // alert has finished dismissing, or SwiftUI
+                // drops the second one.
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.4) {
+                    alertMessage = "正在生成，结束后再删除。"
+                }
+                return
+            }
+            // Deleting an assistant message also deletes its tool
+            // results (Store.deleteMessage); their attachment
+            // files are orphans too, not just the target's.
+            let callIds = Set(target.toolCalls.map { $0.id })
+            var orphanRefs = target.attachments
+            for message in messages
+            where message.role == "tool"
+                && callIds.contains(message.toolCallId ?? "") {
+                orphanRefs += message.attachments
+            }
             store.deleteMessage(sessionId: sessionId,
                                 messageId: target.id)
             if quoting?.id == target.id {
                 quoting = nil
             }
+            // Fix 52: remove inbox files no remaining message in
+            // any session references.
+            nxRemoveUnreferencedInboxFiles(
+                orphanRefs, sessions: store.sessions,
+                alsoReferenced: pending.map { $0.ref })
         }
         deleteCandidate = nil
     }
@@ -201,82 +484,149 @@ struct ChatView: View {
     /// Rough context size: chars / 2 over message text + tool payloads
     /// (same estimator the engine's truncation guard uses).
     private var contextEstimate: Int {
-        var chars = 0
-        for message in messages {
-            chars += message.text.count
-            for call in message.toolCalls {
-                chars += call.argumentsJSON.count
-                chars += call.resultPreview?.count ?? 0
-            }
-        }
-        chars += engine.streamingText.count
-        return chars / 2
+        let streaming = isRunningHere ? engine.streamingText.count : 0
+        return (baseContextChars + streaming) / 2
     }
 
     // MARK: - Messages
 
     private var messageList: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
-                    if messages.isEmpty && !engine.isRunning {
-                        welcome
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if messages.isEmpty && !isRunningHere {
+                            welcome
+                        }
+                        // Preview map computed once per message-list
+                        // change and passed in (fix 35) — rows never
+                        // rescan the conversation.
+                        let previews = previewCache
+                        ForEach(messages) { message in
+                            MessageView(
+                                message: message,
+                                previewPaths: previews[message.id] ?? [],
+                                onLongPress: {
+                                    presentActionPanel($0, full: $1)
+                                })
+                                .id(message.id)
+                        }
+                        if isRunningHere {
+                            streamingView
+                        }
+                        Color.clear.frame(height: 1).id("chat-bottom")
+                            .background(GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: ChatBottomKey.self,
+                                    value: geo.frame(
+                                        in: .named("chatScroll")).minY)
+                            })
                     }
-                    ForEach(messages) { message in
-                        messageRow(message)
-                    }
-                    if engine.isRunning {
-                        streamingView
-                    }
-                    Color.clear.frame(height: 1).id("chat-bottom")
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
+                .coordinateSpace(name: "chatScroll")
+                .background(GeometryReader { geo in
+                    Color.clear
+                        .onAppear { scrollViewportHeight = geo.size.height }
+                        .onChange(of: geo.size.height) {
+                            scrollViewportHeight = $0
+                        }
+                })
+                .scrollDismissesKeyboard(.interactively)
+                // Fix 33: dragging down (reading history) unpins;
+                // reaching the bottom again re-pins via the
+                // sentinel preference below. Content growth alone
+                // never unpins, so streaming follow is stable.
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 12)
+                        .onChanged { value in
+                            scrollDragging = true
+                            if value.translation.height > 24 {
+                                pinnedToBottom = false
+                            }
+                        }
+                        .onEnded { _ in scrollDragging = false })
+                .onPreferenceChange(ChatBottomKey.self) { minY in
+                    // Not while dragging: the sentinel moving
+                    // through the threshold mid-drag would
+                    // re-pin and yank the list back down.
+                    if !scrollDragging, scrollViewportHeight > 0,
+                       minY <= scrollViewportHeight + 60 {
+                        pinnedToBottom = true
+                    }
+                }
+                .onChange(of: messages.count) { count in
+                    // Only arrivals scroll: a deletion shrinking
+                    // the list must not yank a reader of history
+                    // to the bottom. Own send always jumps; other
+                    // arrivals only follow when pinned (fix 33).
+                    let grew = count > lastMessageCount
+                    lastMessageCount = count
+                    guard grew else { return }
+                    if messages.last?.role == "user" {
+                        pinnedToBottom = true
+                        scrollToBottom(proxy)
+                    } else if pinnedToBottom {
+                        scrollToBottom(proxy)
+                    }
+                }
+                .onChange(of: isRunningHere) { running in
+                    if running && pinnedToBottom {
+                        scrollToBottom(proxy)
+                    }
+                }
+                .onChange(of: engine.streamingText.count / 400) { _ in
+                    if isRunningHere && pinnedToBottom {
+                        scrollToBottom(proxy)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(
+                    for: UIResponder.keyboardWillShowNotification)) { _ in
+                    // Fix 33: keyboard shrinking the viewport keeps
+                    // a pinned list glued to the bottom.
+                    guard pinnedToBottom else { return }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.35) {
+                        // Re-check: user may have unpinned since.
+                        if pinnedToBottom { scrollToBottom(proxy) }
+                    }
+                }
+                .onAppear {
+                    // First entry only: returning from terminal /
+                    // settings pushed above this chat must keep
+                    // the reading position, not jump to bottom.
+                    lastMessageCount = messages.count
+                    guard !didInitialScroll else { return }
+                    didInitialScroll = true
+                    pinnedToBottom = true
+                    scrollToBottom(proxy, animated: false)
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.15) {
+                        scrollToBottom(proxy, animated: false)
+                    }
+                }
+                if !pinnedToBottom {
+                    Button {
+                        pinnedToBottom = true
+                        scrollToBottom(proxy)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Color(.secondarySystemBackground))
+                            .clipShape(Circle())
+                            .shadow(color: .black.opacity(0.2),
+                                    radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                    .accessibilityLabel("回到底部")
+                }
             }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: messages.count) { _ in scrollToBottom(proxy) }
-            .onChange(of: engine.isRunning) { _ in scrollToBottom(proxy) }
-            .onChange(of: engine.streamingText.count / 400) { _ in
-                scrollToBottom(proxy)
-            }
-            .onAppear { scrollToBottom(proxy, animated: false) }
         }
-    }
-
-    private func messageRow(_ message: ChatMessage) -> some View {
-        let paths: [String] = previewPathsByMessage[message.id] ?? []
-        return MessageView(
-            message: message,
-            previewPaths: paths,
-            canMutate: !engine.isRunning,
-            onReply: { quoting = $0; inputFocused = true },
-            onSelect: { selecting = SelectTextItem(message: $0) },
-            onReact: { emoji in
-                store.toggleReaction(sessionId: sessionId,
-                                     messageId: message.id,
-                                     emoji: emoji)
-            },
-            onSpeak: { speaker.toggle($0) },
-            onDelete: { deleteCandidate = $0 })
-            .id(message.id)
-    }
-
-    /// Sandbox images to preview per message: tool-result image
-    /// attachments plus image paths mentioned in tool/assistant
-    /// text (covers build-24 sessions). Deduped conversation-wide
-    /// so a screenshot shows once, where it was produced.
-    private var previewPathsByMessage: [String: [String]] {
-        var seen = Set<String>()
-        var out: [String: [String]] = [:]
-        for message in messages where message.role != "user" {
-            var paths = message.attachments
-                .filter { $0.kind == "image" }
-                .map { $0.guestPath }
-            paths += AgentTools.existingImagePaths(in: message.text)
-            let fresh = paths.filter { seen.insert($0).inserted }
-            if !fresh.isEmpty { out[message.id] = fresh }
-        }
-        return out
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
@@ -351,7 +701,7 @@ struct ChatView: View {
                         .foregroundColor(.secondary)
                 }
             } else {
-                MarkdownText(text: engine.streamingText)
+                StreamingMarkdownText(text: engine.streamingText)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -359,7 +709,7 @@ struct ChatView: View {
 
     private var providerBanner: some View {
         Button {
-            path.append(.settings)
+            pushRoute(.settings)
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -383,6 +733,26 @@ struct ChatView: View {
 
     private var inputBar: some View {
         VStack(spacing: 8) {
+            if speaker.isSpeaking {
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .foregroundColor(.accentColor)
+                    Text("正在朗读")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("停止朗读") { speaker.stop() }
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 4)
+            }
+            if isRunningElsewhere {
+                Text("另一对话正在生成，草稿会保留，结束后可发送。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+            }
             if let quoting {
                 quoteBar(quoting)
             }
@@ -398,6 +768,23 @@ struct ChatView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(.bar)
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { inputBarHeight = geo.size.height }
+                .onChange(of: geo.size.height) {
+                    inputBarHeight = $0
+                }
+        })
+    }
+
+    /// Fix 56: one navigation push per tap burst — a double tap
+    /// must not stack the same route twice.
+    private func pushRoute(_ route: NXRoute) {
+        let now = Date()
+        guard path.last != route,
+              now.timeIntervalSince(lastNavAt) > 0.6 else { return }
+        lastNavAt = now
+        path.append(route)
     }
 
     private var inputField: some View {
@@ -413,9 +800,13 @@ struct ChatView: View {
 
     @ViewBuilder
     private var sendOrStopButton: some View {
-        if engine.isRunning {
+        // Fix 13: stop only for THIS session's turn; another
+        // session's turn leaves a disabled send (draft kept).
+        if isRunningHere {
             Button {
-                engine.stop()
+                // Session-scoped: a turn that changed between
+                // render and tap must not be stopped by this key.
+                engine.stop(sessionId: sessionId)
             } label: {
                 Image(systemName: "stop.circle.fill")
                     .font(.system(size: 32))
@@ -477,7 +868,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
-        !processing
+        !processing && !engine.isRunning
             && (!input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !pending.isEmpty)
     }
@@ -506,7 +897,11 @@ struct ChatView: View {
         case file, photos, camera, terminal, browser
     }
 
-    private var attachPanel: some View {
+    @State private var attachPanelContentHeight: CGFloat = 241
+
+    private func attachPanel(maxHeight: CGFloat,
+                             width: CGFloat) -> some View {
+        ScrollView(.vertical, showsIndicators: false) {
         VStack(alignment: .leading, spacing: 0) {
             attachRow("文件", "doc", .blue) { performAttach(.file) }
             attachRow("照片 / 视频", "photo.on.rectangle", .green) {
@@ -521,10 +916,26 @@ struct ChatView: View {
                 performAttach(.browser)
             }
         }
-        .frame(width: 232)
-        .background(Color(.secondarySystemGroupedBackground))
+        .background(GeometryReader { geo in
+            Color.clear.preference(key: NXContentHeightKey.self,
+                                   value: geo.size.height)
+        })
+        }
+        .onPreferenceChange(NXContentHeightKey.self) { height in
+            if height > 0 { attachPanelContentHeight = height }
+        }
+        .frame(width: width)
+        .frame(height: min(attachPanelContentHeight, maxHeight))
+        // Opaque solid fill (build 26): the grouped background let
+        // message text show through on device and collide with the
+        // menu rows. secondarySystemBackground is fully opaque in
+        // both appearances; border + shadow lift it off the chat.
+        .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 16, y: 6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.10), lineWidth: 1))
+        .shadow(color: .black.opacity(0.22), radius: 18, y: 8)
     }
 
     private func attachRow(_ title: String, _ icon: String,
@@ -568,7 +979,7 @@ struct ChatView: View {
                     alertMessage = "此设备没有可用相机。"
                 }
             case .terminal:
-                path.append(.terminal)
+                pushRoute(.terminal)
             case .browser:
                 if !ISHBrowserManager.shared.present() {
                     alertMessage = "内置浏览器暂时打不开，请稍后再试。"
@@ -600,10 +1011,10 @@ struct ChatView: View {
 
     private func chip(for item: PendingAttachment) -> some View {
         HStack(spacing: 8) {
-            if let data = item.imageData, let image = UIImage(data: data) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
+            if let data = item.imageData {
+                // ImageIO thumbnail decoded once + cached (fix 35),
+                // not a full decode on every body pass.
+                NXDataThumbnail(data: data, cacheKey: item.id.uuidString)
                     .frame(width: 36, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             } else {
@@ -622,6 +1033,13 @@ struct ChatView: View {
             }
             Button {
                 pending.removeAll { $0.id == item.id }
+                // Staged-but-unsent file: delete it so removing a
+                // chip never leaves an inbox orphan (fix 52) —
+                // unless another still-pending chip references the
+                // same inbox file, which sessions alone don't show.
+                nxRemoveUnreferencedInboxFiles(
+                    [item.ref], sessions: store.sessions,
+                    alsoReferenced: pending.map { $0.ref })
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundColor(.secondary)
@@ -642,105 +1060,336 @@ struct ChatView: View {
             return
         }
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = pending.map { $0.ref }
-        let images = pending.compactMap { $0.imageData }
+        let staged = pending
+        let attachments = staged.map { $0.ref }
+        // Agent.run takes images: [Data] (no [Data?] support), and
+        // its inline flags are indexed by image-attachment ordinal.
+        // compactMap{imageData} shifted every later flag onto the
+        // wrong attachment when an earlier image was file-only
+        // (over budget / GIF / WebP). Keep one entry per image
+        // attachment, in order: a file-only image gets an over-cap
+        // placeholder, which the engine's cap check always skips
+        // (flag = not inlined, never sent on the wire) while later
+        // smaller images can still ride. One shared placeholder
+        // (copy-on-write) sized against the bytes already accepted
+        // ahead of the first gap; later gaps need no more than that.
+        let images: [Data] = {
+            var acceptedBytes = 0
+            var placeholder: Data? = nil
+            return staged.compactMap { item in
+                guard item.ref.kind == "image" else { return nil }
+                if let data = item.imageData, !data.isEmpty {
+                    if acceptedBytes + data.count
+                        <= AttachProcessor.inlineCapBytes {
+                        acceptedBytes += data.count
+                    }
+                    return data
+                }
+                if placeholder == nil {
+                    placeholder = Data(
+                        count: AttachProcessor.inlineCapBytes
+                            - acceptedBytes + 1)
+                }
+                return placeholder
+            }
+        }()
         let quote = quoting
+        // Attachment-only quoted message: quote its file names,
+        // an empty quoteText renders as no quote at all.
+        let quoteText: String? = {
+            guard let quote else { return nil }
+            if !quote.text.isEmpty { return quote.text }
+            let names = quote.attachments.map { $0.name }
+                .joined(separator: "、")
+            return names.isEmpty ? nil : "附件：\(names)"
+        }()
         input = ""
         pending = []
         quoting = nil
         inputFocused = false
         let userText = text.isEmpty ? "请查看我发的附件。" : text
-        Task {
-            await engine.run(sessionId: sessionId,
-                             userText: userText,
-                             attachments: attachments,
-                             images: images,
-                             quoteText: quote?.text,
-                             quoteRole: quote?.role)
+        Task { @MainActor in
+            let accepted = await engine.run(
+                sessionId: sessionId,
+                userText: userText,
+                attachments: attachments,
+                images: images,
+                quoteText: quoteText,
+                quoteRole: quote?.role)
+            // Fix 12/13: run() returns false when its busy guard
+            // rejects the send (another session won the race).
+            // Trust the return value over a message-count delta:
+            // an accepted turn whose messages were deleted
+            // mid-run is not a dropped send. Restore the draft
+            // instead of losing it silently.
+            if !accepted {
+                if input.isEmpty { input = text }
+                if pending.isEmpty { pending = staged }
+                if quoting == nil { quoting = quote }
+                alertMessage = "另一对话正在生成，这条没发出去，草稿已恢复。"
+            }
         }
     }
 
-    /// Serial file processing so the inline-image budget stays exact.
-    private func processFiles(_ urls: [URL]) {
+    // MARK: - Attachment intake (fixes 6/15/52)
+    //
+    // Batches run on a serial chain with a job counter. The inline
+    // budget and staged count are recomputed from live `pending`
+    // before every item (never a snapshot taken at enqueue time),
+    // limits come from AttachProcessor.validate/saveResult, and
+    // every rejection surfaces its userMessage in the alert —
+    // nothing is silently truncated or dropped.
+
+    private func enqueueAttachJob(
+        _ job: @escaping @MainActor () async -> Void) {
+        attachJobs += 1
+        let previous = attachChain
+        attachChain = Task { @MainActor in
+            await previous?.value
+            await job()
+            attachJobs -= 1
+        }
+    }
+
+    private var currentInlineBytes: Int {
+        pending.compactMap { $0.imageData?.count }.reduce(0, +)
+    }
+
+    /// Append one processed attachment, rechecking the inline
+    /// budget against live state. Over-budget images are demoted
+    /// to file-only with an explicit note, never silently.
+    private func appendPending(_ item: PendingAttachment) {
+        var item = item
+        if let data = item.imageData,
+           currentInlineBytes + data.count
+               > AttachProcessor.inlineCapBytes {
+            item.imageData = nil
+            item.note = "图片超出内联预算，仅作为文件发送"
+        }
+        pending.append(item)
+    }
+
+    private func showAttachRejections(_ messages: [String]) {
+        guard !messages.isEmpty else { return }
+        // Dedupe identical reasons (e.g. count cap hit by a batch).
+        var seen = Set<String>()
+        let unique = messages.filter { seen.insert($0).inserted }
+        let text = unique.prefix(4).joined(separator: "\n")
+        if let existing = alertMessage, !existing.isEmpty {
+            alertMessage = existing + "\n" + text
+        } else {
+            alertMessage = text
+        }
+    }
+
+    /// `deleteAfterProcessing`: the urls are our own staging
+    /// copies (camera movie), removed once the job has copied
+    /// them into the inbox — never set for user-picked files.
+    private func processFiles(_ urls: [URL],
+                              deleteAfterProcessing: Bool = false) {
         guard !urls.isEmpty else { return }
-        processing = true
-        let initialInlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
-        Task.detached(priority: .userInitiated) {
-            var inlineBytes = initialInlineBytes
-            var failures = 0
+        enqueueAttachJob {
+            var rejections: [String] = []
             for url in urls {
-                if let item = AttachProcessor.save(
-                    fileAt: url, currentInlineBytes: inlineBytes) {
-                    inlineBytes += item.imageData?.count ?? 0
-                    await MainActor.run { pending.append(item) }
-                } else {
-                    failures += 1
+                // Live count/budget per item (fix 15).
+                let inlineBytes = currentInlineBytes
+                let count = pending.count
+                let result = await Task.detached(priority: .userInitiated) {
+                    AttachProcessor.saveResult(
+                        fileAt: url, currentInlineBytes: inlineBytes,
+                        currentCount: count)
+                }.value
+                switch result {
+                case .success(let item):
+                    appendPending(item)
+                case .failure(let rejection):
+                    rejections.append(rejection.userMessage)
                 }
             }
-            await MainActor.run {
-                processing = false
-                if failures > 0 {
-                    alertMessage = "有 \(failures) 个附件未能添加。"
+            if deleteAfterProcessing {
+                for url in urls {
+                    try? FileManager.default.removeItem(at: url)
                 }
             }
+            showAttachRejections(rejections)
         }
     }
 
     private func processData(_ data: Data, name: String, kind: String) {
-        processing = true
-        let inlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
-        Task.detached(priority: .userInitiated) {
-            let item = AttachProcessor.save(
-                data: data, suggestedName: name, kind: kind,
-                currentInlineBytes: inlineBytes)
-            await MainActor.run {
-                processing = false
-                if let item = item {
-                    pending.append(item)
-                } else {
-                    alertMessage = "附件未能添加。"
-                }
+        enqueueAttachJob {
+            let inlineBytes = currentInlineBytes
+            let count = pending.count
+            let result = await Task.detached(priority: .userInitiated) {
+                AttachProcessor.saveResult(
+                    data: data, suggestedName: name, kind: kind,
+                    currentInlineBytes: inlineBytes,
+                    currentCount: count)
+            }.value
+            switch result {
+            case .success(let item):
+                appendPending(item)
+            case .failure(let rejection):
+                showAttachRejections([rejection.userMessage])
             }
         }
     }
 
     private func processPhotos(_ items: [PhotosPickerItem]) {
-        processing = true
-        let initialInlineBytes = pending.compactMap { $0.imageData?.count }.reduce(0, +)
-        Task.detached(priority: .userInitiated) {
-            var inlineBytes = initialInlineBytes
-            var failures = 0
+        guard !items.isEmpty else { return }
+        enqueueAttachJob {
+            var rejections: [String] = []
             for item in items {
+                // Fix 6/52: validate the count BEFORE loading any
+                // bytes, so an over-limit pick costs no transfer.
+                if let rejection = AttachProcessor.validate(
+                    byteCount: 0, currentCount: pending.count) {
+                    rejections.append(rejection.userMessage)
+                    continue
+                }
                 let type = item.supportedContentTypes.first
                 let kind = AttachProcessor.kind(forUTType: type)
                 let ext = type?.preferredFilenameExtension
                     ?? (kind == "video" ? "mov" : "jpg")
+                // File-backed Transferable for both kinds (fix 6,
+                // images included now): the system materializes a
+                // file, we stage-copy it, and
+                // AttachProcessor.saveResult(fileAt:) sniffs /
+                // downsamples from disk — the whole image or movie
+                // never loads into memory as Data.
+                var staging: URL? = nil
                 do {
-                    guard let data = try await item.loadTransferable(type: Data.self)
-                    else {
-                        failures += 1
+                    if kind == "video" {
+                        staging = try await item.loadTransferable(
+                            type: PickedMovieFile.self)?.url
+                    } else if kind == "image" {
+                        staging = try await item.loadTransferable(
+                            type: PickedImageFile.self)?.url
+                    }
+                } catch let rejection as AttachRejection {
+                    // e.g. over the size cap: surface it. Falling
+                    // back to Data would load the oversized file
+                    // whole, defeating the cap.
+                    rejections.append(rejection.userMessage)
+                    continue
+                } catch {
+                    staging = nil  // fall through to Data fallback
+                }
+                if let staging {
+                    let inlineBytes = currentInlineBytes
+                    let count = pending.count
+                    let result = await Task.detached(
+                        priority: .userInitiated) {
+                        AttachProcessor.saveResult(
+                            fileAt: staging,
+                            currentInlineBytes: inlineBytes,
+                            currentCount: count)
+                    }.value
+                    try? FileManager.default.removeItem(at: staging)
+                    switch result {
+                    case .success(let pendingItem):
+                        appendPending(pendingItem)
+                    case .failure(let rejection):
+                        rejections.append(rejection.userMessage)
+                    }
+                    continue
+                }
+                if kind == "video" {
+                    rejections.append("有附件未能添加。")
+                    continue
+                }
+                // Fallback: image file transfer unavailable/failed
+                // (or a non-image/video kind) — original Data path.
+                do {
+                    guard let data = try await item
+                        .loadTransferable(type: Data.self) else {
+                        rejections.append("有附件未能添加。")
                         continue
                     }
-                    if let pendingItem = AttachProcessor.save(
-                        data: data,
-                        suggestedName: "photo.\(ext)",
-                        kind: kind,
-                        currentInlineBytes: inlineBytes) {
-                        inlineBytes += pendingItem.imageData?.count ?? 0
-                        await MainActor.run { pending.append(pendingItem) }
-                    } else {
-                        failures += 1
+                    // Size/count/space pre-check before processing.
+                    if let rejection = AttachProcessor.validate(
+                        byteCount: data.count,
+                        currentCount: pending.count) {
+                        rejections.append(rejection.userMessage)
+                        continue
+                    }
+                    let inlineBytes = currentInlineBytes
+                    let count = pending.count
+                    let name = "photo.\(ext)"
+                    let result = await Task.detached(
+                        priority: .userInitiated) {
+                        AttachProcessor.saveResult(
+                            data: data, suggestedName: name, kind: kind,
+                            currentInlineBytes: inlineBytes,
+                            currentCount: count)
+                    }.value
+                    switch result {
+                    case .success(let pendingItem):
+                        appendPending(pendingItem)
+                    case .failure(let rejection):
+                        rejections.append(rejection.userMessage)
                     }
                 } catch {
-                    failures += 1
+                    rejections.append("有附件未能添加。")
                 }
             }
-            await MainActor.run {
-                processing = false
-                if failures > 0 {
-                    alertMessage = "有 \(failures) 个附件未能添加。"
-                }
-            }
+            showAttachRejections(rejections)
+        }
+    }
+}
+
+/// Copy a PhotosPicker-materialized file to our own staging file
+/// (the received file is only valid inside the importing closure),
+/// size-checked against the Attach cap before copying.
+private func nxStagePickedFile(at url: URL, prefix: String,
+                               fallbackExt: String) throws -> URL {
+    let size = (try? url.resourceValues(
+        forKeys: [.fileSizeKey]))?.fileSize ?? 0
+    if size > AttachProcessor.maxAttachmentBytes {
+        throw AttachRejection.tooLarge(
+            bytes: size,
+            limit: AttachProcessor.maxAttachmentBytes)
+    }
+    let ext = url.pathExtension.isEmpty
+        ? fallbackExt : url.pathExtension
+    let staging = FileManager.default.temporaryDirectory
+        .appendingPathComponent(
+            "\(prefix)-\(UUID().uuidString).\(ext)")
+    try FileManager.default.copyItem(at: url, to: staging)
+    return staging
+}
+
+/// File-backed movie transfer for PhotosPicker (fix 6): the system
+/// materializes the movie as a file, we copy it to a staging file,
+/// and AttachProcessor copies it into the inbox. At no point is
+/// the movie held in memory.
+struct PickedMovieFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            PickedMovieFile(url: try nxStagePickedFile(
+                at: received.file, prefix: "picked-movie",
+                fallbackExt: "mov"))
+        }
+    }
+}
+
+/// File-backed image transfer for PhotosPicker: same staging as
+/// the movie path, so a full-resolution photo is downsampled from
+/// disk by AttachProcessor.saveResult(fileAt:) instead of being
+/// loaded whole via loadTransferable(Data).
+struct PickedImageFile: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .image) { image in
+            SentTransferredFile(image.url)
+        } importing: { received in
+            PickedImageFile(url: try nxStagePickedFile(
+                at: received.file, prefix: "photo",
+                fallbackExt: "jpg"))
         }
     }
 }
@@ -750,23 +1399,10 @@ struct ChatView: View {
 private struct MessageView: View {
     let message: ChatMessage
     var previewPaths: [String] = []
-    /// Reaction/delete write the store directly; while a turn runs
-    /// the engine persists from its own session copy and would
-    /// clobber them, so those two hide until the turn ends.
-    var canMutate: Bool = true
-    var onReply: (ChatMessage) -> Void = { _ in }
-    var onSelect: (ChatMessage) -> Void = { _ in }
-    var onReact: (String) -> Void = { _ in }
-    var onSpeak: (String) -> Void = { _ in }
-    var onDelete: (ChatMessage) -> Void = { _ in }
-
-    static let reactionEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥"]
-
-    /// Text the menu acts on (copy/share/select/speak).
-    private var plainText: String {
-        if !message.text.isEmpty { return message.text }
-        return message.attachments.map { $0.name }.joined(separator: "\n")
-    }
+    /// Long press opens the hand-drawn action panel in ChatView;
+    /// `full` = user/assistant rows (reply + speak included),
+    /// tool/system-note rows get the trimmed set, as before.
+    var onLongPress: (ChatMessage, Bool) -> Void = { _, _ in }
 
     var body: some View {
         switch message.role {
@@ -787,9 +1423,13 @@ private struct MessageView: View {
                            text: message.text)
             SandboxImagePreviews(paths: previewPaths)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, reactionPadding)
         .overlay(alignment: .bottomLeading) { reactionBadge }
-        .contextMenu { menuItems(full: false) } preview: { menuPreview }
+        .contentShape(Rectangle())
+        .onLongPressGesture(minimumDuration: 0.45) {
+            onLongPress(message, false)
+        }
     }
 
     private var systemNoteBody: some View {
@@ -799,7 +1439,10 @@ private struct MessageView: View {
             .multilineTextAlignment(.center)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 2)
-            .contextMenu { menuItems(full: false) } preview: { menuPreview }
+            .contentShape(Rectangle())
+            .onLongPressGesture(minimumDuration: 0.45) {
+                onLongPress(message, false)
+            }
     }
 
     private var reactionPadding: CGFloat {
@@ -817,83 +1460,6 @@ private struct MessageView: View {
                 .clipShape(Capsule())
                 .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
                 .offset(y: 8)
-        }
-    }
-
-    private var menuPreview: some View {
-        Text(plainText.isEmpty ? "（无文本）" : String(plainText.prefix(300)))
-            .font(.body)
-            .padding(14)
-            .frame(width: 280, alignment: .leading)
-    }
-
-    /// Long-press menu, Muse-style: reaction strip on top, then
-    /// reply / copy / select / share / speak / delete.
-    @ViewBuilder
-    private func menuItems(full: Bool) -> some View {
-        if canMutate {
-            reactionStrip
-        }
-        if full {
-            replyButton
-        }
-        if !plainText.isEmpty {
-            textActionButtons
-        }
-        if full, !plainText.isEmpty {
-            speakButton
-        }
-        if canMutate {
-            deleteButton
-        }
-    }
-
-    private var reactionStrip: some View {
-        ControlGroup {
-            ForEach(Self.reactionEmojis, id: \.self) { emoji in
-                Button(emoji) { onReact(emoji) }
-            }
-        }
-    }
-
-    private var replyButton: some View {
-        Button {
-            onReply(message)
-        } label: {
-            Label("回复", systemImage: "arrowshape.turn.up.left")
-        }
-    }
-
-    @ViewBuilder
-    private var textActionButtons: some View {
-        Button {
-            UIPasteboard.general.string = plainText
-        } label: {
-            Label("复制", systemImage: "doc.on.doc")
-        }
-        Button {
-            onSelect(message)
-        } label: {
-            Label("选取", systemImage: "text.cursor")
-        }
-        ShareLink(item: plainText) {
-            Label("分享", systemImage: "square.and.arrow.up")
-        }
-    }
-
-    private var speakButton: some View {
-        Button {
-            onSpeak(plainText)
-        } label: {
-            Label("朗读", systemImage: "speaker.wave.2")
-        }
-    }
-
-    private var deleteButton: some View {
-        Button(role: .destructive) {
-            onDelete(message)
-        } label: {
-            Label("删除这条", systemImage: "trash")
         }
     }
 
@@ -922,9 +1488,13 @@ private struct MessageView: View {
                                 cornerRadius: 10, style: .continuous))
                         }
                         if !message.text.isEmpty {
+                            // No .textSelection here (build 26):
+                            // selectable text swallows the long
+                            // press, so the action panel would
+                            // never open. Picking a passage lives
+                            // in the panel's 选取 page instead.
                             Text(message.text)
                                 .foregroundColor(.white)
-                                .textSelection(.enabled)
                         }
                     }
                     .padding(.horizontal, 13)
@@ -936,8 +1506,11 @@ private struct MessageView: View {
             }
             .padding(.bottom, reactionPadding)
             .overlay(alignment: .bottomLeading) { reactionBadge }
+            .contentShape(Rectangle())
+            .onLongPressGesture(minimumDuration: 0.45) {
+                onLongPress(message, true)
+            }
         }
-        .contextMenu { menuItems(full: true) } preview: { menuPreview }
     }
 
     private var assistantBody: some View {
@@ -956,7 +1529,195 @@ private struct MessageView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, reactionPadding)
         .overlay(alignment: .bottomLeading) { reactionBadge }
-        .contextMenu { menuItems(full: true) } preview: { menuPreview }
+        .contentShape(Rectangle())
+        .onLongPressGesture(minimumDuration: 0.45) {
+            onLongPress(message, true)
+        }
+    }
+}
+
+/// What the long-press panel is acting on. Only identity + shape
+/// are snapshotted (fix 31): the message contents and the
+/// mutation lock are read live when the panel renders and again
+/// when an action executes.
+struct MessageActionTarget {
+    let message: ChatMessage
+    let full: Bool
+}
+
+enum MessageAction {
+    case react(String)
+    case reply
+    case copy
+    case select
+    case share
+    case speak
+    case delete
+}
+
+/// Hand-drawn long-press panel (build 26), Muse-style: markdown
+/// preview card, one compact horizontal reaction row, then the
+/// action list. Opaque solid background so chat text behind it
+/// never shows through.
+private struct MessageActionPanel: View {
+    let message: ChatMessage
+    let full: Bool
+    /// False while THIS session's turn runs: reaction/delete write
+    /// the store directly and the engine would clobber them from
+    /// its own session copy.
+    let canMutate: Bool
+    let isSpeaking: Bool
+    let maxHeight: CGFloat
+    let maxWidth: CGFloat
+    let onAction: (MessageAction) -> Void
+    @State private var contentHeight: CGFloat = 420
+
+    static let reactionEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥"]
+
+    /// Raw text the actions act on (attachment names when the
+    /// message itself carries no text).
+    private var actionText: String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map { $0.name }
+            .joined(separator: "\n")
+    }
+
+    var body: some View {
+        // Fix 34: scrollable + height-capped so small screens /
+        // landscape never clip the action rows.
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                previewCard
+                if canMutate {
+                    Divider()
+                    reactionRow
+                }
+                Divider()
+                menuRows
+            }
+            .background(GeometryReader { geo in
+                Color.clear.preference(
+                    key: NXContentHeightKey.self,
+                    value: geo.size.height)
+            })
+        }
+        .onPreferenceChange(NXContentHeightKey.self) { height in
+            if height > 0 { contentHeight = height }
+        }
+        .frame(maxWidth: maxWidth)
+        .frame(height: min(contentHeight, maxHeight))
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 18,
+                                    style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .stroke(Color.primary.opacity(0.10), lineWidth: 1))
+        .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+    }
+
+    /// Preview renders markdown (bold etc. shown formatted, not
+    /// raw ** symbols); MarkdownText falls back to symbol-stripped
+    /// plain text when parsing fails.
+    @ViewBuilder
+    private var previewCard: some View {
+        if actionText.isEmpty {
+            Text("（无文本）")
+                .font(.body)
+                .foregroundColor(.secondary)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            MarkdownText(text: String(actionText.prefix(8000)))
+                .font(.body)
+                .lineLimit(12)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// One horizontal row of 7 emojis; the current reaction (if
+    /// any) is highlighted, tapping it again clears it.
+    private var reactionRow: some View {
+        HStack(spacing: 2) {
+            ForEach(Self.reactionEmojis, id: \.self) { emoji in
+                reactionButton(emoji)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func reactionButton(_ emoji: String) -> some View {
+        let selected = message.reaction == emoji
+        return Button {
+            onAction(.react(emoji))
+        } label: {
+            Text(emoji)
+                .font(.system(size: 23))
+                .frame(width: 36, height: 38)
+                .background(selected
+                            ? Color.accentColor.opacity(0.18)
+                            : Color.clear)
+                .clipShape(Circle())
+                .overlay(
+                    Circle().stroke(
+                        selected ? Color.accentColor : Color.clear,
+                        lineWidth: 1.5))
+                .scaleEffect(selected ? 1.12 : 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("表情 \(emoji)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var menuRows: some View {
+        if full {
+            menuRow("回复", "arrowshape.turn.up.left") {
+                onAction(.reply)
+            }
+        }
+        if !actionText.isEmpty {
+            menuRow("复制", "doc.on.doc") { onAction(.copy) }
+            menuRow("选取", "text.cursor") { onAction(.select) }
+            menuRow("分享", "square.and.arrow.up") {
+                onAction(.share)
+            }
+        }
+        if full, !actionText.isEmpty {
+            // Fix 57: while speaking, this row is the stop entry.
+            menuRow(isSpeaking ? "停止朗读" : "朗读",
+                    isSpeaking ? "stop.circle" : "speaker.wave.2") {
+                onAction(.speak)
+            }
+        }
+        if canMutate {
+            Divider().padding(.leading, 50)
+            menuRow("删除这条", "trash", destructive: true) {
+                onAction(.delete)
+            }
+        }
+    }
+
+    private func menuRow(_ title: String, _ icon: String,
+                         destructive: Bool = false,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.body)
+                    .frame(width: 22)
+                Text(title)
+                    .font(.body)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundColor(destructive ? .red : .primary)
     }
 }
 
@@ -967,16 +1728,25 @@ struct SelectTextItem: Identifiable {
 }
 
 /// Read-only selectable text: long-press to pick a passage, or
-/// copy the whole message from the toolbar.
+/// copy the whole message from the toolbar. Shows markdown with
+/// the symbols stripped (build 26) — raw ** / # / ` markers are
+/// noise when picking or copying a passage — and copy-all copies
+/// that same stripped text.
 private struct SelectTextView: View {
     let message: ChatMessage
     @Environment(\.dismiss) private var dismiss
     @State private var copied = false
 
+    private var plainText: String {
+        // Cached: the strip runs 8 regex passes over the whole
+        // message and body re-renders on copied-state changes.
+        NXMarkdownCache.plain(for: message.text)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                Text(message.text.isEmpty ? "（无文本）" : message.text)
+                Text(plainText.isEmpty ? "（无文本）" : plainText)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
@@ -989,29 +1759,112 @@ private struct SelectTextView: View {
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(copied ? "已复制" : "复制全文") {
-                        UIPasteboard.general.string = message.text
+                        UIPasteboard.general.string = plainText
                         copied = true
                     }
-                    .disabled(message.text.isEmpty)
+                    .disabled(plainText.isEmpty)
                 }
             }
         }
     }
 }
 
+/// Strip markdown symbols down to readable plain text, keeping
+/// line structure: headings/blockquotes lose their markers,
+/// bullets become •, code fences drop (code content stays),
+/// links keep their label, emphasis/code markers unwrap.
+/// Underscore emphasis only unwraps at word boundaries so
+/// snake_case identifiers survive intact.
+private func nxPlainText(fromMarkdown raw: String) -> String {
+    var lines: [String] = []
+    var inFence = false
+    for rawLine in raw.components(separatedBy: "\n") {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+            inFence.toggle()
+            continue
+        }
+        lines.append(inFence ? rawLine : nxStripBlockMarkers(rawLine))
+    }
+    var text = lines.joined(separator: "\n")
+    let patterns: [(String, String)] = [
+        ("!\\[([^\\]]*)\\]\\([^)]*\\)", "$1"),
+        ("\\[([^\\]]+)\\]\\([^)]*\\)", "$1"),
+        ("\\*\\*(?=\\S)([\\s\\S]*?\\S)\\*\\*", "$1"),
+        ("__(?=\\S)([\\s\\S]*?\\S)__", "$1"),
+        ("~~(?=\\S)([\\s\\S]*?\\S)~~", "$1"),
+        ("`([^`\\n]+)`", "$1"),
+        ("\\*(?=\\S)([^\\*\\n]*?\\S)\\*", "$1"),
+        ("(?<![A-Za-z0-9_])_(?=\\S)([^_\\n]*?\\S)_(?![A-Za-z0-9_])",
+         "$1"),
+    ]
+    for (pattern, template) in patterns {
+        text = text.replacingOccurrences(
+            of: pattern, with: template, options: .regularExpression)
+    }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Per-line block markers: heading #, blockquote >, horizontal
+/// rules and table separator rows drop out, task/bullet markers
+/// become •, table rows lose their outer pipes.
+private func nxStripBlockMarkers(_ rawLine: String) -> String {
+    var line = rawLine
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    if trimmed.range(of: "^[-*_](\\s*[-*_]){2,}$",
+                     options: .regularExpression) != nil {
+        return ""
+    }
+    if trimmed.hasPrefix("|"),
+       trimmed.range(of: "^[|:\\-\\s]+$",
+                     options: .regularExpression) != nil {
+        return ""
+    }
+    line = line.replacingOccurrences(
+        of: "^\\s{0,3}#{1,6}\\s+", with: "",
+        options: .regularExpression)
+    while line.range(of: "^\\s{0,3}>\\s?",
+                     options: .regularExpression) != nil {
+        line = line.replacingOccurrences(
+            of: "^\\s{0,3}>\\s?", with: "",
+            options: .regularExpression)
+    }
+    line = line.replacingOccurrences(
+        of: "^(\\s*)[-*+]\\s+\\[[ xX]\\]\\s+", with: "$1• ",
+        options: .regularExpression)
+    line = line.replacingOccurrences(
+        of: "^(\\s*)[-*+]\\s+", with: "$1• ",
+        options: .regularExpression)
+    if line.trimmingCharacters(in: .whitespaces).hasPrefix("|") {
+        line = line.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("|") { line.removeFirst() }
+        if line.hasSuffix("|") { line.removeLast() }
+        line = line.replacingOccurrences(of: "|", with: " · ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+    return line
+}
+
 /// Per-message TTS for the long-press 朗读 action. Same audio
 /// session setup as apple-speak (.playback ignores silent switch);
 /// tapping 朗读 on the message already speaking stops it.
-final class MessageSpeaker: ObservableObject {
+final class MessageSpeaker: NSObject, ObservableObject,
+    AVSpeechSynthesizerDelegate {
+    @Published private(set) var isSpeaking = false
     private let synthesizer = AVSpeechSynthesizer()
     private var speakingText: String? = nil
+    private var currentUtterance: AVSpeechUtterance? = nil
+
+    override init() {
+        super.init()
+        synthesizer.delegate = self
+    }
 
     func toggle(_ raw: String) {
         let text = Self.plainForSpeech(raw)
         guard !text.isEmpty else { return }
         if synthesizer.isSpeaking, speakingText == text {
-            synthesizer.stopSpeaking(at: .immediate)
-            speakingText = nil
+            stop()
             return
         }
         synthesizer.stopSpeaking(at: .immediate)
@@ -1022,7 +1875,46 @@ final class MessageSpeaker: ObservableObject {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = AVSpeechSynthesisVoice(language: "zh-CN")
         speakingText = text
+        currentUtterance = utterance
+        isSpeaking = true
         synthesizer.speak(utterance)
+    }
+
+    /// Explicit stop (fix 57): input-bar button, panel row, and
+    /// leaving the chat all land here; the audio session is
+    /// released so other apps un-duck.
+    func stop() {
+        guard isSpeaking || speakingText != nil else { return }
+        synthesizer.stopSpeaking(at: .immediate)
+        finishSpeaking()
+    }
+
+    private func finishSpeaking() {
+        speakingText = nil
+        currentUtterance = nil
+        isSpeaking = false
+        try? AVAudioSession.sharedInstance().setActive(
+            false, options: [.notifyOthersOnDeactivation])
+    }
+
+    func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didFinish utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.currentUtterance === utterance
+            else { return }
+            self.finishSpeaking()
+        }
+    }
+
+    func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didCancel utterance: AVSpeechUtterance) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.currentUtterance === utterance
+            else { return }
+            self.finishSpeaking()
+        }
     }
 
     private static func plainForSpeech(_ raw: String) -> String {
@@ -1034,22 +1926,132 @@ final class MessageSpeaker: ObservableObject {
     }
 }
 
-/// Inline-markdown text with plain-text fallback.
+/// Inline-markdown text; parse failure falls back to
+/// symbol-stripped plain text (never raw ** markers). No
+/// .textSelection (build 26): selectable text swallows the long
+/// press that opens the message action panel — passage picking
+/// lives in the panel's 选取 page.
 struct MarkdownText: View {
     let text: String
+    var useCache = true
     var body: some View {
-        if let attributed = try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+        if let attributed = useCache
+            ? NXMarkdownCache.attributed(for: text)
+            : NXMarkdownCache.parse(text) {
             Text(attributed)
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Text(text)
-                .textSelection(.enabled)
+            Text(useCache ? NXMarkdownCache.plain(for: text)
+                          : nxPlainText(fromMarkdown: text))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+/// Parse-once markdown cache (fix 35): row bodies re-render on
+/// every streaming tick, so re-parsing every message each time
+/// was quadratic. Keyed by the full text; NSCache evicts under
+/// memory pressure.
+enum NXMarkdownCache {
+    private final class Box {
+        let value: AttributedString?
+        init(_ value: AttributedString?) { self.value = value }
+    }
+    private static let attributedCache: NSCache<NSString, Box> = {
+        let cache = NSCache<NSString, Box>()
+        cache.countLimit = 240
+        // Cost is text.count per entry; without a total cap 240
+        // huge messages could pin tens of MB of AttributedString.
+        cache.totalCostLimit = 4_000_000
+        return cache
+    }()
+    private static let plainCache: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 240
+        cache.totalCostLimit = 4_000_000
+        return cache
+    }()
+
+    static func attributed(for text: String) -> AttributedString? {
+        let key = text as NSString
+        if let box = attributedCache.object(forKey: key) {
+            return box.value
+        }
+        let parsed = try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace))
+        attributedCache.setObject(Box(parsed), forKey: key,
+                                  cost: text.count)
+        return parsed
+    }
+
+    static func parse(_ text: String) -> AttributedString? {
+        try? AttributedString(
+            markdown: text,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    }
+
+    static func plain(for text: String) -> String {
+        let key = text as NSString
+        if let cached = plainCache.object(forKey: key) {
+            return cached as String
+        }
+        let plain = nxPlainText(fromMarkdown: text)
+        plainCache.setObject(plain as NSString, forKey: key,
+                             cost: text.count)
+        return plain
+    }
+}
+
+/// Streaming markdown, throttled (fix 35): the full text grows
+/// every token; re-parsing it each tick is O(n^2). The displayed
+/// copy updates at most ~4x/second and always lands on the final
+/// text when streaming stops changing.
+struct StreamingMarkdownText: View {
+    let text: String
+    @State private var displayed = ""
+    @State private var pending = ""
+    @State private var lastUpdate = Date.distantPast
+
+    var body: some View {
+        MarkdownText(text: displayed, useCache: false)
+            .onAppear {
+                displayed = text
+                pending = text
+            }
+            .onChange(of: text) { newText in
+                pending = newText
+                // Text shrank: a new step reset the stream.
+                // Show it at once — the old length guard kept
+                // the previous step's text until the new one
+                // outgrew it.
+                if newText.count < displayed.count {
+                    displayed = newText
+                    lastUpdate = Date()
+                    return
+                }
+                // Longer text parses slower; throttle harder so
+                // a huge reply is not re-parsed 4x/second.
+                let interval = newText.count > 8_000 ? 1.0 : 0.25
+                let now = Date()
+                if now.timeIntervalSince(lastUpdate) >= interval {
+                    lastUpdate = now
+                    displayed = newText
+                } else {
+                    // Trailing edge: render the LATEST pending
+                    // text, not a stale snapshot, even if no
+                    // further token arrives.
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + interval + 0.05) {
+                        if displayed != pending {
+                            displayed = pending
+                            lastUpdate = Date()
+                        }
+                    }
+                }
+            }
     }
 }
 
@@ -1205,7 +2207,7 @@ private struct ToolResultPill: View {
 /// the workspace inbox when the file is still there.
 private struct AttachmentChips: View {
     let refs: [AttachmentRef]
-    @State private var viewerPath: String? = nil
+    @State private var viewerItem: ImagePreviewItem? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1227,28 +2229,24 @@ private struct AttachmentChips: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if ref.kind == "image" { viewerPath = ref.guestPath }
+                    if ref.kind == "image" {
+                        viewerItem = ImagePreviewItem(
+                            path: ref.guestPath)
+                    }
                 }
             }
         }
-        .fullScreenCover(item: viewerBinding) { item in
-            SandboxImageViewer(guestPath: item.path)
+        .fullScreenCover(item: $viewerItem) { item in
+            SandboxImageViewer(item: item)
         }
-    }
-
-    private var viewerBinding: Binding<ImagePreviewItem?> {
-        Binding(get: { viewerPath.map { ImagePreviewItem(path: $0) } },
-                set: { viewerPath = $0?.path })
     }
 
     @ViewBuilder
     private func thumbnail(for ref: AttachmentRef) -> some View {
-        if ref.kind == "image",
-           let host = ISHOffload.hostPath(forGuestPath: ref.guestPath),
-           let image = UIImage(contentsOfFile: host) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
+        if ref.kind == "image" {
+            // Fix 35: bounded ImageIO thumbnail, decoded once and
+            // cached — never a full-file decode inside body.
+            NXFileThumbnail(guestPath: ref.guestPath, maxPixel: 120)
                 .frame(width: 40, height: 40)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else {
@@ -1263,32 +2261,51 @@ private struct AttachmentChips: View {
 
 struct ImagePreviewItem: Identifiable {
     let path: String
-    var id: String { path }
+    /// Fix 36: identity includes the file stamp, so a replaced
+    /// image at the same path re-presents/reloads instead of
+    /// showing the frozen old bitmap. Captured once at tap
+    /// time — a computed id stat'ed the file on every binding
+    /// get (every streaming tick for visible rows).
+    let id: String
+    init(path: String) {
+        self.path = path
+        self.id = path + "|" + nxFileStamp(forGuestPath: path)
+    }
+}
+
+/// "mtime-size" stamp for a guest path, "missing" when absent.
+func nxFileStamp(forGuestPath guestPath: String) -> String {
+    guard let host = ISHOffload.hostPath(forGuestPath: guestPath),
+          let attrs = try? FileManager.default
+              .attributesOfItem(atPath: host) else {
+        return "missing"
+    }
+    let mtime = (attrs[.modificationDate] as? Date)?
+        .timeIntervalSince1970 ?? 0
+    let size = attrs[.size] as? Int ?? 0
+    return "\(mtime)-\(size)"
 }
 
 /// Inline previews for sandbox images (browser screenshots, generated
 /// pictures). Tap opens the fullscreen viewer.
 private struct SandboxImagePreviews: View {
     let paths: [String]
-    @State private var viewerPath: String? = nil
+    @State private var viewerItem: ImagePreviewItem? = nil
 
     var body: some View {
         if !paths.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(paths, id: \.self) { path in
                     SandboxImageThumbnail(guestPath: path)
-                        .onTapGesture { viewerPath = path }
+                        .onTapGesture {
+                            viewerItem = ImagePreviewItem(path: path)
+                        }
                 }
             }
-            .fullScreenCover(item: viewerBinding) { item in
-                SandboxImageViewer(guestPath: item.path)
+            .fullScreenCover(item: $viewerItem) { item in
+                SandboxImageViewer(item: item)
             }
         }
-    }
-
-    private var viewerBinding: Binding<ImagePreviewItem?> {
-        Binding(get: { viewerPath.map { ImagePreviewItem(path: $0) } },
-                set: { viewerPath = $0?.path })
     }
 }
 
@@ -1296,6 +2313,10 @@ private struct SandboxImageThumbnail: View {
     let guestPath: String
     @State private var image: UIImage? = nil
     @State private var missing = false
+
+    /// Recomputed per render (one stat) so a replaced file changes
+    /// the task identity and reloads (fix 36).
+    private var stamp: String { nxFileStamp(forGuestPath: guestPath) }
 
     var body: some View {
         Group {
@@ -1327,41 +2348,234 @@ private struct SandboxImageThumbnail: View {
                     .overlay { ProgressView() }
             }
         }
-        .task(id: guestPath) {
-            guard let host = ISHOffload.hostPath(forGuestPath: guestPath),
-                  FileManager.default.fileExists(atPath: host) else {
-                missing = true
-                return
+        .task(id: guestPath + "|" + stamp) {
+            image = nil
+            missing = false
+            // Fix 36: the file may still be flushing when the
+            // message lands; retry with backoff before declaring
+            // it missing.
+            for attempt in 0..<4 {
+                if Task.isCancelled { return }
+                if let host = ISHOffload.hostPath(
+                    forGuestPath: guestPath),
+                   FileManager.default.fileExists(atPath: host) {
+                    // Decode off the main actor: several visible
+                    // previews decoding serially on main janks
+                    // scrolling and streaming.
+                    let thumb = await Task.detached(
+                        priority: .userInitiated) {
+                        NXThumbnailCache.thumbnail(
+                            atPath: host, maxPixel: 840)
+                    }.value
+                    if Task.isCancelled { return }
+                    if let thumb {
+                        image = thumb
+                        return
+                    }
+                }
+                if attempt < 3 {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(attempt + 1) * 700_000_000)
+                }
             }
-            image = Self.thumbnail(atPath: host, maxPixel: 840)
-            if image == nil { missing = true }
+            if !Task.isCancelled { missing = true }
         }
     }
+}
 
-    /// ImageIO thumbnail: decodes a bounded copy, never the full
-    /// bitmap, so a tall screenshot cannot spike memory in the list.
-    private static func thumbnail(atPath path: String,
-                                  maxPixel: Int) -> UIImage? {
-        let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil)
-        else { return UIImage(contentsOfFile: path) }
-        let options: [CFString: Any] = [
+/// Shared bounded-thumbnail cache (fix 35): ImageIO decodes a
+/// capped copy once per (path, mtime, size, maxPixel); bodies
+/// only ever read the cache.
+enum NXThumbnailCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 160
+        return cache
+    }()
+
+    static func thumbnail(atPath path: String,
+                          maxPixel: Int) -> UIImage? {
+        let attrs = try? FileManager.default
+            .attributesOfItem(atPath: path)
+        let mtime = (attrs?[.modificationDate] as? Date)?
+            .timeIntervalSince1970 ?? 0
+        let size = attrs?[.size] as? Int ?? 0
+        let key = "\(path)|\(mtime)|\(size)|\(maxPixel)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let image = decode(atPath: path, maxPixel: maxPixel)
+        else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    static func thumbnail(fromData data: Data, cacheKey: String,
+                          maxPixel: Int) -> UIImage? {
+        let key = "data|\(cacheKey)|\(data.count)|\(maxPixel)" as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, thumbnailOptions(maxPixel)) else {
+            // No UIImage(data:) fallback: that is an unbounded
+            // full-resolution decode, the exact thing the
+            // thumbnail path exists to avoid.
+            return nil
+        }
+        let image = UIImage(cgImage: cg)
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    private static func thumbnailOptions(
+        _ maxPixel: Int) -> CFDictionary {
+        [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-        ]
+        ] as CFDictionary
+    }
+
+    private static func decode(atPath path: String,
+                               maxPixel: Int) -> UIImage? {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL, nil) else {
+            return nil
+        }
         guard let cg = CGImageSourceCreateThumbnailAtIndex(
-            source, 0, options as CFDictionary) else {
-            return UIImage(contentsOfFile: path)
+            source, 0, thumbnailOptions(maxPixel)) else {
+            return nil
         }
         return UIImage(cgImage: cg)
+    }
+}
+
+/// Small file thumbnail for attachment chips (fix 35).
+private struct NXFileThumbnail: View {
+    let guestPath: String
+    let maxPixel: Int
+    @State private var image: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.secondarySystemGroupedBackground))
+            }
+        }
+        .task(id: guestPath + "|"
+              + nxFileStamp(forGuestPath: guestPath)) {
+            guard let host = ISHOffload.hostPath(
+                forGuestPath: guestPath) else { return }
+            let pixel = maxPixel
+            let thumb = await Task.detached(
+                priority: .userInitiated) {
+                NXThumbnailCache.thumbnail(
+                    atPath: host, maxPixel: pixel)
+            }.value
+            if !Task.isCancelled { image = thumb }
+        }
+    }
+}
+
+/// Staged-attachment thumbnail from inline data (fix 35).
+private struct NXDataThumbnail: View {
+    let data: Data
+    let cacheKey: String
+    @State private var image: UIImage? = nil
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(.secondarySystemGroupedBackground))
+            }
+        }
+        .task(id: cacheKey) {
+            let payload = data
+            let key = cacheKey
+            let thumb = await Task.detached(
+                priority: .userInitiated) {
+                NXThumbnailCache.thumbnail(
+                    fromData: payload, cacheKey: key, maxPixel: 144)
+            }.value
+            if !Task.isCancelled { image = thumb }
+        }
+    }
+}
+
+/// Content height for hug-content scroll panels (fix 34).
+struct NXContentHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat,
+                       nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+/// Preference carrying the chat-bottom sentinel's Y in the scroll
+/// coordinate space (fix 33 pin detection).
+struct ChatBottomKey: PreferenceKey {
+    static var defaultValue: CGFloat = .greatestFiniteMagnitude
+    static func reduce(value: inout CGFloat,
+                       nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// Delete inbox files for `refs` that no session message still
+/// references (fix 52). `alsoReferenced` covers refs held outside
+/// sessions — still-pending chips — which must keep their file
+/// even when no message references it yet. Only
+/// /var/nexus/inbox/ paths are touched.
+func nxRemoveUnreferencedInboxFiles(_ refs: [AttachmentRef],
+                                    sessions: [ChatSession],
+                                    alsoReferenced: [AttachmentRef] = []) {
+    guard !refs.isEmpty else { return }
+    var referenced = Set(alsoReferenced.map { $0.guestPath })
+    for session in sessions {
+        for message in session.messages {
+            for ref in message.attachments {
+                referenced.insert(ref.guestPath)
+            }
+        }
+    }
+    // Containment after symlink resolution, not just the guest
+    // prefix: a crafted/imported ref like
+    // /var/nexus/inbox/../secret passes the prefix check and
+    // hostPath only guarantees "inside workspace", so without
+    // this it would delete arbitrary workspace files.
+    guard let inboxHost = ISHOffload.hostPath(
+        forGuestPath: "/var/nexus/inbox") else { return }
+    let inboxResolved = URL(fileURLWithPath: inboxHost)
+        .standardizedFileURL.resolvingSymlinksInPath().path
+    for ref in refs
+    where ref.guestPath.hasPrefix("/var/nexus/inbox/")
+        && !referenced.contains(ref.guestPath) {
+        guard let host = ISHOffload.hostPath(
+            forGuestPath: ref.guestPath) else { continue }
+        let resolved = URL(fileURLWithPath: host)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        guard resolved.hasPrefix(inboxResolved + "/") else {
+            continue
+        }
+        try? FileManager.default.removeItem(atPath: host)
     }
 }
 
 /// Fullscreen image viewer: pinch/drag/double-tap zoom, share,
 /// save to photo library.
 private struct SandboxImageViewer: View {
-    let guestPath: String
+    let item: ImagePreviewItem
+    private var guestPath: String { item.path }
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage? = nil
     @State private var scale: CGFloat = 1
@@ -1369,6 +2583,8 @@ private struct SandboxImageViewer: View {
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
     @State private var saveNote: String? = nil
+    @State private var saveNoteToken = 0
+    @State private var loadFailed = false
 
     private var hostURL: URL? {
         ISHOffload.hostPath(forGuestPath: guestPath)
@@ -1382,10 +2598,35 @@ private struct SandboxImageViewer: View {
                 .toolbar { viewerToolbar }
                 .toolbarBackground(.visible, for: .navigationBar)
         }
-        .task(id: guestPath) {
-            if let hostURL {
-                image = UIImage(contentsOfFile: hostURL.path)
+        // Fix 36: identity carries the file stamp and a missing /
+        // still-flushing file is retried before giving up. Decode
+        // is ImageIO-bounded so a huge screenshot cannot spike
+        // memory in the viewer.
+        .task(id: item.id) {
+            image = nil
+            loadFailed = false
+            for attempt in 0..<4 {
+                if Task.isCancelled { return }
+                if let hostURL {
+                    // 2400px decode off the main actor.
+                    let path = hostURL.path
+                    let loaded = await Task.detached(
+                        priority: .userInitiated) {
+                        NXThumbnailCache.thumbnail(
+                            atPath: path, maxPixel: 2400)
+                    }.value
+                    if Task.isCancelled { return }
+                    if let loaded {
+                        image = loaded
+                        return
+                    }
+                }
+                if attempt < 3 {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(attempt + 1) * 700_000_000)
+                }
             }
+            if !Task.isCancelled { loadFailed = true }
         }
     }
 
@@ -1394,8 +2635,10 @@ private struct SandboxImageViewer: View {
             Color.black.ignoresSafeArea()
             if let image {
                 zoomableImage(image)
-            } else {
+            } else if loadFailed {
                 missingImageView
+            } else {
+                ProgressView().tint(.white)
             }
             if let saveNote {
                 saveNoteView(saveNote)
@@ -1404,14 +2647,45 @@ private struct SandboxImageViewer: View {
     }
 
     private func zoomableImage(_ image: UIImage) -> some View {
-        Image(uiImage: image)
-            .resizable()
-            .scaledToFit()
-            .scaleEffect(scale)
-            .offset(offset)
-            .gesture(magnification)
-            .simultaneousGesture(drag)
-            .onTapGesture(count: 2) { toggleZoom() }
+        GeometryReader { geo in
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: geo.size.width, height: geo.size.height)
+                .scaleEffect(scale)
+                .offset(offset)
+                .gesture(magnification(container: geo.size,
+                                       image: image))
+                .simultaneousGesture(drag(container: geo.size,
+                                          image: image))
+                .onTapGesture(count: 2) { toggleZoom() }
+        }
+    }
+
+    /// Largest legal pan offset (fix 60): the scaled, aspect-fit
+    /// image may not be dragged past its own edges.
+    private func maxOffset(container: CGSize,
+                           image: UIImage) -> CGSize {
+        guard image.size.width > 0, image.size.height > 0 else {
+            return .zero
+        }
+        let fit = min(container.width / image.size.width,
+                      container.height / image.size.height)
+        let fitted = CGSize(width: image.size.width * fit,
+                            height: image.size.height * fit)
+        return CGSize(
+            width: max(0, (fitted.width * scale - container.width) / 2),
+            height: max(0, (fitted.height * scale
+                            - container.height) / 2))
+    }
+
+    private func clamped(_ value: CGSize, container: CGSize,
+                         image: UIImage) -> CGSize {
+        let limit = maxOffset(container: container, image: image)
+        return CGSize(
+            width: min(limit.width, max(-limit.width, value.width)),
+            height: min(limit.height,
+                        max(-limit.height, value.height)))
     }
 
     private var missingImageView: some View {
@@ -1461,7 +2735,7 @@ private struct SandboxImageViewer: View {
 
     private var viewerActions: some View {
         HStack(spacing: 18) {
-            if let hostURL {
+            if let hostURL, !loadFailed {
                 ShareLink(item: hostURL) {
                     Image(systemName: "square.and.arrow.up")
                 }
@@ -1477,24 +2751,38 @@ private struct SandboxImageViewer: View {
         }
     }
 
-    private var magnification: some Gesture {
+    private func magnification(container: CGSize,
+                               image: UIImage) -> some Gesture {
         MagnificationGesture()
             .onChanged { value in
                 scale = min(6, max(1, lastScale * value))
+                offset = clamped(offset, container: container,
+                                 image: image)
             }
             .onEnded { _ in
                 lastScale = scale
-                if scale <= 1 { resetTransform() }
+                if scale <= 1 {
+                    resetTransform()
+                } else {
+                    offset = clamped(offset, container: container,
+                                     image: image)
+                    lastOffset = offset
+                }
             }
     }
 
-    private var drag: some Gesture {
+    private func drag(container: CGSize,
+                      image: UIImage) -> some Gesture {
         DragGesture()
             .onChanged { value in
                 guard scale > 1 else { return }
-                offset = CGSize(
-                    width: lastOffset.width + value.translation.width,
-                    height: lastOffset.height + value.translation.height)
+                offset = clamped(
+                    CGSize(
+                        width: lastOffset.width
+                            + value.translation.width,
+                        height: lastOffset.height
+                            + value.translation.height),
+                    container: container, image: image)
             }
             .onEnded { _ in lastOffset = offset }
     }
@@ -1517,12 +2805,27 @@ private struct SandboxImageViewer: View {
         lastOffset = .zero
     }
 
+    /// Show the save result briefly, then fade it out (fix 60);
+    /// the token keeps an older timer from clearing a newer note.
+    private func showSaveNote(_ note: String) {
+        saveNote = note
+        saveNoteToken += 1
+        let token = saveNoteToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if saveNoteToken == token {
+                withAnimation(.easeOut(duration: 0.25)) {
+                    saveNote = nil
+                }
+            }
+        }
+    }
+
     private func saveToLibrary() {
         guard let hostURL else { return }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    saveNote = "没有相册权限，可用分享保存"
+                    showSaveNote("没有相册权限，可用分享保存")
                 }
                 return
             }
@@ -1531,7 +2834,8 @@ private struct SandboxImageViewer: View {
                     .creationRequestForAssetFromImage(atFileURL: hostURL)
             } completionHandler: { success, _ in
                 DispatchQueue.main.async {
-                    saveNote = success ? "已存到相册" : "保存失败，可用分享保存"
+                    showSaveNote(success ? "已存到相册"
+                                         : "保存失败，可用分享保存")
                 }
             }
         }

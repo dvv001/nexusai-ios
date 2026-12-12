@@ -16,11 +16,26 @@ enum NXRoute: Hashable {
 
 struct RootView: View {
     @ObservedObject private var store = AppStore.shared
-    @ObservedObject private var engine = AgentEngine.shared
+    // Deliberately NOT @ObservedObject on the engine: body never
+    // reads it, and observing would re-render the whole
+    // NavigationStack on every streaming publish (~12/s).
+    // Drain code reads AgentEngine.shared directly.
     @State private var path: [NXRoute] = []
-    @State private var confirmTitle: String = ""
-    @State private var confirmBody: String = ""
-    @State private var showConfirm: Bool = false
+    @State private var didAppearOnce = false
+    /// External prompts waiting for the engine (build 26 fix 12).
+    /// AgentEngine.run silently returns while busy, so prompts are
+    /// queued here and drained one at a time; a batch arriving
+    /// while a turn runs is never dropped.
+    @State private var promptQueue: [String] = []
+    @State private var drainingPrompts = false
+    /// External-confirmation requests waiting to be shown (fix 32):
+    /// a second request no longer overwrites the alert on screen.
+    /// Verified round 2: ISHInbox queues its pending actions FIFO,
+    /// presents only the head, and confirmPendingExternal pops the
+    /// head then re-presents the next — this queue only absorbs
+    /// the alert-dismissal transition between the two.
+    @State private var confirmQueue: [(title: String, body: String)] = []
+    @State private var currentConfirm: (title: String, body: String)? = nil
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -38,42 +53,133 @@ struct RootView: View {
                     }
                 }
         }
-        .environmentObject(engine)
+        .environmentObject(AgentEngine.shared)
         .preferredColorScheme(colorScheme)
         .onAppear {
             // External prompts (share/scheduler/intents) run natively.
             ISHInbox.shared.onNativePrompt = { text in
+                // Hop through a @MainActor Task instead of touching
+                // @State directly inside the @MainActor closure
+                // assigned here (capture/isolation compile risk).
+                Task { @MainActor in
+                    promptQueue.append(text)
+                    drainPromptQueue()
+                }
+            }
+            ISHInbox.shared.flush()
+            // Cold launch via nexusai:// URL: the confirmation
+            // notification can fire before onReceive subscribes,
+            // and ISHInbox never re-posts its queue head — the
+            // request would sit unanswered forever. Recover the
+            // pending head once, on first appear only (a later
+            // re-appear must not duplicate a live alert).
+            if !didAppearOnce {
+                didAppearOnce = true
+                let title = ISHInbox.shared.pendingExternalTitle
+                if !title.isEmpty, currentConfirm == nil,
+                   confirmQueue.isEmpty {
+                    confirmQueue.append((
+                        title: title,
+                        body: ISHInbox.shared.pendingExternalBody))
+                    presentNextConfirm()
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: Notification.Name("ISHInboxConfirmExternal"))) { note in
+            confirmQueue.append((
+                title: note.userInfo?["title"] as? String ?? "外部请求",
+                body: note.userInfo?["body"] as? String ?? ""))
+            presentNextConfirm()
+        }
+        .alert(currentConfirm?.title ?? "外部请求",
+               isPresented: confirmBinding) {
+            Button("取消", role: .cancel) { answerConfirm(false) }
+            Button("执行") { answerConfirm(true) }
+        } message: {
+            Text(currentConfirm?.body ?? "")
+        }
+    }
+
+    // MARK: - External prompt queue (fix 12)
+
+    /// Drain queued prompts serially. Navigation APPENDS the new
+    /// chat instead of replacing `path`, so an in-progress draft /
+    /// modal in the current chat stays alive underneath and the
+    /// user can navigate back to it untouched.
+    private func drainPromptQueue() {
+        guard !drainingPrompts else { return }
+        drainingPrompts = true
+        Task { @MainActor in
+            while !promptQueue.isEmpty {
+                // Wait out any running turn instead of letting
+                // run() drop the prompt on its busy guard.
+                while AgentEngine.shared.isRunning {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+                let text = promptQueue.removeFirst()
+                let flatTitle = text
+                    .components(separatedBy: .whitespacesAndNewlines)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
                 let session = ChatSession(
                     id: UUID().uuidString,
-                    title: String(text.prefix(24)),
+                    title: String(flatTitle.prefix(24)),
                     createdAt: ChatSession.nowMs(),
                     updatedAt: ChatSession.nowMs(),
                     messages: [])
                 AppStore.shared.upsertSession(session)
-                path = [.chat(session.id)]
-                Task {
-                    await AgentEngine.shared.run(
-                        sessionId: session.id, userText: text,
-                        attachments: [], images: [])
+                let route = NXRoute.chat(session.id)
+                if path.last != route {
+                    path.append(route)
+                }
+                // run() returns false when its busy guard rejects
+                // the prompt (race with a manual send between the
+                // poll above and here). Trust the return value,
+                // not "session still empty": an accepted turn
+                // whose session the user deleted mid-run also
+                // looks empty, and must NOT be requeued/resurrected.
+                let accepted = await AgentEngine.shared.run(
+                    sessionId: session.id, userText: text,
+                    attachments: [], images: [])
+                if !accepted {
+                    promptQueue.insert(text, at: 0)
+                    AppStore.shared.deleteSession(id: session.id)
+                    path.removeAll { $0 == route }
+                    try? await Task.sleep(nanoseconds: 600_000_000)
                 }
             }
-            ISHInbox.shared.flush()
+            drainingPrompts = false
         }
-        .onReceive(NotificationCenter.default.publisher(
-            for: Notification.Name("ISHInboxConfirmExternal"))) { note in
-            confirmTitle = note.userInfo?["title"] as? String ?? "外部请求"
-            confirmBody = note.userInfo?["body"] as? String ?? ""
-            showConfirm = true
-        }
-        .alert(confirmTitle, isPresented: $showConfirm) {
-            Button("取消", role: .cancel) {
-                ISHInbox.shared.confirmPendingExternal(false)
-            }
-            Button("执行") {
-                ISHInbox.shared.confirmPendingExternal(true)
-            }
-        } message: {
-            Text(confirmBody)
+    }
+
+    // MARK: - External confirmation queue (fix 32)
+
+    private var confirmBinding: Binding<Bool> {
+        Binding(get: { currentConfirm != nil },
+                set: { presented in
+                    // Button actions clear currentConfirm first, so
+                    // a dismissal arriving while it is still set
+                    // means the alert went away unanswered: count
+                    // it as cancel, or ISHInbox's head stays stuck.
+                    if !presented, currentConfirm != nil {
+                        answerConfirm(false)
+                    }
+                })
+    }
+
+    private func presentNextConfirm() {
+        guard currentConfirm == nil, !confirmQueue.isEmpty else { return }
+        currentConfirm = confirmQueue.removeFirst()
+    }
+
+    private func answerConfirm(_ approved: Bool) {
+        ISHInbox.shared.confirmPendingExternal(approved)
+        currentConfirm = nil
+        // Let the alert finish dismissing before presenting the
+        // next queued request, or SwiftUI drops the second alert.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            presentNextConfirm()
         }
     }
 
