@@ -1,308 +1,504 @@
-// TerminalView.swift — NexusAI native (build 24, module C)
-// Native line terminal over ISHSandbox batch exec (no PTY in the bridge).
-// Output flows top-down from a prompt at the top; cwd is tracked by
-// wrapping each command and parsing a marker line; env vars from
-// AppStore are injected; history with up/down; paste/copy/clear toolbar.
+// TerminalView.swift — NexusAI native (build 25, PTY)
+// Interactive terminal: guest login shell on a real PTY (see
+// ISHKernelBridge terminal API + PTYTerminal.swift emulator).
+// Keystrokes go straight to the PTY line discipline, so vim/top/less,
+// Ctrl-C/Z, tab completion and job control all work. The session is
+// owned by TerminalSession and survives leaving this page.
 
 import SwiftUI
 import UIKit
 
-struct TermLine: Identifiable {
-    let id = UUID()
-    var text: String
-    var kind: Kind
-    enum Kind { case command, output, error, note }
-}
-
-@MainActor
-final class TerminalModel: ObservableObject {
-    @Published var lines: [TermLine] = []
-    @Published var cwd: String = "/var/nexus"
-    @Published var isRunning = false
-
-    private(set) var history: [String] = []
-    private var historyIndex: Int? = nil
-
-    init() {
-        lines = [
-            TermLine(text: "NexusAI 终端 — Alpine 沙盒（行式，无 PTY）", kind: .note),
-            TermLine(text: "整条命令执行后返回输出；vim/top 等全屏程序不可用。首次执行需启动沙盒，会慢一些。", kind: .note),
-            TermLine(text: "工作目录 /var/nexus 与沙盒空间共享。", kind: .note),
-        ]
-    }
-
-    var prompt: String { "\(cwd) $" }
-
-    func clear() {
-        lines = []
-    }
-
-    func allText() -> String {
-        lines.map { $0.text }.joined(separator: "\n")
-    }
-
-    /// History navigation: direction -1 = older, +1 = newer.
-    func historyStep(_ direction: Int, current: String) -> String? {
-        guard !history.isEmpty else { return nil }
-        if direction < 0 {
-            let next = (historyIndex ?? history.count) - 1
-            guard next >= 0 else { return nil }
-            historyIndex = next
-            return history[next]
-        } else {
-            guard let index = historyIndex else { return nil }
-            let next = index + 1
-            if next >= history.count {
-                historyIndex = nil
-                return ""
-            }
-            historyIndex = next
-            return history[next]
-        }
-    }
-
-    func run(_ rawCommand: String) {
-        let command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !command.isEmpty, !isRunning else { return }
-        history.append(command)
-        historyIndex = nil
-        lines.append(TermLine(text: "\(prompt) \(command)", kind: .command))
-
-        if command == "clear" {
-            clear()
-            return
-        }
-        if command == "exit" || command == "logout" {
-            lines.append(TermLine(text: "行式终端没有会话可退出，返回上一页即可。", kind: .note))
-            return
-        }
-
-        isRunning = true
-        let wrapped = Self.wrap(command: command, cwd: cwd,
-                                envPrefix: AppStore.shared.envPrefix())
-        ISHSandbox.shared.exec(command: wrapped, timeout: 120) { [weak self] result in
-            // Completion arrives on the sandbox queue; hop to main actor.
-            Task { @MainActor in
-                guard let self = self else { return }
-                self.isRunning = false
-                switch result {
-                case .success(let shell):
-                    self.absorb(shell)
-                case .failure(let error):
-                    self.lines.append(TermLine(
-                        text: error.localizedDescription, kind: .error))
-                }
-            }
-        }
-    }
-
-    private func absorb(_ shell: ShellResult) {
-        var stdout = shell.stdout
-        // Parse and strip the trailing cwd/exit marker line.
-        var exitCode = shell.exitCode
-        let marker = "__NX_CWD__:"
-        if let range = stdout.range(of: marker, options: .backwards) {
-            let tail = String(stdout[range.upperBound...])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let parts = tail.split(separator: ":", maxSplits: 1)
-            if parts.count == 2 {
-                let newCwd = String(parts[0])
-                if newCwd.hasPrefix("/") { cwd = newCwd }
-                if let code = Int(parts[1]) { exitCode = code }
-            }
-            stdout = String(stdout[stdout.startIndex..<range.lowerBound])
-        }
-        appendLines(stdout, kind: .output)
-        appendLines(shell.stderr, kind: .error)
-        if shell.timedOut {
-            lines.append(TermLine(text: "[超时，已终止 · \(shell.durationMs)ms]",
-                                  kind: .error))
-        } else if exitCode != 0 {
-            lines.append(TermLine(text: "[退出码 \(exitCode) · \(shell.durationMs)ms]",
-                                  kind: .note))
-        }
-        if shell.truncated {
-            lines.append(TermLine(text: "[输出过长，已截断]", kind: .note))
-        }
-    }
-
-    private func appendLines(_ text: String, kind: TermLine.Kind) {
-        var body = text
-        while body.hasSuffix("\n") { body.removeLast() }
-        guard !body.isEmpty else { return }
-        for line in body.components(separatedBy: "\n") {
-            lines.append(TermLine(text: line, kind: kind))
-        }
-        // Keep the buffer bounded on a 4 GB phone.
-        if lines.count > 2000 {
-            lines.removeFirst(lines.count - 2000)
-        }
-    }
-
-    /// env exports + cd into tracked cwd + command + marker echo.
-    /// The marker reports $PWD after the command (so `cd` sticks) and
-    /// the command's exit code.
-    private static func wrap(command: String, cwd: String,
-                             envPrefix: String) -> String {
-        return envPrefix
-            + "cd \(shellQuote(cwd)) 2>/dev/null; "
-            + "{ \(command); }; __nx_ec=$?; "
-            + "echo \"__NX_CWD__:$PWD:$__nx_ec\""
-    }
-
-    private static func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-}
-
 struct TerminalView: View {
-    @StateObject private var model = TerminalModel()
-    @State private var input = ""
-    @FocusState private var inputFocused: Bool
+    @ObservedObject private var session = TerminalSession.shared
+    @ObservedObject private var emulator = TerminalSession.shared.emulator
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var scrollOffset = 0        // lines above the live screen
+    @State private var lastScrollbackCount = 0
+    @State private var dragAccumulator: CGFloat = 0
+    @State private var lastDragHeight: CGFloat = 0
+    @State private var ctrlArmed = false
+    @State private var focusToken = 0          // bump to (re)focus input
+    @State private var resignToken = 0
+    @State private var resizeWork: DispatchWorkItem?
+
+    private let fontSize: CGFloat = 13
 
     var body: some View {
         VStack(spacing: 0) {
-            outputView
-            Divider()
-            toolbarRow
-            inputRow
+            terminalCanvas
+            keyBar
         }
-        .background(Color(.systemBackground).ignoresSafeArea())
+        .background(backgroundColor.ignoresSafeArea())
         .navigationTitle("终端")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
-                    model.clear()
-                } label: {
-                    Image(systemName: "trash")
-                }
-                .accessibilityLabel("清屏")
+                    UIPasteboard.general.string = emulator.plainText()
+                } label: { Image(systemName: "doc.on.doc") }
+                    .accessibilityLabel("复制全部输出")
+                Button {
+                    scrollOffset = 0
+                    session.restart()
+                } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("重启会话")
+                Button {
+                    resignToken += 1
+                } label: { Image(systemName: "keyboard.chevron.compact.down") }
+                    .accessibilityLabel("收起键盘")
             }
         }
-        .onAppear { inputFocused = true }
-    }
-
-    private var outputView: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(model.lines) { line in
-                        Text(line.text.isEmpty ? " " : line.text)
-                            .font(.system(.footnote, design: .monospaced))
-                            .foregroundColor(color(for: line.kind))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if model.isRunning {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("执行中…")
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    Color.clear.frame(height: 1).id("term-bottom")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+        .onAppear {
+            session.startIfNeeded()
+            focusToken += 1
+        }
+        .onChange(of: emulator.version) { _ in
+            // Keep the scrolled-up view anchored while new output
+            // pushes lines into scrollback.
+            let count = emulator.scrollback.count
+            if scrollOffset > 0 {
+                scrollOffset = min(
+                    scrollOffset + max(0, count - lastScrollbackCount),
+                    count)
             }
-            .onChange(of: model.lines.count) { _ in
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("term-bottom", anchor: .bottom)
-                }
-            }
-            .onTapGesture { inputFocused = true }
+            lastScrollbackCount = count
         }
     }
 
-    private func color(for kind: TermLine.Kind) -> Color {
-        switch kind {
-        case .command: return .primary
-        case .output: return .primary
-        case .error: return .red
-        case .note: return .secondary
+    // MARK: - Canvas
+
+    private var backgroundColor: Color {
+        colorScheme == .dark ? .black : .white
+    }
+    private var foregroundColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.90, green: 0.90, blue: 0.90)
+            : Color(red: 0.10, green: 0.10, blue: 0.10)
+    }
+
+    private var cellSize: CGSize {
+        let font = UIFont.monospacedSystemFont(ofSize: fontSize,
+                                               weight: .regular)
+        let width = ("M" as NSString).size(withAttributes: [.font: font]).width
+        return CGSize(width: ceil(width), height: ceil(font.lineHeight))
+    }
+
+    private var terminalCanvas: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .topLeading) {
+                Canvas { context, size in
+                    draw(context: context, size: size)
+                }
+                // Invisible key-input catcher.
+                TerminalInputView(
+                    focusToken: focusToken,
+                    resignToken: resignToken,
+                    onInsert: handleInsert,
+                    onDelete: { session.send(Data([0x7F])) },
+                    onKeyCommand: handleKeyCommand)
+                    .frame(width: 1, height: 1)
+                    .opacity(0.01)
+                if case .starting = session.state {
+                    statusOverlay("正在启动沙盒终端…")
+                } else if case .failed(let message) = session.state {
+                    statusOverlay(message)
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { focusToken += 1 }
+            .gesture(scrollGesture)
+            .onAppear { scheduleResize(size: geo.size) }
+            .onChange(of: geo.size) { scheduleResize(size: $0) }
         }
     }
 
-    private var toolbarRow: some View {
-        HStack(spacing: 18) {
-            toolbarButton(icon: "doc.on.clipboard", label: "粘贴") {
-                if let text = UIPasteboard.general.string {
-                    input += text.replacingOccurrences(of: "\n", with: " ")
-                }
-                inputFocused = true
-            }
-            toolbarButton(icon: "doc.on.doc", label: "复制输出") {
-                UIPasteboard.general.string = model.allText()
-            }
-            Spacer()
-            toolbarButton(icon: "chevron.up", label: "上一条") {
-                if let text = model.historyStep(-1, current: input) {
-                    input = text
-                }
-            }
-            toolbarButton(icon: "chevron.down", label: "下一条") {
-                if let text = model.historyStep(1, current: input) {
-                    input = text
-                }
-            }
-            toolbarButton(icon: "eraser", label: "清屏") {
-                model.clear()
+    private func statusOverlay(_ text: String) -> some View {
+        VStack(spacing: 10) {
+            if case .starting = session.state { ProgressView() }
+            Text(text)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            if case .failed = session.state {
+                Button("重试") { session.startIfNeeded() }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(backgroundColor.opacity(0.85))
+    }
+
+    private var scrollGesture: some Gesture {
+        DragGesture(minimumDistance: 8)
+            .onChanged { value in
+                guard !emulator.isAltScreen else { return }
+                dragAccumulator += value.translation.height - lastDragHeight
+                lastDragHeight = value.translation.height
+                let lineHeight = cellSize.height
+                let lines = Int(dragAccumulator / lineHeight)
+                if lines != 0 {
+                    // Drag down = look at older output.
+                    scrollOffset = min(
+                        max(0, scrollOffset + lines),
+                        emulator.scrollback.count)
+                    dragAccumulator -= CGFloat(lines) * lineHeight
+                }
+            }
+            .onEnded { _ in
+                dragAccumulator = 0
+                lastDragHeight = 0
+            }
+    }
+
+    private func scheduleResize(size: CGSize) {
+        let cell = cellSize
+        let cols = max(10, Int(size.width / cell.width))
+        let rows = max(4, Int(size.height / cell.height))
+        resizeWork?.cancel()
+        let work = DispatchWorkItem { session.resize(cols: cols, rows: rows) }
+        resizeWork = work
+        // Debounce: keyboard animation resizes repeatedly; each real
+        // resize sends SIGWINCH to the guest foreground group.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    // MARK: - Drawing
+
+    private func draw(context: GraphicsContext, size: CGSize) {
+        let cell = cellSize
+        let total = emulator.totalLines
+        let end = total - scrollOffset          // exclusive
+        let start = max(0, end - emulator.rows)
+        context.fill(Path(CGRect(origin: .zero, size: size)),
+                     with: .color(backgroundColor))
+        for index in start..<end {
+            guard let cells = emulator.line(at: index) else { continue }
+            let y = CGFloat(index - start) * cell.height
+            drawRow(cells, y: y, cell: cell, context: context)
+        }
+        // Cursor (live screen only).
+        if scrollOffset == 0, emulator.cursorVisible {
+            let x = CGFloat(emulator.cursorCol) * cell.width
+            let y = CGFloat(emulator.cursorRow) * cell.height
+            let rect = CGRect(x: x, y: y, width: cell.width,
+                              height: cell.height)
+            context.fill(Path(rect),
+                         with: .color(foregroundColor.opacity(0.85)))
+            if let cells = emulator.line(at: total - emulator.rows
+                                         + emulator.cursorRow),
+               emulator.cursorCol < cells.count {
+                let glyph = cells[emulator.cursorCol].glyph
+                if glyph != " ", !glyph.isEmpty {
+                    let text = Text(glyph)
+                        .font(.system(size: fontSize, design: .monospaced))
+                        .foregroundColor(backgroundColor)
+                    context.draw(text, at: CGPoint(x: x, y: y),
+                                 anchor: .topLeading)
+                }
+            }
+        }
+    }
+
+    private func drawRow(_ cells: [TermCell], y: CGFloat, cell: CGSize,
+                         context: GraphicsContext) {
+        var col = 0
+        while col < cells.count {
+            let first = cells[col]
+            if first.width == 0 { col += 1; continue }
+            // Background run (any width).
+            let bg = resolvedBackground(first.attrs)
+            if bg != backgroundColor {
+                var endCol = col + first.width
+                while endCol < cells.count,
+                      resolvedBackground(cells[endCol].attrs) == bg {
+                    endCol += max(cells[endCol].width, 1)
+                }
+                let rect = CGRect(x: CGFloat(col) * cell.width, y: y,
+                                  width: CGFloat(endCol - col) * cell.width,
+                                  height: cell.height)
+                context.fill(Path(rect), with: .color(bg))
+            }
+            if first.width == 2 {
+                drawText(first.glyph, attrs: first.attrs,
+                         x: CGFloat(col) * cell.width, y: y,
+                         context: context)
+                col += 2
+                continue
+            }
+            // Text run of same-attrs width-1 cells.
+            var text = ""
+            var endCol = col
+            while endCol < cells.count, cells[endCol].width == 1,
+                  cells[endCol].attrs == first.attrs {
+                text += cells[endCol].glyph
+                endCol += 1
+            }
+            let trimmed = text.replacingOccurrences(
+                of: " +$", with: "", options: .regularExpression)
+            if !trimmed.isEmpty {
+                drawText(trimmed, attrs: first.attrs,
+                         x: CGFloat(col) * cell.width, y: y,
+                         context: context)
+                if first.attrs.underline {
+                    let rect = CGRect(
+                        x: CGFloat(col) * cell.width,
+                        y: y + cell.height - 2,
+                        width: CGFloat(trimmed.count) * cell.width,
+                        height: 1)
+                    context.fill(Path(rect),
+                                 with: .color(resolvedForeground(first.attrs)))
+                }
+            }
+            col = endCol
+        }
+    }
+
+    private func drawText(_ string: String, attrs: TermAttrs,
+                          x: CGFloat, y: CGFloat,
+                          context: GraphicsContext) {
+        var font = Font.system(size: fontSize,
+                               weight: attrs.bold ? .bold : .regular,
+                               design: .monospaced)
+        if attrs.italic { font = font.italic() }
+        var color = resolvedForeground(attrs)
+        if attrs.dim { color = color.opacity(0.55) }
+        let text = Text(string).font(font).foregroundColor(color)
+        context.draw(text, at: CGPoint(x: x, y: y), anchor: .topLeading)
+    }
+
+    private func resolvedForeground(_ attrs: TermAttrs) -> Color {
+        if attrs.inverse { return color(attrs.bg, isBackground: true) }
+        return color(attrs.fg, isBackground: false)
+    }
+
+    private func resolvedBackground(_ attrs: TermAttrs) -> Color {
+        if attrs.inverse { return color(attrs.fg, isBackground: false) }
+        return color(attrs.bg, isBackground: true)
+    }
+
+    private func color(_ termColor: TermColor, isBackground: Bool) -> Color {
+        switch termColor {
+        case .default:
+            return isBackground ? backgroundColor : foregroundColor
+        case .rgb(let r, let g, let b):
+            return Color(red: Double(r) / 255, green: Double(g) / 255,
+                         blue: Double(b) / 255)
+        case .ansi(let index):
+            return Self.paletteColor(index)
+        }
+    }
+
+    /// xterm 256-color palette.
+    static func paletteColor(_ index: Int) -> Color {
+        let base: [(Double, Double, Double)] = [
+            (0, 0, 0), (0.80, 0, 0), (0, 0.80, 0), (0.80, 0.50, 0),
+            (0, 0, 0.93), (0.80, 0, 0.80), (0, 0.80, 0.80), (0.75, 0.75, 0.75),
+            (0.50, 0.50, 0.50), (1, 0.33, 0.33), (0.33, 1, 0.33),
+            (1, 1, 0.33), (0.33, 0.33, 1), (1, 0.33, 1),
+            (0.33, 1, 1), (1, 1, 1),
+        ]
+        if index < 16 {
+            let c = base[max(0, index)]
+            return Color(red: c.0, green: c.1, blue: c.2)
+        }
+        if index < 232 {
+            let n = index - 16
+            func component(_ v: Int) -> Double {
+                v == 0 ? 0 : Double(55 + v * 40) / 255
+            }
+            return Color(red: component(n / 36),
+                         green: component((n / 6) % 6),
+                         blue: component(n % 6))
+        }
+        let gray = Double(8 + (index - 232) * 10) / 255
+        return Color(red: gray, green: gray, blue: gray)
+    }
+
+    // MARK: - Input
+
+    private func handleInsert(_ text: String) {
+        scrollOffset = 0
+        if ctrlArmed, text.count == 1, let scalar = text.unicodeScalars.first {
+            ctrlArmed = false
+            let v = scalar.value
+            if (0x40...0x5F).contains(v) || (0x61...0x7A).contains(v) {
+                session.send(Data([UInt8(v & 0x1F)]))
+                return
+            }
+        }
+        if text.count > 1 {
+            // Paste.
+            let normalized = text.replacingOccurrences(of: "\r\n", with: "\r")
+                .replacingOccurrences(of: "\n", with: "\r")
+            if emulator.bracketedPaste {
+                session.send(text: "\u{1B}[200~" + normalized + "\u{1B}[201~")
+            } else {
+                session.send(text: normalized)
+            }
+            return
+        }
+        if text == "\n" {
+            session.send(Data([0x0D]))   // Return sends CR; ICRNL maps it
+        } else {
+            session.send(text: text)
+        }
+    }
+
+    private func handleKeyCommand(_ command: TerminalKeyCommand) {
+        scrollOffset = 0
+        switch command {
+        case .up: sendArrow("A")
+        case .down: sendArrow("B")
+        case .right: sendArrow("C")
+        case .left: sendArrow("D")
+        case .escape: session.send(Data([0x1B]))
+        case .tab: session.send(Data([0x09]))
+        }
+    }
+
+    private func sendArrow(_ letter: String) {
+        if emulator.applicationCursorKeys {
+            session.send(text: "\u{1B}O" + letter)
+        } else {
+            session.send(text: "\u{1B}[" + letter)
+        }
+    }
+
+    // MARK: - Key bar
+
+    private var keyBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                keyButton("esc") { session.send(Data([0x1B])) }
+                keyButton("tab") { session.send(Data([0x09])) }
+                keyButton("ctrl", armed: ctrlArmed) { ctrlArmed.toggle() }
+                keyButton("^C") { session.send(Data([0x03])) }
+                keyButton("^D") { session.send(Data([0x04])) }
+                keyButton("^Z") { session.send(Data([0x1A])) }
+                keyButton("|") { session.send(text: "|") }
+                keyButton("/") { session.send(text: "/") }
+                keyButton("-") { session.send(text: "-") }
+                keyButton("~") { session.send(text: "~") }
+                keyButton("←") { sendArrow("D") }
+                keyButton("↑") { sendArrow("A") }
+                keyButton("↓") { sendArrow("B") }
+                keyButton("→") { sendArrow("C") }
+                keyButton("Home") { session.send(text: "\u{1B}[H") }
+                keyButton("End") { session.send(text: "\u{1B}[F") }
+                keyButton("PgUp") { session.send(text: "\u{1B}[5~") }
+                keyButton("PgDn") { session.send(text: "\u{1B}[6~") }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
         .background(Color(.secondarySystemGroupedBackground))
     }
 
-    private func toolbarButton(icon: String, label: String,
-                               action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 17))
-                .foregroundColor(.primary)
-                .frame(width: 36, height: 30)
-                .contentShape(Rectangle())
+    private func keyButton(_ label: String, armed: Bool = false,
+                           action: @escaping () -> Void) -> some View {
+        Button {
+            scrollOffset = 0
+            action()
+            focusToken += 1
+        } label: {
+            Text(label)
+                .font(.system(size: 14, design: .monospaced))
+                .foregroundColor(armed ? .white : .primary)
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(armed ? Color.accentColor
+                                  : Color(.tertiarySystemGroupedBackground))
+                .cornerRadius(7)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+    }
+}
+
+enum TerminalKeyCommand {
+    case up, down, left, right, escape, tab
+}
+
+/// Invisible UIKeyInput catcher: software keyboard text, delete, and
+/// hardware-keyboard arrows/esc/tab go straight to the PTY.
+struct TerminalInputView: UIViewRepresentable {
+    var focusToken: Int
+    var resignToken: Int
+    var onInsert: (String) -> Void
+    var onDelete: () -> Void
+    var onKeyCommand: (TerminalKeyCommand) -> Void
+
+    func makeUIView(context: Context) -> KeyCatcherView {
+        let view = KeyCatcherView()
+        view.backgroundColor = .clear
+        return view
     }
 
-    private var inputRow: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Text(model.prompt)
-                .font(.system(.footnote, design: .monospaced))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-            TextField("", text: $input)
-                .font(.system(.footnote, design: .monospaced))
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .focused($inputFocused)
-                .submitLabel(.send)
-                .onSubmit { submit() }
-            Button {
-                submit()
-            } label: {
-                Image(systemName: "return")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(model.isRunning ? Color(.tertiaryLabel)
-                                                     : .accentColor)
-                    .frame(width: 36, height: 30)
-            }
-            .buttonStyle(.plain)
-            .disabled(model.isRunning)
-            .accessibilityLabel("执行")
+    func updateUIView(_ view: KeyCatcherView, context: Context) {
+        view.onInsert = onInsert
+        view.onDelete = onDelete
+        view.onKeyCommand = onKeyCommand
+        if context.coordinator.focusToken != focusToken {
+            context.coordinator.focusToken = focusToken
+            DispatchQueue.main.async { view.becomeFirstResponder() }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(.bar)
+        if context.coordinator.resignToken != resignToken {
+            context.coordinator.resignToken = resignToken
+            DispatchQueue.main.async { view.resignFirstResponder() }
+        }
     }
 
-    private func submit() {
-        let command = input
-        input = ""
-        model.run(command)
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        var focusToken = -1
+        var resignToken = -1
+    }
+
+    final class KeyCatcherView: UIView, UIKeyInput {
+        var onInsert: ((String) -> Void)?
+        var onDelete: (() -> Void)?
+        var onKeyCommand: ((TerminalKeyCommand) -> Void)?
+
+        override var canBecomeFirstResponder: Bool { true }
+
+        // UITextInputTraits: raw terminal input, no assistance.
+        var autocapitalizationType: UITextAutocapitalizationType = .none
+        var autocorrectionType: UITextAutocorrectionType = .no
+        var spellCheckingType: UITextSpellCheckingType = .no
+        var smartQuotesType: UITextSmartQuotesType = .no
+        var smartDashesType: UITextSmartDashesType = .no
+        var smartInsertDeleteType: UITextSmartInsertDeleteType = .no
+        var keyboardType: UIKeyboardType = .asciiCapable
+        var keyboardAppearance: UIKeyboardAppearance = .dark
+        var returnKeyType: UIReturnKeyType = .default
+
+        var hasText: Bool { true }
+        func insertText(_ text: String) { onInsert?(text) }
+        func deleteBackward() { onDelete?() }
+
+        override var keyCommands: [UIKeyCommand]? {
+            [
+                UIKeyCommand(input: UIKeyCommand.inputUpArrow,
+                             modifierFlags: [], action: #selector(arrowUp)),
+                UIKeyCommand(input: UIKeyCommand.inputDownArrow,
+                             modifierFlags: [], action: #selector(arrowDown)),
+                UIKeyCommand(input: UIKeyCommand.inputLeftArrow,
+                             modifierFlags: [], action: #selector(arrowLeft)),
+                UIKeyCommand(input: UIKeyCommand.inputRightArrow,
+                             modifierFlags: [], action: #selector(arrowRight)),
+                UIKeyCommand(input: UIKeyCommand.inputEscape,
+                             modifierFlags: [], action: #selector(escapeKey)),
+                UIKeyCommand(input: "\t", modifierFlags: [],
+                             action: #selector(tabKey)),
+            ]
+        }
+
+        @objc private func arrowUp() { onKeyCommand?(.up) }
+        @objc private func arrowDown() { onKeyCommand?(.down) }
+        @objc private func arrowLeft() { onKeyCommand?(.left) }
+        @objc private func arrowRight() { onKeyCommand?(.right) }
+        @objc private func escapeKey() { onKeyCommand?(.escape) }
+        @objc private func tabKey() { onKeyCommand?(.tab) }
     }
 }

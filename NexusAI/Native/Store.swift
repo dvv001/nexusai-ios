@@ -374,7 +374,7 @@ final class AppStore: ObservableObject {
         return true
     }
 
-    private static func validEnv(_ env: [String: String]) -> [String: String] {
+    static func validEnv(_ env: [String: String]) -> [String: String] {
         var out: [String: String] = [:]
         for key in env.keys.sorted() {
             guard out.count < maxEnvVars, isValidEnvName(key),
@@ -416,6 +416,46 @@ final class AppStore: ObservableObject {
 
     func deleteSession(id: String) {
         sessions.removeAll { $0.id == id }
+        save(force: true)
+    }
+
+    /// Pin / unpin an emoji reaction on one message (build 25).
+    /// Tapping the same emoji again clears it.
+    func toggleReaction(sessionId: String, messageId: String,
+                        emoji: String) {
+        guard let si = sessions.firstIndex(where: { $0.id == sessionId }),
+              let mi = sessions[si].messages
+                .firstIndex(where: { $0.id == messageId }) else { return }
+        sessions[si].messages[mi].reaction =
+            sessions[si].messages[mi].reaction == emoji ? nil : emoji
+        save()
+    }
+
+    /// Delete one message, keeping tool call/result pairs consistent:
+    /// deleting an assistant message also drops its tool results;
+    /// deleting a tool result strips the call record from its
+    /// assistant message, so history never carries an orphan either
+    /// way (which the model APIs reject).
+    func deleteMessage(sessionId: String, messageId: String) {
+        guard let si = sessions.firstIndex(where: { $0.id == sessionId }),
+              let target = sessions[si].messages
+                .first(where: { $0.id == messageId }) else { return }
+        var messages = sessions[si].messages
+        if target.role == "assistant", !target.toolCalls.isEmpty {
+            let callIds = Set(target.toolCalls.map { $0.id })
+            messages.removeAll {
+                $0.role == "tool"
+                    && callIds.contains($0.toolCallId ?? "")
+            }
+        }
+        if target.role == "tool", let callId = target.toolCallId {
+            for i in messages.indices where messages[i].role == "assistant" {
+                messages[i].toolCalls.removeAll { $0.id == callId }
+            }
+        }
+        messages.removeAll { $0.id == messageId }
+        sessions[si].messages = messages
+        sessions[si].updatedAt = ChatSession.nowMs()
         save(force: true)
     }
 
@@ -865,7 +905,10 @@ extension AppStore {
                 toolCallId: toolCallId,
                 toolName: normalizedRole == "tool" ? toolName : nil,
                 createdAt: created,
-                attachments: attachments)
+                attachments: attachments,
+                reaction: stringValue(m["reaction"]),
+                quoteText: stringValue(m["quoteText"]),
+                quoteRole: stringValue(m["quoteRole"]))
             let messageIndex = out.count
             out.append(message)
             for (recordIndex, record) in records.enumerated() {

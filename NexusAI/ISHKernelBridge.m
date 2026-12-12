@@ -371,6 +371,75 @@ static struct tty_driver nexus_console_driver = {
     .limit = 8,
 };
 
+#pragma mark - Interactive PTY terminal session
+
+// One login shell on a guest PTY slave. pty_open_fake() allocates the
+// slave tty in the pty_slave table but with OUR driver, so guest writes
+// to stdout/stderr land in nexus_term_write (forwarded to the UI) and
+// host keystrokes go in through tty_input (line discipline: echo, ISIG,
+// canonical editing, raw mode for vim — all engine-side). The shell
+// task is a session leader, so create_stdio("/dev/pts/N") acquires the
+// slave as its controlling terminal and job control works.
+//
+// Lifetime: nexus_term_tty is guarded by nexus_term_lock. The tty can be
+// freed by tty_release once the guest closes its slave fds; the driver
+// cleanup op (called from tty_release) clears the pointer under the
+// same lock, and send/resize hold the lock across the engine call, so
+// no path dereferences a freed tty. Output from a stale session (tty
+// pointer no longer current after a restart) is dropped.
+static NSLock *nexus_term_lock;
+static struct tty *nexus_term_tty;
+static int nexus_term_pid;
+static void (^nexus_term_output_handler)(NSData *);
+static void (^nexus_term_exit_handler)(int);
+static dispatch_queue_t nexus_term_queue; // serial; handlers run here
+
+static void nexus_term_state_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nexus_term_lock = [[NSLock alloc] init];
+        nexus_term_queue = dispatch_queue_create(
+            "com.example.nexusai.ish.terminal", DISPATCH_QUEUE_SERIAL);
+    });
+}
+
+static int nexus_term_write(struct tty *tty, const void *buf, size_t len,
+                            bool blocking) {
+    (void)blocking;
+    if (len == 0) return 0;
+    nexus_term_state_init();
+    [nexus_term_lock lock];
+    BOOL current = (tty == nexus_term_tty);
+    void (^handler)(NSData *) = nexus_term_output_handler;
+    [nexus_term_lock unlock];
+    if (!current || handler == nil) return (int)len; // stale session: drop
+    // Copy now, deliver async: this runs on the guest task's thread
+    // (possibly under tty->lock) and must never block on the UI.
+    NSData *data = [NSData dataWithBytes:buf length:len];
+    dispatch_async(nexus_term_queue, ^{ handler(data); });
+    return (int)len;
+}
+
+static int nexus_term_noop(struct tty *tty) { (void)tty; return 0; }
+
+static void nexus_term_cleanup(struct tty *tty) {
+    nexus_term_state_init();
+    [nexus_term_lock lock];
+    if (nexus_term_tty == tty) nexus_term_tty = NULL;
+    [nexus_term_lock unlock];
+}
+
+static const struct tty_driver_ops nexus_term_ops = {
+    .init = nexus_term_noop,
+    .open = nexus_term_noop,
+    .close = nexus_term_noop,
+    .write = nexus_term_write,
+    .cleanup = nexus_term_cleanup,
+};
+// Declared WITHOUT DEFINE_TTY_DRIVER: pty_open_fake overwrites ttys,
+// limit and major on every call (see fs/tty.h).
+static struct tty_driver nexus_term_driver = { .ops = &nexus_term_ops };
+
 #pragma mark - Exit registry
 
 // pid -> ISHExecContext for in-flight commands. exit_hook runs under the
@@ -408,6 +477,23 @@ static void nexus_exit_hook(struct task *task, int code) {
     if (task->parent == NULL || task->parent->pid != 1) return;
     int pid = task->pid;
     int exitCode = nexus_decode_wait_status(code);
+    // Interactive terminal shell? It has no exec context; notify the UI
+    // and reap. Runs under pids_lock: only look up + dispatch here.
+    nexus_term_state_init();
+    [nexus_term_lock lock];
+    BOOL isTerminal = (pid != 0 && pid == nexus_term_pid);
+    void (^exitHandler)(int) = isTerminal ? nexus_term_exit_handler : nil;
+    if (isTerminal) nexus_term_pid = 0;
+    [nexus_term_lock unlock];
+    if (isTerminal) {
+        dispatch_async(nexus_term_queue, ^{
+            if (exitHandler) exitHandler(exitCode);
+        });
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            nexus_reap_zombies();
+        });
+        return;
+    }
     nexus_registry_init();
     [nexus_registry_lock lock];
     ISHExecContext *ctx = nexus_registry[@(pid)];
@@ -1240,6 +1326,189 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd, NSData *script) 
     result.durationMs =
         (long long)([NSDate.date timeIntervalSinceDate:startedAt] * 1000);
     return result;
+}
+
+#pragma mark Terminal session
+
+- (BOOL)terminalRunning {
+    nexus_term_state_init();
+    [nexus_term_lock lock];
+    BOOL running = nexus_term_pid != 0;
+    [nexus_term_lock unlock];
+    return running;
+}
+
+- (BOOL)startTerminalSessionWithColumns:(int)columns
+                                   rows:(int)rows
+                       extraEnvironment:(NSArray<NSString *> *)extraEnvironment
+                          outputHandler:(void (^)(NSData *))outputHandler
+                            exitHandler:(void (^)(int))exitHandler
+                                  error:(NSError **)error {
+    nexus_term_state_init();
+    if (!self.booted) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge" code:-1 userInfo:@{
+                NSLocalizedDescriptionKey: @"沙盒内核尚未启动"}];
+        }
+        return NO;
+    }
+    [nexus_term_lock lock];
+    nexus_term_output_handler = [outputHandler copy];
+    nexus_term_exit_handler = [exitHandler copy];
+    BOOL alreadyRunning = nexus_term_pid != 0;
+    [nexus_term_lock unlock];
+    if (alreadyRunning) {
+        [self setTerminalColumns:columns rows:rows];
+        return YES;
+    }
+
+    struct task *savedCurrent = current;
+    int err = become_new_init_child();
+    if (err < 0) {
+        current = savedCurrent;
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge" code:err userInfo:@{
+                NSLocalizedDescriptionKey:
+                    [NSString stringWithFormat:@"终端进程创建失败（错误 %d）", err]}];
+        }
+        return NO;
+    }
+    struct task *task = current;
+
+    // Allocate the PTY slave with our driver. current == the new task,
+    // so the slave inode gets the shell's uid/gid (root).
+    struct tty *tty = pty_open_fake(&nexus_term_driver);
+    if (IS_ERR(tty)) {
+        current = savedCurrent;
+        nexus_teardown_unstarted_task(task);
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge"
+                                         code:(NSInteger)PTR_ERR(tty) userInfo:@{
+                NSLocalizedDescriptionKey: @"终端 PTY 分配失败"}];
+        }
+        return NO;
+    }
+    struct winsize_ winsize = {
+        .row = (word_t)MAX(rows, 1), .col = (word_t)MAX(columns, 1),
+        .xpixel = 0, .ypixel = 0,
+    };
+    tty_set_winsize(tty, winsize);
+
+    // Publish before create_stdio/task_start so the shell's first output
+    // (profile banner, prompt) is not dropped as "stale session".
+    [nexus_term_lock lock];
+    nexus_term_tty = tty;
+    nexus_term_pid = task->pid;
+    [nexus_term_lock unlock];
+
+    char ptsPath[32];
+    snprintf(ptsPath, sizeof(ptsPath), "/dev/pts/%d", tty->num);
+    err = create_stdio(ptsPath, TTY_PSEUDO_SLAVE_MAJOR, tty->num);
+    if (err >= 0) {
+        // Initial cwd /var/nexus (shared workspace). fs_chdir takes
+        // ownership of the fd (same as sys_chdir) — do not close it.
+        struct fd *dir = generic_open("/var/nexus", O_RDONLY_, 0);
+        if (!IS_ERR(dir)) {
+            fs_chdir(task->fs, dir);
+        }
+        // Login shell: /etc/profile sets PATH/prompt; ENV is honored by
+        // interactive ash too. NO_COLOR is for batch/agent output only —
+        // a real terminal gets colors.
+        NSMutableArray<NSString *> *env =
+            [nexus_default_environment() mutableCopy];
+        [env removeObject:@"NO_COLOR=1"];
+        for (NSString *entry in extraEnvironment) {
+            if ([entry containsString:@"="]) [env addObject:entry];
+        }
+        char *argvBuf = nexus_flatten_strings(@[@"/bin/sh", @"-l"]);
+        char *envBuf = nexus_flatten_strings(env);
+        err = do_execve("/bin/sh", 2, argvBuf, envBuf);
+        free(argvBuf);
+        free(envBuf);
+    }
+    if (err < 0) {
+        [nexus_term_lock lock];
+        if (nexus_term_tty == tty) nexus_term_tty = NULL;
+        if (nexus_term_pid == task->pid) nexus_term_pid = 0;
+        [nexus_term_lock unlock];
+        current = savedCurrent;
+        nexus_teardown_unstarted_task(task);
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge" code:err userInfo:@{
+                NSLocalizedDescriptionKey:
+                    [NSString stringWithFormat:@"终端 shell 启动失败（错误 %d）", err]}];
+        }
+        return NO;
+    }
+
+    err = task_start(task);
+    current = savedCurrent;
+    if (err < 0) {
+        [nexus_term_lock lock];
+        if (nexus_term_tty == tty) nexus_term_tty = NULL;
+        if (nexus_term_pid == task->pid) nexus_term_pid = 0;
+        [nexus_term_lock unlock];
+        nexus_teardown_unstarted_task(task);
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge" code:err userInfo:@{
+                NSLocalizedDescriptionKey:
+                    [NSString stringWithFormat:@"终端进程线程启动失败（错误 %d）", err]}];
+        }
+        return NO;
+    }
+    NSLog(@"[ISH] terminal session started pid=%d pts/%d %dx%d",
+          task->pid, tty->num, columns, rows);
+    return YES;
+}
+
+- (void)sendTerminalInput:(NSData *)data {
+    if (data.length == 0) return;
+    nexus_term_state_init();
+    // tty_input is non-blocking here: canonical buffer is 4 KB, so a
+    // large paste can partially fill it. Retry briefly (the guest drains
+    // as it reads); drop the tail rather than wedge the caller. The lock
+    // is held across each call so cleanup cannot free the tty under us,
+    // and released between retries so output/exit paths are not starved.
+    const char *bytes = data.bytes;
+    NSUInteger remaining = data.length;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.0];
+    while (remaining > 0) {
+        [nexus_term_lock lock];
+        struct tty *tty = nexus_term_tty;
+        ssize_t n = tty ? tty_input(tty, bytes, remaining, false) : -1;
+        [nexus_term_lock unlock];
+        if (tty == NULL) return;             // no session
+        if (n > 0) {
+            bytes += n;
+            remaining -= (NSUInteger)n;
+            continue;
+        }
+        if ([NSDate.date compare:deadline] != NSOrderedAscending) return;
+        usleep(5000);
+    }
+}
+
+- (void)setTerminalColumns:(int)columns rows:(int)rows {
+    if (columns < 1 || rows < 1) return;
+    nexus_term_state_init();
+    [nexus_term_lock lock];
+    if (nexus_term_tty != NULL) {
+        struct winsize_ winsize = {
+            .row = (word_t)rows, .col = (word_t)columns,
+            .xpixel = 0, .ypixel = 0,
+        };
+        // Sends SIGWINCH to the foreground group when it changed.
+        tty_set_winsize(nexus_term_tty, winsize);
+    }
+    [nexus_term_lock unlock];
+}
+
+- (void)terminateTerminalSession {
+    nexus_term_state_init();
+    [nexus_term_lock lock];
+    int pid = nexus_term_pid;
+    [nexus_term_lock unlock];
+    if (pid > 1) nexus_kill_process_group(pid);
 }
 
 @end

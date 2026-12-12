@@ -87,6 +87,53 @@ NS_ASSUME_NONNULL_BEGIN
 /// Host path of the mounted external folder, or nil if not mounted.
 + (NSString * _Nullable)workspaceExternalPath;
 
+// MARK: - Interactive PTY terminal session
+//
+// One login shell (/bin/sh -l) attached to a real guest PTY slave
+// (engine fs/pty.c via pty_open_fake + a host tty_driver whose write op
+// forwards guest output to outputHandler). The shell is a session
+// leader (construct_task calls task_setsid), so opening /dev/pts/N as
+// stdio acquires it as the controlling terminal: job control, ISIG
+// (Ctrl-C/Z), termios raw mode and TIOCGWINSZ all work, so vim/top/less
+// run as in any terminal. This is the same mechanism Minis uses; the
+// batch executeCommand: path above stays pipe-based on purpose (agent
+// commands must not see a tty).
+//
+// Threading: startTerminalSession... launches synchronously (execve +
+// task_start) and returns once the shell thread is running; call it
+// from a background queue, never main. outputHandler is called on a
+// private serial queue with raw output bytes (escape sequences intact).
+// exitHandler is called on that same queue when the shell exits.
+// sendTerminalInput: / setTerminalColumns:rows: /
+// terminateTerminalSession are safe from any thread.
+
+/// YES while a terminal shell session is alive.
+@property (nonatomic, readonly) BOOL terminalRunning;
+
+/// Start the terminal shell if none is running (no-op success if one
+/// already is; handlers are replaced). extraEnvironment entries are
+/// "KEY=value" strings layered over the default guest environment
+/// (NO_COLOR is dropped for the terminal so colors work). Initial cwd
+/// is /var/nexus. Returns NO with error if the kernel is not booted or
+/// the shell could not launch.
+- (BOOL)startTerminalSessionWithColumns:(int)columns
+                                   rows:(int)rows
+                       extraEnvironment:(NSArray<NSString *> *)extraEnvironment
+                          outputHandler:(void (^)(NSData *data))outputHandler
+                            exitHandler:(void (^)(int exitCode))exitHandler
+                                  error:(NSError **)error;
+
+/// Feed raw input bytes (keystrokes, control codes, paste) to the PTY.
+/// Line discipline handles echo/ISIG/canonical editing per termios.
+- (void)sendTerminalInput:(NSData *)data;
+
+/// Resize the PTY (TIOCSWINSZ semantics; foreground group gets SIGWINCH).
+- (void)setTerminalColumns:(int)columns rows:(int)rows;
+
+/// Kill the terminal shell's whole process group (SIGTERM, then SIGKILL).
+/// exitHandler still fires. No-op when no session is running.
+- (void)terminateTerminalSession;
+
 @end
 
 NS_ASSUME_NONNULL_END

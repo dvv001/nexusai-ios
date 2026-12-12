@@ -39,17 +39,21 @@ struct HomeView: View {
                 HStack(spacing: 16) {
                     Menu {
                         Button {
-                            path.append(.terminal)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                path.append(.terminal)
+                            }
                         } label: {
                             Label("终端", systemImage: "terminal")
                         }
                         Button {
-                            path.append(.sandbox)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                path.append(.sandbox)
+                            }
                         } label: {
                             Label("沙盒空间", systemImage: "folder")
                         }
                         Button {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                                 if !ISHBrowserManager.shared.present() {
                                     browserAlert = true
                                 }
@@ -59,7 +63,9 @@ struct HomeView: View {
                         }
                         Divider()
                         Button {
-                            path.append(.settings)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                path.append(.settings)
+                            }
                         } label: {
                             Label("设置", systemImage: "gearshape")
                         }

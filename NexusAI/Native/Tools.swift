@@ -32,6 +32,9 @@ struct ToolOutcome: Sendable {
     var text: String
     var isError: Bool = false
     var askQuestion: String? = nil
+    /// Sandbox image paths (guest paths) this result produced or
+    /// referenced; the chat renders a real preview for each.
+    var imagePaths: [String] = []
 }
 
 enum AgentTools {
@@ -131,13 +134,76 @@ enum AgentTools {
         AgentTransport.jsonObject(from: argumentsJSON)
     }
 
+    /// Chinese display name per tool, used whenever the model omits
+    /// tool_title (or an old session stored the raw tool name).
+    static func defaultTitle(for name: String) -> String {
+        switch name {
+        case "shell_execute": return "执行命令"
+        case "file_read": return "读取文件"
+        case "file_write": return "写入文件"
+        case "browser_use": return "操作浏览器"
+        case "memory_write": return "保存记忆"
+        case "memory_get": return "读取记忆"
+        case "schedule_task": return "创建定时任务"
+        case "ask_user": return "向你提问"
+        default: return name.isEmpty ? "工具" : name
+        }
+    }
+
     static func title(of call: WireToolCall) -> String {
         let args = parseArgs(call.argumentsJSON)
         if let title = args["tool_title"] as? String,
            !title.trimmingCharacters(in: .whitespaces).isEmpty {
             return title
         }
-        return call.name
+        return defaultTitle(for: call.name)
+    }
+
+    // MARK: - Sandbox image detection (chat previews)
+
+    static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp",
+    ]
+
+    static func isImagePath(_ path: String) -> Bool {
+        imageExtensions.contains(
+            (path as NSString).pathExtension.lowercased())
+    }
+
+    /// Extract sandbox image paths mentioned in a tool result and
+    /// keep only those whose host file actually exists, so the chat
+    /// never renders a broken preview. Handles /var/nexus/...,
+    /// /root/workspace/... and nexus://... spellings.
+    static func existingImagePaths(in text: String) -> [String] {
+        guard text.contains("nexus") else { return [] }
+        var found: [String] = []
+        let pattern = "(?:/var/nexus|/root/workspace|nexus://)"
+            + "[^\\s\"')\\]，。；：、<>]+?\\."
+            + "(?:png|jpe?g|gif|webp|heic|heif|bmp)"
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern, options: [.caseInsensitive]) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..., in: text)
+        for match in regex.matches(in: text, range: range) {
+            guard let r = Range(match.range, in: text) else { continue }
+            var path = String(text[r])
+            if path.hasPrefix("nexus://") {
+                path = "/var/nexus/"
+                    + String(path.dropFirst("nexus://".count))
+            }
+            if path.hasPrefix("/root/workspace") {
+                path = "/var/nexus"
+                    + String(path.dropFirst("/root/workspace".count))
+            }
+            guard !found.contains(path),
+                  let host = ISHOffload.hostPath(forGuestPath: path),
+                  FileManager.default.fileExists(atPath: host)
+            else { continue }
+            found.append(path)
+            if found.count >= 6 { break }
+        }
+        return found
     }
 
     static func shellQuote(_ s: String) -> String {
@@ -291,6 +357,26 @@ enum AgentTools {
 
     @MainActor
     static func execute(name: String, argumentsJSON: String) async -> ToolOutcome {
+        var outcome = await executeInner(name: name,
+                                         argumentsJSON: argumentsJSON)
+        // Any sandbox image this result produced/referenced (browser
+        // screenshot, ffmpeg frame, generated chart...) gets a real
+        // in-chat preview; tell the model so it never fabricates
+        // "already opened it for you".
+        if outcome.imagePaths.isEmpty {
+            outcome.imagePaths = existingImagePaths(in: outcome.text)
+        }
+        if !outcome.imagePaths.isEmpty {
+            outcome.text += "\n[图片预览已显示在聊天中，用户能直接看到，"
+                + "点开可全屏查看/分享/存相册："
+                + outcome.imagePaths.joined(separator: "、") + "]"
+        }
+        return outcome
+    }
+
+    @MainActor
+    private static func executeInner(name: String,
+                                     argumentsJSON: String) async -> ToolOutcome {
         let args = parseArgs(argumentsJSON)
         switch name {
         case "shell_execute":
@@ -379,6 +465,19 @@ enum AgentTools {
     }
 
     private static func readFile(path: String) async -> ToolOutcome {
+        if isImagePath(path) {
+            if let hostPath = ISHOffload.hostPath(forGuestPath: path),
+               FileManager.default.fileExists(atPath: hostPath) {
+                let size = (try? FileManager.default
+                    .attributesOfItem(atPath: hostPath))?[.size]
+                    as? NSNumber
+                return ToolOutcome(
+                    text: "图片文件 \(path)"
+                        + (size.map { "（\($0.intValue) 字节）" } ?? ""),
+                    imagePaths: [path])
+            }
+            return ToolOutcome(text: "图片不存在：\(path)", isError: true)
+        }
         // Workspace files are host-visible: read a bounded prefix
         // directly (cap at the source, no shell round-trip).
         if let hostPath = ISHOffload.hostPath(forGuestPath: path) {
@@ -500,6 +599,11 @@ enum AgentPrompt {
         - 当前模型不能直接看图时：对每张图最多跑一次全图 apple-vision ocr 加一次 apple-vision classify，然后立刻根据结果回答。
         - 严禁反复裁剪、分段、换区域/参数重试 OCR——裁剪识别不会变清楚，只会烧步数和 token。
         - OCR/classify 结果不足以确定答案时，如实说看不清、给出基于已有文字的推测并标注不确定，建议用户换视觉模型或补一张更清晰的图；不要继续调工具硬猜。
+
+        ## 展示图片（硬规则）
+        - 工具结果里出现的沙盒图片（浏览器截图 /var/nexus/browser/*.png、生成的图表/照片等）会自动在聊天中显示预览，用户能直接看到、点开全屏、分享、存相册。你只需报出路径并说明图里是什么。
+        - 严禁声称「已打开/已展示/就是刚才那张」而实际没有图片预览出现；严禁拿打开网页冒充展示截图（browser_use show 打开的是网页，不是截图图片）。
+        - 用户要看某张已有图片时，用 file_read 读它的沙盒路径即可触发预览，不要重新截图、不要打开浏览器。
 
         ## 登录网站（硬规则）
         - 绝不索要用户的密码、验证码、手机号，也不要让用户把这些发到聊天里。

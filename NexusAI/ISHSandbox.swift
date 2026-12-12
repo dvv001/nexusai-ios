@@ -203,6 +203,26 @@ final class ISHSandbox {
         }
     }
 
+    /// Boot the kernel if needed (for the interactive PTY terminal,
+    /// which then talks to ISHKernelBridge directly — a terminal session
+    /// is long-lived and must not occupy this serial queue).
+    /// Completion is called on the sandbox queue.
+    func ensureBooted(completion: @escaping (Result<Void, SandboxError>) -> Void) {
+        queue.async { [self] in
+            if case .failed(let message) = bootState {
+                completion(.failure(.stickyFailure(message)))
+                return
+            }
+            if case .notBooted = bootState {
+                if let error = bootLocked() {
+                    completion(.failure(error))
+                    return
+                }
+            }
+            completion(.success(()))
+        }
+    }
+
     /// Install the rootfs (if needed) and boot the kernel.
     /// Must be called on `queue`. Returns nil on success; on failure,
     /// records the sticky state and returns the error to deliver.

@@ -68,7 +68,8 @@ final class AgentEngine: ObservableObject {
     // MARK: - Public API (CONTRACT)
 
     func run(sessionId: String, userText: String,
-             attachments: [AttachmentRef], images: [Data]) async {
+             attachments: [AttachmentRef], images: [Data],
+             quoteText: String? = nil, quoteRole: String? = nil) async {
         guard !isRunning else { return }
         isRunning = true
         stopRequested = false
@@ -77,7 +78,8 @@ final class AgentEngine: ObservableObject {
         let task = Task { [weak self] in
             guard let self else { return }
             await self.execute(sessionId: sessionId, userText: userText,
-                               attachments: attachments, images: images)
+                               attachments: attachments, images: images,
+                               quoteText: quoteText, quoteRole: quoteRole)
         }
         runTask = task
         await task.value
@@ -95,7 +97,9 @@ final class AgentEngine: ObservableObject {
     // MARK: - Turn execution
 
     private func execute(sessionId: String, userText: String,
-                         attachments: [AttachmentRef], images: [Data]) async {
+                         attachments: [AttachmentRef], images: [Data],
+                         quoteText: String? = nil,
+                         quoteRole: String? = nil) async {
         let store = AppStore.shared
         var session = store.session(id: sessionId) ?? ChatSession(
             id: sessionId, title: "新对话",
@@ -116,7 +120,8 @@ final class AgentEngine: ObservableObject {
         let userMessage = ChatMessage(
             id: UUID().uuidString, role: "user", text: userText,
             toolCalls: [], toolCallId: nil, toolName: nil,
-            createdAt: ChatSession.nowMs(), attachments: attachments)
+            createdAt: ChatSession.nowMs(), attachments: attachments,
+            quoteText: quoteText, quoteRole: quoteRole)
         session.messages.append(userMessage)
         if session.title.isEmpty || session.title == "新对话" {
             let seed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -142,7 +147,9 @@ final class AgentEngine: ObservableObject {
             from: Array(session.messages.dropLast()), budgetTokens: historyBudget)
         var turnWire: [WireMessage] = [WireMessage(
             role: "user",
-            text: userText + AgentPrompt.attachmentNote(
+            text: Self.quotePrefix(quoteText: quoteText,
+                                   quoteRole: quoteRole)
+                + userText + AgentPrompt.attachmentNote(
                 attachments, vision: !inlineImages.isEmpty),
             images: inlineImages)]
 
@@ -368,7 +375,8 @@ final class AgentEngine: ObservableObject {
                                  assistantMessageId: assistantMessageId,
                                  call: call, text: resultText,
                                  status: outcome.isError ? "error" : "done",
-                                 durationMs: durationMs)
+                                 durationMs: durationMs,
+                                 imagePaths: outcome.imagePaths)
                 store.log("tool \(call.name)「\(title)」\(durationMs)ms"
                           + (outcome.isError ? " 失败" : ""))
                 if let question = outcome.askQuestion {
@@ -460,7 +468,8 @@ final class AgentEngine: ObservableObject {
                                   call: WireToolCall,
                                   text: String,
                                   status: String,
-                                  durationMs: Int) {
+                                  durationMs: Int,
+                                  imagePaths: [String] = []) {
         if let messageIndex = session.messages.firstIndex(where: { $0.id == assistantMessageId }),
            let recordIndex = session.messages[messageIndex].toolCalls
                .firstIndex(where: { $0.id == call.id }) {
@@ -469,10 +478,17 @@ final class AgentEngine: ObservableObject {
             session.messages[messageIndex].toolCalls[recordIndex].resultPreview =
                 String(text.prefix(2000))
         }
+        // Image results ride on the tool message as attachments so
+        // the chat renders a real preview (tap: fullscreen/share).
+        let imageRefs = imagePaths.map { path in
+            AttachmentRef(
+                name: (path as NSString).lastPathComponent,
+                guestPath: path, sizeBytes: 0, kind: "image")
+        }
         session.messages.append(ChatMessage(
             id: UUID().uuidString, role: "tool", text: text,
             toolCalls: [], toolCallId: call.id, toolName: call.name,
-            createdAt: ChatSession.nowMs(), attachments: []))
+            createdAt: ChatSession.nowMs(), attachments: imageRefs))
         turnWire.append(WireMessage(role: "tool", text: text,
                                     toolCallId: call.id, toolName: call.name))
         // Large-argument placeholder: the executed call's arguments
@@ -531,6 +547,19 @@ final class AgentEngine: ObservableObject {
 
     // MARK: - History wire: rebuild, sanitise, stub, truncate
 
+    /// Reply-quote context prepended to the wire text (the bubble
+    /// itself only shows a summary). Capped so quoting a huge tool
+    /// output cannot blow the context.
+    static func quotePrefix(quoteText: String?,
+                            quoteRole: String?) -> String {
+        guard let quoteText,
+              !quoteText.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty else { return "" }
+        let who = quoteRole == "user" ? "我之前说的"
+            : quoteRole == "tool" ? "工具输出" : "你之前说的"
+        return "[引用\(who)：\(String(quoteText.prefix(2000)))]\n"
+    }
+
     static func buildHistoryWire(from messages: [ChatMessage],
                                  budgetTokens: Int) -> [WireMessage] {
         var wire: [WireMessage] = []
@@ -539,7 +568,9 @@ final class AgentEngine: ObservableObject {
             case "user":
                 wire.append(WireMessage(
                     role: "user",
-                    text: message.text + AgentPrompt.attachmentNote(
+                    text: quotePrefix(quoteText: message.quoteText,
+                                      quoteRole: message.quoteRole)
+                        + message.text + AgentPrompt.attachmentNote(
                         message.attachments, vision: false)))
             case "assistant":
                 let calls = message.toolCalls.map { record in

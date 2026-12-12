@@ -65,6 +65,14 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
     var toolName: String?
     var createdAt: Double
     var attachments: [AttachmentRef]
+    /// Emoji reaction pinned to the bubble (build 25). Optional so
+    /// older store.json / backups decode unchanged.
+    var reaction: String?
+    /// Quoted message this one replies to (build 25): snapshot of
+    /// its text + role, so the quote survives the original being
+    /// deleted. Optional for old-data compatibility.
+    var quoteText: String?
+    var quoteRole: String?
 
     init(id: String = UUID().uuidString,
          role: String,
@@ -73,7 +81,10 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
          toolCallId: String? = nil,
          toolName: String? = nil,
          createdAt: Double = ChatSession.nowMs(),
-         attachments: [AttachmentRef] = []) {
+         attachments: [AttachmentRef] = [],
+         reaction: String? = nil,
+         quoteText: String? = nil,
+         quoteRole: String? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -82,10 +93,14 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
         self.toolName = toolName
         self.createdAt = createdAt
         self.attachments = attachments
+        self.reaction = reaction
+        self.quoteText = quoteText
+        self.quoteRole = quoteRole
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, toolCalls, toolCallId, toolName, createdAt, attachments
+        case id, role, text, toolCalls, toolCallId, toolName, createdAt,
+             attachments, reaction, quoteText, quoteRole
     }
 
     init(from decoder: Decoder) throws {
@@ -98,6 +113,9 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable {
         toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
         createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? ChatSession.nowMs()
         attachments = try c.decodeIfPresent([AttachmentRef].self, forKey: .attachments) ?? []
+        reaction = try c.decodeIfPresent(String.self, forKey: .reaction)
+        quoteText = try c.decodeIfPresent(String.self, forKey: .quoteText)
+        quoteRole = try c.decodeIfPresent(String.self, forKey: .quoteRole)
     }
 }
 
