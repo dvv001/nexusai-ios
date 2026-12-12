@@ -108,7 +108,7 @@ final class AppStore: ObservableObject {
     nonisolated static let maxImportBytes = 50 * 1024 * 1024
     private static let debounceSeconds: Double = 0.5
     nonisolated private static let supportedStoreVersion = 1
-    nonisolated private static let supportedBackupVersion = 26
+    nonisolated private static let supportedBackupVersion = 27
 
     private var pendingSave: DispatchWorkItem?
     private let writerQueue = DispatchQueue(label: "com.nexusai.store.writer", qos: .utility)
@@ -290,6 +290,11 @@ final class AppStore: ObservableObject {
                 return
             }
             let (state, report) = AppStore.normalizedWithReport(decoded)
+            // Sessions/messages the caps dropped at load are gone
+            // from live data too; their inbox files would otherwise
+            // orphan forever (only manual storage cleanup found them).
+            AppStore.gcDroppedInboxFiles(from: decoded.sessions,
+                                         keeping: state.sessions)
             isReadOnlyProtected = false
             storeLoadNotice = nil
             truncationNotice = report.summary
@@ -329,6 +334,27 @@ final class AppStore: ObservableObject {
             apply(AppStore.normalized(PersistedState()))
         }
         appendLog("只读保护：\(reason)", persist: false)
+    }
+
+    /// Delete inbox files referenced by `old` sessions but by no
+    /// session in `keeping`. Used when live data is replaced by a
+    /// normalized/imported state. Runs off the main thread; file
+    /// removal is best-effort and containment-checked in
+    /// AttachProcessor. Pending staged chips use fresh unique
+    /// names, so they never share a guestPath with a session ref.
+    nonisolated private static func gcDroppedInboxFiles(
+        from old: [ChatSession], keeping: [ChatSession]
+    ) {
+        let keptPaths = Set(keeping.flatMap { $0.messages }
+            .flatMap { $0.attachments }.map { $0.guestPath })
+        let dropped = old.flatMap { $0.messages }
+            .flatMap { $0.attachments }
+            .filter { !keptPaths.contains($0.guestPath) }
+        guard !dropped.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            AttachProcessor.removeUnreferencedInboxFiles(
+                dropped, keepingGuestPaths: keptPaths)
+        }
     }
 
     // MARK: - Save
@@ -506,7 +532,18 @@ final class AppStore: ObservableObject {
             s.activeProviderId = s.providers[0].id
         }
 
-        // Sessions: dedupe, newest first, cap count and per-session size.
+        // Sessions: clip ids BEFORE dedupe (two ids differing only
+        // past char 200 must not clip into duplicates afterwards),
+        // clamp timestamps (direct mutation bypasses Models init),
+        // dedupe, newest first, cap count and per-session size.
+        for i in s.sessions.indices {
+            if s.sessions[i].id.count > 200 {
+                s.sessions[i].id = String(s.sessions[i].id.prefix(200))
+                report.fieldsTruncated += 1
+            }
+            s.sessions[i].createdAt = ChatSession.clampMs(s.sessions[i].createdAt)
+            s.sessions[i].updatedAt = ChatSession.clampMs(s.sessions[i].updatedAt)
+        }
         var seenSessionIds = Set<String>()
         let sessionCountBefore = s.sessions.count
         s.sessions = s.sessions.filter { sess in
@@ -560,6 +597,12 @@ final class AppStore: ObservableObject {
         var dropped = 0
         var fieldsTruncated = 0
         var stubbed = 0
+        // Clip ids first, then dedupe: clipping after dedupe could
+        // manufacture duplicate ids out of distinct long ones.
+        for i in out.indices where out[i].id.count > 200 {
+            out[i].id = String(out[i].id.prefix(200))
+            fieldsTruncated += 1
+        }
         // Duplicate message ids break identity-based UI and the
         // agent's merge-by-id; keep the first occurrence.
         var seenMessageIds = Set<String>()
@@ -576,15 +619,16 @@ final class AppStore: ObservableObject {
                 dropped += 1
             }
         }
+        var droppedRecordIds = Set<String>()
         for i in out.indices {
-            if out[i].id.count > 200 {
-                out[i].id = String(out[i].id.prefix(200))
+            // Role whitelist (direct mutation bypasses Models):
+            // a persisted "system" role must never survive to disk.
+            let role = ChatMessage.normalizedRole(out[i].role)
+            if role != out[i].role {
+                out[i].role = role
                 fieldsTruncated += 1
             }
-            if out[i].role.count > 32 {
-                out[i].role = String(out[i].role.prefix(32))
-                fieldsTruncated += 1
-            }
+            out[i].createdAt = ChatSession.clampMs(out[i].createdAt)
             if let callId = out[i].toolCallId, callId.count > 200 {
                 out[i].toolCallId = String(callId.prefix(200))
                 fieldsTruncated += 1
@@ -605,11 +649,24 @@ final class AppStore: ObservableObject {
                 out[i].reaction = String(reaction.prefix(16))
                 fieldsTruncated += 1
             }
+            // Attachment ids are Identifiable in the UI; duplicates
+            // (or ids that clip into duplicates) break row identity.
+            var seenAttachmentIds = Set<String>()
+            let attachmentsBefore = out[i].attachments.count
+            out[i].attachments = out[i].attachments.filter { ref in
+                seenAttachmentIds.insert(String(ref.id.prefix(200))).inserted
+            }
+            fieldsTruncated += attachmentsBefore - out[i].attachments.count
             if out[i].attachments.count > maxAttachmentsPerMessage {
                 fieldsTruncated += out[i].attachments.count - maxAttachmentsPerMessage
                 out[i].attachments = Array(out[i].attachments.prefix(maxAttachmentsPerMessage))
             }
             for j in out[i].attachments.indices {
+                if out[i].attachments[j].id.count > 200 {
+                    out[i].attachments[j].id =
+                        String(out[i].attachments[j].id.prefix(200))
+                    fieldsTruncated += 1
+                }
                 if out[i].attachments[j].name.count > 500 {
                     out[i].attachments[j].name =
                         String(out[i].attachments[j].name.prefix(500))
@@ -626,12 +683,29 @@ final class AppStore: ObservableObject {
                     out[i].attachments[j].kind = "file"
                 }
             }
+            var seenRecordIds = Set<String>()
+            let recordsBefore = out[i].toolCalls.count
+            out[i].toolCalls = out[i].toolCalls.filter { record in
+                seenRecordIds.insert(String(record.id.prefix(200))).inserted
+            }
+            fieldsTruncated += recordsBefore - out[i].toolCalls.count
             if out[i].toolCalls.count > maxToolCallsPerMessage {
                 fieldsTruncated += out[i].toolCalls.count - maxToolCallsPerMessage
+                // Records dropped by the cap orphan their tool
+                // results; collect the ids so those messages are
+                // dropped below instead of persisting orphans.
+                for record in out[i].toolCalls.dropFirst(maxToolCallsPerMessage) {
+                    droppedRecordIds.insert(String(record.id.prefix(200)))
+                }
                 out[i].toolCalls = Array(out[i].toolCalls.prefix(maxToolCallsPerMessage))
             }
             for j in out[i].toolCalls.indices {
                 var record = out[i].toolCalls[j]
+                let status = ToolCallRecord.normalizedStatus(record.status)
+                if status != record.status {
+                    record.status = status
+                    fieldsTruncated += 1
+                }
                 if record.id.count > 200 {
                     record.id = String(record.id.prefix(200))
                     fieldsTruncated += 1
@@ -658,6 +732,15 @@ final class AppStore: ObservableObject {
                 }
                 out[i].toolCalls[j] = record
             }
+        }
+        if !droppedRecordIds.isEmpty {
+            let beforeOrphans = out.count
+            out = out.filter { message in
+                message.role != "tool"
+                    || !droppedRecordIds.contains(
+                        String((message.toolCallId ?? "").prefix(200)))
+            }
+            dropped += beforeOrphans - out.count
         }
         return (out, dropped, fieldsTruncated, stubbed)
     }
@@ -721,7 +804,10 @@ final class AppStore: ObservableObject {
     }
 
     nonisolated static func validEnv(_ env: [String: String]) -> [String: String] {
-        return validEnvCounted(env, truncateValues: false).env
+        // Truncate like the persisted copy: an over-long live value
+        // (editor only warns) must not be injected whole into every
+        // shell/PTY command prefix.
+        return validEnvCounted(env, truncateValues: true).env
     }
 
     nonisolated private static func validEnvCounted(
@@ -773,6 +859,10 @@ final class AppStore: ObservableObject {
     /// can GC inbox files no remaining session references.
     @discardableResult
     func deleteSession(id: String) -> [AttachmentRef] {
+        guard !isReadOnlyProtected else {
+            lastSaveError = storeLoadNotice ?? "只读保护中，未删除会话"
+            return []
+        }
         let refs = sessions.first { $0.id == id }?
             .messages.flatMap { $0.attachments } ?? []
         sessions.removeAll { $0.id == id }
@@ -801,6 +891,10 @@ final class AppStore: ObservableObject {
     /// cascaded tool results) for caller-side inbox GC.
     @discardableResult
     func deleteMessage(sessionId: String, messageId: String) -> [AttachmentRef] {
+        guard !isReadOnlyProtected else {
+            lastSaveError = storeLoadNotice ?? "只读保护中，未删除消息"
+            return []
+        }
         guard let si = sessions.firstIndex(where: { $0.id == sessionId }),
               let target = sessions[si].messages
                 .first(where: { $0.id == messageId }) else { return [] }
@@ -904,6 +998,10 @@ final class AppStore: ObservableObject {
     }
 
     func clearUsage() {
+        guard !isReadOnlyProtected else {
+            lastSaveError = storeLoadNotice ?? "只读保护中，未清空用量"
+            return
+        }
         usage = []
         save(force: true)
     }
@@ -921,6 +1019,10 @@ final class AppStore: ObservableObject {
     }
 
     func clearLogs() {
+        guard !isReadOnlyProtected else {
+            lastSaveError = storeLoadNotice ?? "只读保护中，未清空日志"
+            return
+        }
         logs = []
         save(force: true)
     }
@@ -1053,7 +1155,7 @@ extension AppStore {
             var activeId: String
         }
         var app: String = "NexusAI"
-        var version: Int = 26
+        var version: Int = 27
         var format: String = "native"
         var exportedAt: String
         var attachmentsIncluded: Bool = false
@@ -1245,6 +1347,10 @@ extension AppStore {
             throw BackupError.keychainFailed(notes.joined(separator: "；"))
         }
 
+        // Sessions the import replaced may have owned inbox files;
+        // GC those no imported session references.
+        AppStore.gcDroppedInboxFiles(from: previous.sessions,
+                                     keeping: next.sessions)
         appendLog("导入备份（服务商 \(providers.count) 个，会话 \(sessions.count) 个）",
                   persist: false)
         save(force: true) // persist the import log line
@@ -1370,6 +1476,9 @@ extension AppStore {
             guard let array = rawSessions as? [Any] else {
                 throw BackupError.invalidField("sessions 应为数组")
             }
+            guard array.count <= 1000 else {
+                throw BackupError.invalidField("sessions 超过 1000 个，拒绝导入")
+            }
             next.sessions = try array.enumerated().map { index, entry in
                 try convertSession(entry, path: "sessions[\(index)]")
             }
@@ -1379,6 +1488,9 @@ extension AppStore {
         if let rawMemory = present("memory") ?? present("memories") {
             guard let array = rawMemory as? [Any] else {
                 throw BackupError.invalidField("memory 应为字符串数组")
+            }
+            guard array.count <= 10_000 else {
+                throw BackupError.invalidField("memory 超过 10000 条，拒绝导入")
             }
             next.memories = try array.enumerated().map { index, entry in
                 guard let text = entry as? String else {
@@ -1400,6 +1512,9 @@ extension AppStore {
         if let rawEnv = present("env") {
             guard let dict = rawEnv as? [String: Any] else {
                 throw BackupError.invalidField("env 应为对象")
+            }
+            guard dict.count <= 1000 else {
+                throw BackupError.invalidField("env 超过 1000 个，拒绝导入")
             }
             var env: [String: String] = [:]
             for (key, value) in dict {
@@ -1437,6 +1552,9 @@ extension AppStore {
         if let rawLogs = present("logs") {
             guard let array = rawLogs as? [Any] else {
                 throw BackupError.invalidField("logs 应为数组")
+            }
+            guard array.count <= 10_000 else {
+                throw BackupError.invalidField("logs 超过 10000 条，拒绝导入")
             }
             next.logs = try array.enumerated().map { index, entry in
                 if let text = entry as? String { return text }
@@ -1595,6 +1713,9 @@ extension AppStore {
             throw BackupError.invalidField("providers 应为对象或数组")
         }
 
+        guard rawList.count <= 1000 else {
+            throw BackupError.invalidField("providers 超过 1000 个，拒绝导入")
+        }
         var list: [ProviderConfig] = []
         var keyActions: [KeyAction] = []
         var seenIds = Set<String>()
@@ -1659,6 +1780,9 @@ extension AppStore {
             guard let array = rawMessages as? [Any] else {
                 throw BackupError.invalidField("\(path).messages 应为数组")
             }
+            guard array.count <= 5000 else {
+                throw BackupError.invalidField("\(path).messages 超过 5000 条，拒绝导入")
+            }
             messages = try convertMessages(array, sessionCreatedAt: created,
                                            path: "\(path).messages")
         } else if let rawTurns = s["turns"], !(rawTurns is NSNull) {
@@ -1720,6 +1844,9 @@ extension AppStore {
                 guard let nativeCalls = rawCalls as? [Any] else {
                     throw BackupError.invalidField("\(messagePath).toolCalls 应为数组")
                 }
+                guard nativeCalls.count <= 1000 else {
+                    throw BackupError.invalidField("\(messagePath).toolCalls 超过 1000 个，拒绝导入")
+                }
                 for (callIndex, call) in nativeCalls.enumerated() {
                     let callPath = "\(messagePath).toolCalls[\(callIndex)]"
                     guard let tc = call as? [String: Any] else {
@@ -1769,6 +1896,9 @@ extension AppStore {
                !(rawAttachments is NSNull) {
                 guard let array = rawAttachments as? [Any] else {
                     throw BackupError.invalidField("\(messagePath).attachments 应为数组")
+                }
+                guard array.count <= 1000 else {
+                    throw BackupError.invalidField("\(messagePath).attachments 超过 1000 个，拒绝导入")
                 }
                 for (attachIndex, item) in array.enumerated() {
                     let attachPath = "\(messagePath).attachments[\(attachIndex)]"

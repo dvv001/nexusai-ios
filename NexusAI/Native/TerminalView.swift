@@ -49,6 +49,10 @@ struct TerminalView: View {
                     lastScrollbackCount = emulator.scrollbackCount
                     lastTotalAppendedLines = emulator.totalAppendedLines
                     session.restart()
+                    // Same as the exited banner's restart: the
+                    // keyboard was resigned when the shell died,
+                    // restarting must bring it back.
+                    focusToken += 1
                 } label: { Image(systemName: "arrow.clockwise") }
                     .accessibilityLabel("重启会话")
                 Button {
@@ -116,6 +120,15 @@ struct TerminalView: View {
                 break
             }
         }
+        .onDisappear {
+            // A debounced resize must not fire SIGWINCH with
+            // this page's size after popping back to chat, and
+            // the keyboard catcher must not stay first
+            // responder under the chat composer.
+            resizeWork?.cancel()
+            resizeWork = nil
+            resignToken += 1
+        }
     }
 
     // MARK: - Canvas
@@ -170,7 +183,19 @@ struct TerminalView: View {
                 }
             }
             .contentShape(Rectangle())
-            .onTapGesture { focusToken += 1 }
+            .onTapGesture {
+                // No keyboard for a dead shell (same guard as
+                // the key bar): tapping the exited/failed
+                // canvas — including its banner outside the
+                // restart button — must not summon a keyboard
+                // whose keystrokes go nowhere.
+                switch session.state {
+                case .exited, .failed:
+                    break
+                case .idle, .starting, .running:
+                    focusToken += 1
+                }
+            }
             .gesture(scrollGesture)
             .onAppear { scheduleResize(size: geo.size) }
             .onChange(of: geo.size) { scheduleResize(size: $0) }

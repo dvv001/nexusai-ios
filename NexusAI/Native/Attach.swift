@@ -47,6 +47,7 @@ struct PendingAttachment: Identifiable, Sendable {
 /// Why an attachment was refused. `userMessage` is safe to show as-is.
 enum AttachRejection: Error, Equatable {
     case tooLarge(bytes: Int, limit: Int)
+    case totalTooLarge(limit: Int)
     case tooManyAttachments(limit: Int)
     case insufficientSpace(needed: Int64, available: Int64)
     case undecodableImage
@@ -57,6 +58,9 @@ enum AttachRejection: Error, Equatable {
         case .tooLarge(let bytes, let limit):
             return String(format: "附件约 %.1f MB，超过 %.0f MB 上限，未添加。",
                           Double(bytes) / (1024 * 1024),
+                          Double(limit) / (1024 * 1024))
+        case .totalTooLarge(let limit):
+            return String(format: "一条消息的附件总大小超过 %.0f MB 上限，未添加。",
                           Double(limit) / (1024 * 1024))
         case .tooManyAttachments(let limit):
             return "一条消息最多添加 \(limit) 个附件，未添加。"
@@ -81,6 +85,11 @@ enum AttachProcessor {
     static let maxAttachmentBytes = 50 * 1024 * 1024
     /// Attachments per message. Matches PhotosPicker maxSelectionCount.
     static let maxAttachmentsPerMessage = 10
+    /// Total staged bytes per message. Without this, 10 x 50 MB
+    /// files could be staged (and inbox-copied) in one message.
+    /// Callers pass `currentTotalBytes` (sum of staged ref sizes);
+    /// the default keeps old call sites compiling but unenforced.
+    static let maxTotalBytesPerMessage = 100 * 1024 * 1024
     /// Copy-failure fallback streams only files up to this size; a
     /// bigger file whose copyItem failed is refused instead of being
     /// pulled through memory.
@@ -89,13 +98,41 @@ enum AttachProcessor {
     static func inboxURL() -> URL {
         let url = ISHOffload.workspaceHostURL
             .appendingPathComponent("inbox", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: url, withIntermediateDirectories: true)
-        // Plaintext user files: keep out of iCloud/device backup
-        // from the moment the inbox exists, not only after the
-        // user happens to open Settings.
-        AppStore.excludeFromBackup(url)
+        // This is called in naming loops; only create + mark
+        // excluded-from-backup when missing (setResourceValues on
+        // every call is needless I/O). Plaintext user files stay
+        // out of iCloud/device backup from the moment the inbox
+        // exists, not only after the user opens Settings.
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.createDirectory(
+                at: url, withIntermediateDirectories: true)
+            AppStore.excludeFromBackup(url)
+        }
         return url
+    }
+
+    /// Delete inbox files for `refs` whose guestPath is not in
+    /// `keepingGuestPaths`. Containment is checked after symlink
+    /// resolution, so a crafted ref (/var/nexus/inbox/../secret, or
+    /// a symlink pointing out) never deletes outside the inbox.
+    /// Used by AppStore after load-cap drops and backup import;
+    /// ChatView's chip/session GC has its own equivalent.
+    static func removeUnreferencedInboxFiles(
+        _ refs: [AttachmentRef], keepingGuestPaths: Set<String>
+    ) {
+        let inboxResolved = inboxURL()
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        for ref in refs
+        where ref.guestPath.hasPrefix("/var/nexus/inbox/")
+            && !keepingGuestPaths.contains(ref.guestPath) {
+            let name = String(ref.guestPath.dropFirst("/var/nexus/inbox/".count))
+            guard !name.isEmpty, !name.contains("/") else { continue }
+            let dest = inboxURL().appendingPathComponent(name)
+            let resolved = dest.standardizedFileURL
+                .resolvingSymlinksInPath().path
+            guard resolved.hasPrefix(inboxResolved + "/") else { continue }
+            try? FileManager.default.removeItem(at: dest)
+        }
     }
 
     // MARK: - Validation (shared by every intake path)
@@ -104,13 +141,17 @@ enum AttachProcessor {
     /// `currentCount` already-staged attachments: count cap, single
     /// -file cap, and a free-space pre-check against the inbox volume.
     static func validate(byteCount: Int,
-                         currentCount: Int) -> AttachRejection? {
-        if byteCount < 0 { return .copyFailed }
+                         currentCount: Int,
+                         currentTotalBytes: Int = 0) -> AttachRejection? {
+        if byteCount < 0 || currentTotalBytes < 0 { return .copyFailed }
         if currentCount >= maxAttachmentsPerMessage {
             return .tooManyAttachments(limit: maxAttachmentsPerMessage)
         }
         if byteCount > maxAttachmentBytes {
             return .tooLarge(bytes: byteCount, limit: maxAttachmentBytes)
+        }
+        if currentTotalBytes > maxTotalBytesPerMessage - byteCount {
+            return .totalTooLarge(limit: maxTotalBytesPerMessage)
         }
         if let free = freeSpaceBytes(), Int64(byteCount) > free {
             return .insufficientSpace(needed: Int64(byteCount),
@@ -246,9 +287,11 @@ enum AttachProcessor {
             let fd = open(dest.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
             if fd < 0 { continue }
             do {
-                let reader = try FileHandle(forReadingFrom: url)
+                // Writer first: it owns the fd (closeOnDealloc), so
+                // a throwing reader init cannot leak the descriptor.
                 let writer = FileHandle(fileDescriptor: fd,
                                         closeOnDealloc: true)
+                let reader = try FileHandle(forReadingFrom: url)
                 var total = 0
                 while let chunk = try reader.read(upToCount: 256 * 1024),
                       !chunk.isEmpty {
@@ -511,6 +554,13 @@ enum AttachProcessor {
         case .rejected(let reason):
             return .failure(reason)
         case .encoded(let data, let ext, let inline, let note):
+            // Re-encoding can grow past the single-file cap even
+            // when the input was under it (e.g. PNG of a noisy
+            // 2048px photo); enforce the cap on what lands.
+            guard data.count <= maxAttachmentBytes else {
+                return .failure(.tooLarge(bytes: data.count,
+                                          limit: maxAttachmentBytes))
+            }
             guard let name = writeToInbox(data: data, base: base, ext: ext)
             else { return .failure(.copyFailed) }
             return .success(PendingAttachment(
@@ -518,6 +568,10 @@ enum AttachProcessor {
                 imageData: inline, note: note))
         case .stripped(let data, let ext, let note):
             // File-only: a stripped original is never inlined.
+            guard data.count <= maxAttachmentBytes else {
+                return .failure(.tooLarge(bytes: data.count,
+                                          limit: maxAttachmentBytes))
+            }
             guard let name = writeToInbox(data: data, base: base, ext: ext)
             else { return .failure(.copyFailed) }
             return .success(PendingAttachment(
@@ -543,10 +597,12 @@ enum AttachProcessor {
                            suggestedName: String,
                            kind: String,
                            currentInlineBytes: Int,
-                           currentCount: Int = 0)
+                           currentCount: Int = 0,
+                           currentTotalBytes: Int = 0)
         -> Result<PendingAttachment, AttachRejection> {
         if let rejection = validate(byteCount: data.count,
-                                    currentCount: currentCount) {
+                                    currentCount: currentCount,
+                                    currentTotalBytes: currentTotalBytes) {
             return .failure(rejection)
         }
         let source = CGImageSourceCreateWithData(data as CFData, nil)
@@ -596,7 +652,8 @@ enum AttachProcessor {
     /// whole file; other files are copied stream-wise by FileManager.
     static func saveResult(fileAt url: URL,
                            currentInlineBytes: Int,
-                           currentCount: Int = 0)
+                           currentCount: Int = 0,
+                           currentTotalBytes: Int = 0)
         -> Result<PendingAttachment, AttachRejection> {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -606,7 +663,8 @@ enum AttachProcessor {
             .fileSize
         if let fileSize,
            let rejection = validate(byteCount: fileSize,
-                                    currentCount: currentCount) {
+                                    currentCount: currentCount,
+                                    currentTotalBytes: currentTotalBytes) {
             return .failure(rejection)
         }
         if fileSize == nil, currentCount >= maxAttachmentsPerMessage {
@@ -625,11 +683,15 @@ enum AttachProcessor {
             // Size was maybe unknown up front (preserved/stripped
             // originals): enforce the cap on what actually landed.
             if case .success(let item) = result,
-               item.ref.sizeBytes > maxAttachmentBytes {
+               item.ref.sizeBytes > maxAttachmentBytes
+                || currentTotalBytes
+                    > maxTotalBytesPerMessage - item.ref.sizeBytes {
                 try? FileManager.default.removeItem(
                     at: inboxURL().appendingPathComponent(item.ref.name))
-                return .failure(.tooLarge(bytes: item.ref.sizeBytes,
-                                          limit: maxAttachmentBytes))
+                return .failure(item.ref.sizeBytes > maxAttachmentBytes
+                    ? .tooLarge(bytes: item.ref.sizeBytes,
+                                limit: maxAttachmentBytes)
+                    : .totalTooLarge(limit: maxTotalBytesPerMessage))
             }
             return result
         }
@@ -642,13 +704,15 @@ enum AttachProcessor {
                                        knownSize: fileSize) else {
             return .failure(.copyFailed)
         }
-        if copied.size > maxAttachmentBytes {
+        if copied.size > maxAttachmentBytes
+            || currentTotalBytes > maxTotalBytesPerMessage - copied.size {
             // Size was unknown up front and it turned out oversized:
             // remove our copy rather than keep an over-limit file.
             try? FileManager.default.removeItem(
                 at: inboxURL().appendingPathComponent(copied.name))
-            return .failure(.tooLarge(bytes: copied.size,
-                                      limit: maxAttachmentBytes))
+            return .failure(copied.size > maxAttachmentBytes
+                ? .tooLarge(bytes: copied.size, limit: maxAttachmentBytes)
+                : .totalTooLarge(limit: maxTotalBytesPerMessage))
         }
         return .success(PendingAttachment(
             ref: makeRef(name: copied.name, size: copied.size, kind: kind),
@@ -689,11 +753,15 @@ struct CameraPicker: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIImagePickerController,
-                                context: Context) {}
+                                context: Context) {
+        // SwiftUI may rebuild the representable with fresh closures;
+        // the coordinator must not fire the stale ones.
+        context.coordinator.parent = self
+    }
 
     final class Coordinator: NSObject, UIImagePickerControllerDelegate,
                              UINavigationControllerDelegate {
-        let parent: CameraPicker
+        var parent: CameraPicker
         init(_ parent: CameraPicker) { self.parent = parent }
 
         func imagePickerController(

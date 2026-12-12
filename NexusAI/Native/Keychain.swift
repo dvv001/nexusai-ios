@@ -27,9 +27,16 @@ import Security
 enum KeychainStore {
     private static let service = "com.nexusai.provider-keys"
 
+    /// Bounds matching AppStore normalization (provider id) and a
+    /// generous ceiling for real API keys / JWT-style tokens, so a
+    /// pasted document cannot become a multi-MB Keychain item.
+    static let maxProviderIdChars = 200
+    static let maxKeyChars = 16_384
+
     enum KeychainError: Error, LocalizedError {
         case emptyProviderId
         case invalidData
+        case tooLong
         case status(OSStatus)
 
         var errorDescription: String? {
@@ -38,11 +45,21 @@ enum KeychainStore {
                 return "服务商 ID 为空，无法操作钥匙串"
             case .invalidData:
                 return "钥匙串里存的 Key 数据损坏（不是有效文本）"
+            case .tooLong:
+                return "Key 或服务商 ID 过长，未写入钥匙串"
             case .status(let status):
                 let detail = SecCopyErrorMessageString(status, nil) as String?
                 return "钥匙串操作失败（\(status)）\(detail.map { "：\($0)" } ?? "")"
             }
         }
+    }
+
+    /// Write-side id check. Reads/deletes deliberately accept
+    /// over-long legacy ids so orphan cleanup can still remove them.
+    private static func idError(_ providerId: String) -> KeychainError? {
+        if providerId.isEmpty { return .emptyProviderId }
+        if providerId.count > maxProviderIdChars { return .tooLong }
+        return nil
     }
 
     private static func baseQuery(providerId: String) -> [String: Any] {
@@ -56,7 +73,8 @@ enum KeychainStore {
     /// Set (or, for an empty key, delete) a provider's key.
     static func setResult(key: String, providerId: String) -> Result<Void, KeychainError> {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !providerId.isEmpty else { return .failure(.emptyProviderId) }
+        if let error = idError(providerId) { return .failure(error) }
+        guard trimmed.count <= maxKeyChars else { return .failure(.tooLong) }
         guard !trimmed.isEmpty else { return deleteResult(providerId: providerId) }
         guard let data = trimmed.data(using: .utf8) else { return .failure(.invalidData) }
 

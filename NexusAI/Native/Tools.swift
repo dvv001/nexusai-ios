@@ -192,7 +192,29 @@ enum AgentTools {
 
     static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp",
+        "tif", "tiff",
     ]
+
+    /// Canonical guest spelling for an image path, so the
+    /// attachment mounted by the engine and the path the chat UI
+    /// rescans out of the tool text dedupe to ONE preview (the UI
+    /// dedupes by exact string): /root/workspace and nexus://
+    /// fold to /var/nexus, a relative path resolves under
+    /// /var/nexus. /var/external keeps its spelling (the text
+    /// scan below recognises it too).
+    static func canonicalImagePath(_ path: String) -> String {
+        var path = path.trimmingCharacters(in: .whitespaces)
+        if path.hasPrefix("nexus://") {
+            path = "/var/nexus/" + String(path.dropFirst("nexus://".count))
+        } else if path == "/root/workspace" {
+            path = "/var/nexus"
+        } else if path.hasPrefix("/root/workspace/") {
+            path = "/var/nexus" + String(path.dropFirst("/root/workspace".count))
+        } else if !path.hasPrefix("/") {
+            path = "/var/nexus/" + path
+        }
+        return path
+    }
 
     static func isImagePath(_ path: String) -> Bool {
         imageExtensions.contains(
@@ -204,15 +226,24 @@ enum AgentTools {
     /// never renders a broken preview. Handles /var/nexus/...,
     /// /root/workspace/... and nexus://... spellings.
     static func existingImagePaths(in text: String) -> [String] {
-        // Scan only the tail of a huge result: the produced-image
-        // path is printed at the end, and a full regex pass over
-        // megabytes on the main actor is jank.
-        let text = text.count > 16_000 ? String(text.suffix(16_000)) : text
-        guard text.contains("nexus") else { return [] }
+        // Scan head + tail of a huge result: the produced-image
+        // path is usually printed at the end, but a command that
+        // prints the path first and then dumps >16k of output
+        // would lose it to a tail-only scan (and the engine's
+        // capResult keeps head+tail, so the UI rescan of the
+        // persisted text must agree with this scan). A full regex
+        // pass over megabytes on the main actor is jank.
+        let text = text.count > 32_000
+            ? String(text.prefix(16_000)) + "\n" + String(text.suffix(16_000))
+            : text
+        guard text.contains("nexus") || text.contains("/var/external")
+        else { return [] }
         var found: [String] = []
-        let pattern = "(?:/var/nexus|/root/workspace|nexus://)"
+        // The (?![\w.]) boundary stops "/var/nexus/a.png.bak" (or
+        // "a.png2") matching the different, existing "a.png".
+        let pattern = "(?:/var/nexus|/root/workspace|/var/external|nexus://)"
             + "[^\\s\"')\\]，。；：、<>]+?\\."
-            + "(?:png|jpe?g|gif|webp|heic|heif|bmp)"
+            + "(?:png|jpe?g|gif|webp|heic|heif|bmp|tiff?)(?![\\w.])"
         guard let regex = try? NSRegularExpression(
             pattern: pattern, options: [.caseInsensitive]) else {
             return []
@@ -220,15 +251,7 @@ enum AgentTools {
         let range = NSRange(text.startIndex..., in: text)
         for match in regex.matches(in: text, range: range) {
             guard let r = Range(match.range, in: text) else { continue }
-            var path = String(text[r])
-            if path.hasPrefix("nexus://") {
-                path = "/var/nexus/"
-                    + String(path.dropFirst("nexus://".count))
-            }
-            if path.hasPrefix("/root/workspace") {
-                path = "/var/nexus"
-                    + String(path.dropFirst("/root/workspace".count))
-            }
+            let path = canonicalImagePath(String(text[r]))
             guard !found.contains(path),
                   let host = ISHOffload.hostPath(forGuestPath: path),
                   FileManager.default.fileExists(atPath: host)
@@ -440,9 +463,23 @@ enum AgentTools {
         // screenshot, ffmpeg frame, generated chart...) gets a real
         // in-chat preview; tell the model so it never fabricates
         // "already opened it for you".
-        if outcome.imagePaths.isEmpty {
-            outcome.imagePaths = existingImagePaths(in: outcome.text)
+        // Merge preset paths (file_read) with scanned ones, all
+        // canonicalised + existence-checked + deduped: a preset
+        // "/root/workspace/a.png" or relative "browser/a.png"
+        // mounted verbatim would not string-match the UI's text
+        // rescan ("/var/nexus/a.png") and the same image would
+        // preview twice in the turn grouping.
+        var mergedPaths: [String] = []
+        for raw in outcome.imagePaths + existingImagePaths(in: outcome.text) {
+            let path = canonicalImagePath(raw)
+            guard !mergedPaths.contains(path),
+                  let host = ISHOffload.hostPath(forGuestPath: path),
+                  FileManager.default.fileExists(atPath: host)
+            else { continue }
+            mergedPaths.append(path)
+            if mergedPaths.count >= 6 { break }
         }
+        outcome.imagePaths = mergedPaths
         if !outcome.imagePaths.isEmpty {
             outcome.text += "\n[图片预览已显示在聊天中，用户能直接看到，"
                 + "点开可全屏查看/分享/存相册："
@@ -538,9 +575,24 @@ enum AgentTools {
                 return ToolOutcome(text: "定时任务缺少 title/prompt，未创建。", isError: true)
             }
             var weekdays: [Int] = []
-            if let raw = args["weekdays"] as? [Any] {
-                weekdays = raw.compactMap { ($0 as? NSNumber)?.intValue }
-                    .filter { (1...7).contains($0) }
+            if let rawWeekdays = args["weekdays"] {
+                // Present but malformed (e.g. "1,2" string, or
+                // out-of-range numbers) must fail loudly: silently
+                // dropping it created a DAILY task the user never
+                // asked for.
+                guard let raw = rawWeekdays as? [Any] else {
+                    return ToolOutcome(
+                        text: "weekdays 须为数字数组（1=周日…7=周六），未创建。",
+                        isError: true)
+                }
+                let parsed = raw.compactMap { ($0 as? NSNumber)?.intValue }
+                guard parsed.count == raw.count,
+                      parsed.allSatisfy({ (1...7).contains($0) }) else {
+                    return ToolOutcome(
+                        text: "weekdays 含无效值（须 1=周日…7=周六），未创建。",
+                        isError: true)
+                }
+                weekdays = Array(Set(parsed)).sorted()
             }
             let task = ISHScheduler.shared.create(
                 title: title, kind: "prompt", payload: prompt,
@@ -648,8 +700,17 @@ enum AgentTools {
         let actions = ["navigate", "snapshot", "screenshot", "click", "type",
                        "fill", "extract", "tabs", "back", "forward",
                        "reload", "show", "hide"]
-        let rawAction = (args["action"] as? String) ?? "snapshot"
-        let action = actions.contains(rawAction) ? rawAction : "snapshot"
+        let rawAction = ((args["action"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        // Unknown/missing action must fail loudly: silently
+        // substituting snapshot made the model believe its click/
+        // navigate happened and act on a page it never opened.
+        guard actions.contains(rawAction) else {
+            return ToolOutcome(
+                text: "browser_use action 无效：「\(rawAction)」。可用：\(actions.joined(separator: "|"))，未执行。",
+                isError: true)
+        }
+        let action = rawAction
         if action == "show" {
             let shown = ISHBrowserManager.shared.present()
             return ToolOutcome(text: shown

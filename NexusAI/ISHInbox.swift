@@ -90,7 +90,7 @@ final class ISHInbox {
             }
             pendingExternalQueue.append(PendingExternal(
                 id: UUID().uuidString,
-                title: title,
+                title: String(title.prefix(256)),
                 body: String(body.prefix(Self.maxPromptChars)),
                 action: action))
             if pendingExternalQueue.count == 1 {
@@ -183,8 +183,17 @@ final class ISHInbox {
                     + "\n…[提示词过长，已截断]"
             }
             if !attachmentGuestPaths.isEmpty {
+                // Cap the path list too: it was appended after the
+                // text cap, so unbounded paths blew past it.
+                let paths = attachmentGuestPaths.prefix(20).map {
+                    String($0.prefix(1024))
+                }
                 fullText += "\n\n沙盒路径："
-                    + attachmentGuestPaths.joined(separator: ", ")
+                    + paths.joined(separator: ", ")
+                if fullText.count > Self.maxPromptChars + 4096 {
+                    fullText = String(
+                        fullText.prefix(Self.maxPromptChars + 4096))
+                }
             }
             queue.append(QueuedPrompt(
                 id: UUID().uuidString,
@@ -202,6 +211,9 @@ final class ISHInbox {
         }
     }
 
+    /// Main-queue confined re-entrancy guard for flush().
+    private var flushing = false
+
     /// Dispatch queued prompts one at a time, removing (and
     /// persisting) each item only after its own dispatch returns.
     /// The old batch flush dispatched everything and removed the
@@ -213,6 +225,14 @@ final class ISHInbox {
     /// any remainder is flushed on the next main-queue turn.
     func flush() {
         onMain { [self] in
+            // A handler that enqueues synchronously re-enters flush
+            // via enqueuePrompt; without this guard each nested
+            // flush dispatched one more item and recursed until the
+            // stack gave out, despite the per-flush bound. The
+            // outer loop picks the new items up itself.
+            guard !flushing else { return }
+            flushing = true
+            defer { flushing = false }
             var dispatched = 0
             while !queue.isEmpty, dispatched < Self.maxQueued {
                 guard onNativePrompt != nil || evaluator != nil else {
@@ -286,12 +306,20 @@ final class ISHInbox {
         guard let data = try? Data(contentsOf: file) else { return [] }
         if let decoded = try? JSONDecoder().decode([QueuedPrompt].self,
                                                    from: data) {
-            // Enforce today's caps on yesterday's file too.
+            // Enforce today's caps on yesterday's file too, and
+            // re-key duplicate ids: flush removes by id, so two
+            // items sharing one would drop the undispatched twin.
+            var seenIDs: Set<String> = []
             return decoded.suffix(maxQueued).map { item in
                 var item = item
                 if item.text.count > maxPromptChars {
                     item.text = String(item.text.prefix(maxPromptChars))
                 }
+                item.source = String(item.source.prefix(128))
+                if item.id.isEmpty || seenIDs.contains(item.id) {
+                    item.id = UUID().uuidString
+                }
+                seenIDs.insert(item.id)
                 return item
             }
         }
@@ -369,15 +397,22 @@ final class ISHInbox {
                   !text.trimmingCharacters(in: .whitespacesAndNewlines)
                       .isEmpty else { return false }
             let source = query["source"] ?? "url"
+            // run=0 was documented but ignored (always autoRun).
+            // Note: the native handler receives text only, so in the
+            // native UI this still runs on arrival; autoRun=false is
+            // honoured on the web-evaluator path.
+            let autoRun = query["run"] != "0" && query["run"] != "false"
             requestExternalConfirmation(
                 title: "外部请求：发送提示词",
                 body: text) { [weak self] in
-                self?.enqueuePrompt(text, source: source, autoRun: true)
+                self?.enqueuePrompt(text, source: source,
+                                    autoRun: autoRun)
             }
             return true
 
         case "shell":
             guard let command = query["command"],
+                  command.count <= Self.maxPromptChars,
                   !command.trimmingCharacters(in: .whitespacesAndNewlines)
                       .isEmpty else { return false }
             requestExternalConfirmation(
@@ -389,7 +424,17 @@ final class ISHInbox {
 
         case "share":
             if query["pasteboard"] == "1" {
-                consumePasteboard()
+                // Any app/page can open this URL; reading the
+                // pasteboard into an auto-running prompt needs the
+                // same confirmation as prompt/shell requests. The
+                // body deliberately does not preview clipboard
+                // contents in the alert.
+                requestExternalConfirmation(
+                    title: "外部请求：读取剪贴板",
+                    body: "将读取剪贴板内容（文字或图片）并作为"
+                        + "提示词发送给智能体。") { [weak self] in
+                    self?.consumePasteboard()
+                }
             } else {
                 // id, when present, is only a hint: consume everything
                 // pending so an earlier missed share is not stranded.

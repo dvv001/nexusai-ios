@@ -102,6 +102,12 @@ enum ISHOffload {
                 }
             } else if let eq = arg.firstIndex(of: "="),
                       arg.hasPrefix("--"),
+                      knownBool.contains(String(arg[..<eq])) {
+                // --flag=true for a boolean flag: report it instead
+                // of silently treating it as a positional argument.
+                if args.unknown == nil { args.unknown = arg }
+            } else if let eq = arg.firstIndex(of: "="),
+                      arg.hasPrefix("--"),
                       valueOptions.contains(String(arg[..<eq])) {
                 args.values[String(arg[..<eq])] =
                     String(arg[arg.index(after: eq)...])
@@ -133,8 +139,13 @@ enum ISHOffload {
          "data": data, "timestamp": isoNow()]
     }
 
+    /// Returns false when the payload was not JSON-serializable
+    /// (NaN/Inf numbers, Date/URL values slipped into data): the
+    /// internal_error envelope is emitted instead, and callers must
+    /// not report success for it.
+    @discardableResult
     static func emit(_ fd: Int32, _ body: [String: Any],
-                     compact: Bool, quiet: Bool) {
+                     compact: Bool, quiet: Bool) -> Bool {
         // quiet: data only on success, error only on failure (Minis shape).
         let payload: Any = quiet ? (body["data"] ?? body["error"] ?? body)
                                  : body
@@ -144,18 +155,19 @@ enum ISHOffload {
                 withJSONObject: payload, options: options) else {
             writeAll(fd, "{\"ok\":false,\"error\":{\"code\":\"internal_error\","
                          + "\"message\":\"JSON 序列化失败\"}}\n")
-            return
+            return false
         }
         writeAll(fd, data)
         writeAll(fd, "\n")
+        return true
     }
 
-    /// Emit success envelope and return 0.
+    /// Emit success envelope and return 0 (1 if serialization failed
+    /// and an internal_error envelope went out instead).
     static func succeed(tool: String, action: String, stdoutFd: Int32,
                         data: [String: Any], args: Args) -> Int32 {
         emit(stdoutFd, envelope(tool: tool, action: action, data: data),
-             compact: args.compact, quiet: args.quiet)
-        return 0
+             compact: args.compact, quiet: args.quiet) ? 0 : 1
     }
 
     /// Emit error envelope and return the error's exit code.
@@ -206,12 +218,16 @@ enum ISHOffload {
             // must not spin or wedge the guest thread forever.
             let deadline = Date().addingTimeInterval(5)
             while offset < data.count {
+                // Deadline on every path: EINTR storms and
+                // zero-length writes used to spin here unbounded.
+                if Date() >= deadline { break }
                 let written = Darwin.write(fd, base + offset,
                                            data.count - offset)
                 if written > 0 {
                     offset += written
                     continue
                 }
+                if written == 0 { break }
                 if written < 0, errno == EINTR { continue }
                 if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
                     if Date() >= deadline { break }
@@ -252,6 +268,13 @@ enum ISHOffload {
                               _ start: (@escaping (T) -> Void) -> Void) -> T? {
         let box = AwaitBox<T>()
         start { box.complete($0) }
+        // A completion that already fired (synchronously, or while
+        // start() itself blocked past the deadline) is a result,
+        // not a timeout: check before discarding it.
+        box.lock.lock()
+        let already = box.value
+        box.lock.unlock()
+        if already != nil { return already }
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 { return nil }
         _ = box.semaphore.wait(timeout: .now() + remaining)
@@ -324,7 +347,22 @@ enum ISHOffload {
                     base.appendingPathComponent(rest), in: base)
             }
         }
-        if path.hasPrefix("/") { return nil }
+        if path.hasPrefix("/") {
+            // Already-translated host path (the engine rewrites
+            // bind-mount argv paths before the handler sees them):
+            // accept it only when it is contained in a known base,
+            // with the same symlink-aware check. Anything else
+            // absolute is inside the fakefs rootfs or outside our
+            // mounts and stays unresolvable.
+            let candidate = URL(fileURLWithPath: path)
+            for (_, base) in prefixes {
+                if let resolved = resolvedContained(candidate,
+                                                     in: base) {
+                    return resolved
+                }
+            }
+            return nil
+        }
         // Relative path: resolve inside the workspace. An empty or
         // "." path is the workspace itself.
         if path.isEmpty || path == "." {

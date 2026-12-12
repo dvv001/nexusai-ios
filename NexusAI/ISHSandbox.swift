@@ -53,6 +53,8 @@ struct ShellResult: Sendable {
     let stderr: String
     let exitCode: Int
     let timedOut: Bool
+    /// Bridge execution time only; queue wait and first-boot time
+    /// are not included.
     let durationMs: Int
     /// True if either stream was truncated, at the bridge byte cap or at
     /// the model-visible char cap.
@@ -307,6 +309,10 @@ final class ISHSandbox {
     /// unspecified (boot queue / timer queue); hop for UI.
     func ensureBooted(timeout: TimeInterval = 120,
                       completion: @escaping (Result<Void, SandboxError>) -> Void) {
+        // A NaN/infinite timeout would poison the asyncAfter
+        // deadlines below; clamp to a sane finite budget.
+        let timeout = timeout.isFinite
+            ? min(max(timeout, 1), 600) : 120
         switch claimBoot() {
         case .booted:
             completion(.success(()))
@@ -447,7 +453,8 @@ final class ISHSandbox {
         -> SandboxExecHandle
     {
         let handle = SandboxExecHandle()
-        let clampedTimeout = min(max(timeout, 1), 300)
+        let clampedTimeout = timeout.isFinite
+            ? min(max(timeout, 1), 300) : 60
         let job = Job(command: command, timeout: clampedTimeout,
                       completion: completion)
         // Non-zero token identifying this job to the bridge, so a
@@ -458,6 +465,15 @@ final class ISHSandbox {
         jobsLock.lock()
         if pendingJobs.count >= Self.maxPendingJobs {
             jobsLock.unlock()
+            // Still honour cancellation: without a cancel action a
+            // handle cancelled in this window silently produced the
+            // queue-full failure instead of a cancelled result.
+            handle.setCancelAction { [weak job] in
+                job?.finish(.success(ShellResult(
+                    stdout: "", stderr: "命令已取消（未执行）\n",
+                    exitCode: -1, timedOut: false, durationMs: 0,
+                    truncated: false, cancelled: true)))
+            }
             // Fail fast on a utility queue, never inline on the caller.
             DispatchQueue.global(qos: .utility).async {
                 job.finish(.failure(.queueFull))
@@ -519,15 +535,12 @@ final class ISHSandbox {
             return
         }
 
-        let bootStarted = Date()
         if let error = bootBlocking(
             deadline: Date().addingTimeInterval(
                 max(job.timeout - queueWait, 30))) {
             job.finish(.failure(error))
             return
         }
-        let bootDuration = Date().timeIntervalSince(bootStarted)
-
         if job.wasCancelRequested {
             job.finish(.success(ShellResult(
                 stdout: "", stderr: "命令已取消（未执行）\n",
@@ -537,10 +550,10 @@ final class ISHSandbox {
             return
         }
 
-        // Remaining execution budget: total minus queue wait. Boot
-        // time is excluded (one-time install), with a 10 s floor so a
-        // long queue wait cannot leave a zero budget either.
-        _ = bootDuration
+        // Remaining execution budget: total minus queue wait (which
+        // was measured before boot, so one-time install/boot time is
+        // excluded), with a 10 s floor so a long queue wait cannot
+        // leave a zero budget either.
         let remaining = max(job.timeout - queueWait, 10)
 
         emit(SandboxEvent(kind: .started, command: job.command,

@@ -271,8 +271,13 @@ private struct ProvidersView: View {
                         .disabled(store.providers.count <= 1)
                         if provider.id != store.activeProviderId {
                             Button {
+                                let previousActive = store.activeProviderId
                                 store.activeProviderId = provider.id
                                 if !store.save(force: true) {
+                                    // Refused (read-only): roll memory
+                                    // back so UI never shows a switch
+                                    // that will revert on restart.
+                                    store.activeProviderId = previousActive
                                     alertMessage = store.lastSaveError ?? "保存失败"
                                 }
                             } label: {
@@ -570,6 +575,14 @@ private struct ProviderEditView: View {
                 errorMessage = store.lastSaveError ?? "落盘失败，未保存"
                 return
             }
+            // The provider may have been deleted/replaced (import)
+            // while the save was in flight; writing its key then
+            // would create an orphan secret for a gone provider.
+            guard store.providers.contains(where: { $0.id == draft.id }) else {
+                isSaving = false
+                errorMessage = "这个服务商在保存期间已被删除，未写入 Key。请关闭后重新打开。"
+                return
+            }
             if shouldTouchKey {
                 let result: Result<Void, KeychainStore.KeychainError>
                 if key.isEmpty {
@@ -836,6 +849,7 @@ private struct SkillEditView: View {
         return value
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: "\\", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespaces)
     }
 
@@ -923,6 +937,12 @@ private struct SkillEditView: View {
                     + "或从列表打开它编辑。"
                 return
             }
+        }
+        // Same ceiling as the load path: a huge paste must not
+        // create a skill file the editor itself refuses to reopen.
+        guard content.utf8.count <= 2 * 1024 * 1024 else {
+            errorMessage = "技能内容超过 2 MB，未保存。"
+            return
         }
         do {
             try content.write(to: url, atomically: true, encoding: .utf8)
@@ -1035,6 +1055,12 @@ private struct SoulView: View {
             } else {
                 savedFlash = false
                 saveError = store.lastSaveError ?? "保存失败"
+                // Roll the unsaved text out of live memory (unless
+                // something newer landed meanwhile), so a later
+                // unrelated save cannot persist a rejected edit.
+                if store.soul == savedText {
+                    store.soul = baseline
+                }
             }
         }
     }
@@ -1164,8 +1190,10 @@ private struct MemoryView: View {
         var seen = 0
         for index in store.memories.indices where store.memories[index] == row.text {
             if seen == row.occurrence {
+                let previous = store.memories
                 store.memories.remove(at: index)
                 if !store.save(force: true) {
+                    store.memories = previous
                     alertMessage = store.lastSaveError ?? "保存失败"
                 }
                 return
@@ -1237,6 +1265,7 @@ private struct MemoryEditView: View {
     private func save() {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
+        let previousMemories = store.memories
         if let original = item.originalText {
             // Re-resolve the stable identity; if it vanished while
             // editing, append as new instead of overwriting whatever
@@ -1258,6 +1287,10 @@ private struct MemoryEditView: View {
         if store.save(force: true) {
             dismiss()
         } else {
+            // Refused save must not leave the edit in live memory:
+            // cancelling the sheet would otherwise keep it, and a
+            // later save would persist a cancelled change.
+            store.memories = previousMemories
             errorMessage = store.lastSaveError ?? "保存失败"
         }
     }
@@ -1339,8 +1372,10 @@ private struct EnvView: View {
                 isPresented: pendingDeleteBinding, titleVisibility: .visible) {
                 Button("删除", role: .destructive) {
                     if let key = pendingDeleteKey {
+                        let previousEnv = store.envVars
                         store.envVars.removeValue(forKey: key)
                         if !store.save(force: true) {
+                            store.envVars = previousEnv
                             alertMessage = store.lastSaveError ?? "保存失败"
                         }
                     }
@@ -1465,6 +1500,7 @@ private struct EnvEditView: View {
             errorMessage = "变量 \(k) 已存在，未覆盖。换个名字，或先删除已有的。"
             return
         }
+        let previousEnv = store.envVars
         if let original = item.originalKey, original != k {
             store.envVars.removeValue(forKey: original)
         }
@@ -1472,6 +1508,7 @@ private struct EnvEditView: View {
         if store.save(force: true) {
             dismiss()
         } else {
+            store.envVars = previousEnv
             errorMessage = store.lastSaveError ?? "保存失败"
         }
     }
@@ -1522,7 +1559,8 @@ private struct StorageView: View {
                     + "旧对话里引用这些文件的结果将无法再打开全文。"
             case .inbox:
                 return "只删除 /var/nexus/inbox/ 顶层附件文件，子文件夹不动。"
-                    + "旧对话里的附件缩略图将不再显示。"
+                    + "旧对话里的附件缩略图将不再显示，"
+                    + "输入框里还没发送的附件也会失效。"
             }
         }
         func matches(_ url: URL) -> Bool {
@@ -1873,7 +1911,7 @@ private struct BackupView: View {
             } label: {
                 Label("清除钥匙串残留", systemImage: "trash")
             }
-            .disabled((orphanKeyCount ?? 0) == 0)
+            .disabled(isWorking || (orphanKeyCount ?? 0) == 0)
         }
     }
 
@@ -2096,6 +2134,23 @@ private struct PermissionsView: View {
                               detail: "语音输入与录音转写")
                 permissionRow(icon: "doc.fill", color: .indigo, title: "文件",
                               detail: "选择文件发给智能体；导出/导入备份")
+                permissionRow(icon: "calendar", color: .red, title: "日历与提醒事项",
+                              detail: "智能体通过 apple-calendar / apple-reminders 读写日程")
+                permissionRow(icon: "person.crop.circle.fill", color: .gray,
+                              title: "通讯录",
+                              detail: "智能体通过 apple-contacts 查找联系人")
+                permissionRow(icon: "waveform", color: .purple, title: "语音识别",
+                              detail: "智能体通过 apple-listen 把语音转成文字")
+                permissionRow(icon: "music.note", color: .pink, title: "媒体库",
+                              detail: "智能体通过 apple-music 查看和控制播放")
+                permissionRow(icon: "antenna.radiowaves.left.and.right",
+                              color: .blue, title: "蓝牙",
+                              detail: "智能体通过 apple-bluetooth 查看附近设备")
+                permissionRow(icon: "wifi", color: .teal, title: "本地网络",
+                              detail: "智能体连接局域网内的设备和文件服务")
+                permissionRow(icon: "heart.fill", color: .red,
+                              title: "健康 / HomeKit / NFC",
+                              detail: "免费签名可能不可用，调用时会如实说明")
             }
             Section {
                 Button {

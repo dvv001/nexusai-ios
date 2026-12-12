@@ -33,13 +33,23 @@ struct ChatSession: Codable, Identifiable, Equatable, Hashable, Sendable {
          messages: [ChatMessage] = []) {
         self.id = id
         self.title = title
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
+        self.createdAt = ChatSession.clampMs(createdAt)
+        self.updatedAt = ChatSession.clampMs(updatedAt)
         self.messages = messages
     }
 
     static func nowMs() -> Double {
         return Date().timeIntervalSince1970 * 1000
+    }
+
+    /// Timestamps must stay finite and in a sane range: a hand-edited
+    /// or imported 1e999 decodes to +inf, which then makes every
+    /// JSONEncoder save throw (non-conforming float) forever and
+    /// breaks ordering comparisons. Non-finite becomes "now",
+    /// out-of-range clamps to [1970, 2100].
+    static func clampMs(_ value: Double) -> Double {
+        guard value.isFinite else { return nowMs() }
+        return min(max(value, 0), 4_102_444_800_000)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -50,8 +60,11 @@ struct ChatSession: Codable, Identifiable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新对话"
-        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? ChatSession.nowMs()
-        updatedAt = try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? createdAt
+        createdAt = ChatSession.clampMs(
+            try c.decodeIfPresent(Double.self, forKey: .createdAt)
+                ?? ChatSession.nowMs())
+        updatedAt = ChatSession.clampMs(
+            try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? createdAt)
         messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
     }
 }
@@ -74,6 +87,19 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
     var quoteText: String?
     var quoteRole: String?
 
+    /// Only the four known roles may persist. A stored "system"
+    /// message would be an injection vector if any history builder
+    /// ever forwarded it verbatim; it becomes a display-only
+    /// system-note, anything else unknown becomes assistant
+    /// (matching the backup importer's conversion).
+    static func normalizedRole(_ role: String) -> String {
+        switch role {
+        case "user", "assistant", "tool", "system-note": return role
+        case "system": return "system-note"
+        default: return "assistant"
+        }
+    }
+
     init(id: String = UUID().uuidString,
          role: String,
          text: String = "",
@@ -86,12 +112,12 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
          quoteText: String? = nil,
          quoteRole: String? = nil) {
         self.id = id
-        self.role = role
+        self.role = ChatMessage.normalizedRole(role)
         self.text = text
         self.toolCalls = toolCalls
         self.toolCallId = toolCallId
         self.toolName = toolName
-        self.createdAt = createdAt
+        self.createdAt = ChatSession.clampMs(createdAt)
         self.attachments = attachments
         self.reaction = reaction
         self.quoteText = quoteText
@@ -106,12 +132,15 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "assistant"
+        role = ChatMessage.normalizedRole(
+            try c.decodeIfPresent(String.self, forKey: .role) ?? "assistant")
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
         toolCalls = try c.decodeIfPresent([ToolCallRecord].self, forKey: .toolCalls) ?? []
         toolCallId = try c.decodeIfPresent(String.self, forKey: .toolCallId)
         toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
-        createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? ChatSession.nowMs()
+        createdAt = ChatSession.clampMs(
+            try c.decodeIfPresent(Double.self, forKey: .createdAt)
+                ?? ChatSession.nowMs())
         attachments = try c.decodeIfPresent([AttachmentRef].self, forKey: .attachments) ?? []
         reaction = try c.decodeIfPresent(String.self, forKey: .reaction)
         quoteText = try c.decodeIfPresent(String.self, forKey: .quoteText)
@@ -144,7 +173,14 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
         self.argumentsJSON = argumentsJSON
         self.resultPreview = resultPreview
         self.durationMs = durationMs.map { min(max(0, $0), 86_400_000) }
-        self.status = status
+        self.status = ToolCallRecord.normalizedStatus(status)
+    }
+
+    static func normalizedStatus(_ status: String) -> String {
+        switch status {
+        case "running", "done", "error", "blocked": return status
+        default: return "done"
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -159,7 +195,8 @@ struct ToolCallRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
         argumentsJSON = try c.decodeIfPresent(String.self, forKey: .argumentsJSON) ?? "{}"
         resultPreview = try c.decodeIfPresent(String.self, forKey: .resultPreview)
         durationMs = (try c.decodeIfPresent(Int.self, forKey: .durationMs)).map { min(max(0, $0), 86_400_000) }
-        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "done"
+        status = ToolCallRecord.normalizedStatus(
+            try c.decodeIfPresent(String.self, forKey: .status) ?? "done")
     }
 }
 

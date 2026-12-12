@@ -25,7 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface ISHShellResult : NSObject
 
 /// Guest exit code (0-255), 128+signal if killed by a signal, or -1 when
-/// the command timed out or never launched.
+/// the command timed out, was cancelled/resource-killed, or never launched.
 @property (nonatomic, readonly) int exitCode;
 /// YES if the timeout fired and the process group was killed.
 @property (nonatomic, readonly) BOOL timedOut;
@@ -71,10 +71,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// Run one shell command via /bin/sh in the guest and block until it exits
 /// or the timeout fires. The command runs with cwd /root and stdin from
 /// /dev/null. Output is captured through host pipes, capped at outputCap
-/// bytes per stream. On timeout the whole guest process group is killed
-/// (SIGTERM, then SIGKILL) and partial output is returned with
-/// timedOut=YES and exitCode=-1. Serial background queue only; the caller
-/// serializes commands (single kernel, jetsam budget on a 4 GB phone).
+/// bytes per stream (clamped to 16 MB; timeout is clamped to
+/// 0.1...3600 s, non-finite timeout means 60 s). On timeout the whole
+/// guest process group is killed (SIGTERM, then SIGKILL) and partial
+/// output is returned with timedOut=YES and exitCode=-1. Call from a
+/// background queue only, never main; the bridge serializes concurrent
+/// executeCommand: calls internally (single kernel, jetsam budget on a
+/// 4 GB phone), so a second caller blocks until the first returns.
 - (ISHShellResult *)executeCommand:(NSString *)command
                            timeout:(NSTimeInterval)timeout
                          outputCap:(NSUInteger)outputCap;
@@ -160,9 +163,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// across restarts, and echoed on every callback.
 @property (nonatomic, readonly) uint64_t terminalGeneration;
 
-/// Start the terminal shell for `generation` (must be non-zero;
-/// generation 0 is reserved for the legacy wrappers' "whatever is
-/// current"). Atomic: concurrent
+/// Start the terminal shell for `generation` (must be non-zero and
+/// strictly greater than every generation that has ever run in this
+/// process; generation 0 is reserved for the legacy wrappers'
+/// "whatever is current", and a stale/replayed generation is refused
+/// so its queued input/output can never become valid again). Atomic:
+/// concurrent
 /// starts are serialized, and starting a different generation while a
 /// session is alive (or still terminating) fails with an explicit
 /// error instead of orphaning the old shell — terminate the old
@@ -199,6 +205,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// when the bounded kill budget expires with residuals. Restart flows
 /// must wait for this completion instead of sleeping a guessed delay.
 /// Terminating an already-dead/superseded generation completes YES.
+/// Generation 0 terminates whatever session is current at call time;
+/// the captured incarnation is what gets killed/cleared, never a
+/// successor that started while the kill was in flight.
 - (void)terminateTerminalSessionWithGeneration:(uint64_t)generation
                                     completion:(void (^)(BOOL confirmed))completion;
 

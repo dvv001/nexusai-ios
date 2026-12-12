@@ -275,6 +275,11 @@ static void nexus_register_offload_commands(void) {
 @property (nonatomic) BOOL resultResourceLimited;
 @property (nonatomic, strong, nullable) NSString *resultLimitNote;
 @property (nonatomic) BOOL resultKillConfirmed;
+/// Set by the execute loop when it declares a stop (timeout/cancel/
+/// resource) BEFORE killing: if the exit hook finalizes during the
+/// kill grace, finalize must still report the stop (-1 + timedOut
+/// as declared), not the kill-induced shell exit code.
+@property (nonatomic) BOOL stopOverride;
 /// Set by cancelCurrentCommand; the execute loop polls it.
 @property (nonatomic) BOOL cancelRequested;
 /// Set by exit_hook the moment the shell dies, before the EOF drain
@@ -307,7 +312,15 @@ static void nexus_register_offload_commands(void) {
     [_lock lock];
     BOOL last = (--_readersRemaining <= 0);
     [_lock unlock];
-    if (last) dispatch_semaphore_signal(_readersDone);
+    if (last) {
+        // Two independent waiters can wait on this semaphore (the
+        // exit-hook drain block and the execute loop's stop path);
+        // a single signal let one steal it and the other falsely
+        // report truncated output after its full wait. Signal
+        // twice: a surplus signal on a discarded context is free.
+        dispatch_semaphore_signal(_readersDone);
+        dispatch_semaphore_signal(_readersDone);
+    }
 }
 - (void)appendData:(const void *)bytes length:(NSUInteger)length isStderr:(BOOL)isStderr {
     [_lock lock];
@@ -490,8 +503,17 @@ static int nexus_fork_guard(void) {
 }
 
 static void nexus_process_count_add(int delta) {
-    int count = atomic_fetch_add(&nexus_guest_process_count, delta) + delta;
-    if (count < 0) atomic_store(&nexus_guest_process_count, 0);
+    // CAS loop, not fetch_add+store(0): the store could overwrite a
+    // concurrent fork-guard increment that landed in between.
+    int count = atomic_load(&nexus_guest_process_count);
+    for (;;) {
+        int next = count + delta;
+        if (next < 0) next = 0;
+        if (atomic_compare_exchange_weak(&nexus_guest_process_count,
+                                         &count, next)) {
+            return;
+        }
+    }
 }
 
 // Bounded pids_lock acquisition: a parked die() thread may own it
@@ -613,6 +635,7 @@ static struct tty *nexus_term_tty;
 static int nexus_term_pid;
 static struct task *nexus_term_task;   // ABA validation for exit/kill
 static uint64_t nexus_term_generation;
+static uint64_t nexus_term_last_generation; // highest gen ever started
 static BOOL nexus_term_terminating;    // kill in flight for current gen
 static void (^nexus_term_output_handler)(NSData *, uint64_t);
 static void (^nexus_term_exit_handler)(int, uint64_t);
@@ -641,7 +664,18 @@ static int nexus_term_write(struct tty *tty, const void *buf, size_t len,
     (void)blocking;
     if (len == 0) return 0;
     nexus_term_state_init();
-    [nexus_term_lock lock];
+    // tryLock, never block: the guest write path may hold the
+    // engine tty lock while calling this op, and sendTerminalInput
+    // holds nexus_term_lock across tty_input (which needs that tty
+    // lock) — blocking here is the ABBA half of a deadlock. The
+    // echo path re-enters on the sending thread itself, where the
+    // recursive lock's tryLock succeeds. A chunk dropped under
+    // contention is counted and surfaced by the dropped marker.
+    if (![nexus_term_lock tryLock]) {
+        atomic_fetch_add(&nexus_term_dropped_output_bytes,
+                         (long long)len);
+        return (int)len;
+    }
     BOOL current = (tty == nexus_term_tty);
     void (^handler)(NSData *, uint64_t) = nexus_term_output_handler;
     uint64_t generation = nexus_term_generation;
@@ -767,30 +801,23 @@ static void nexus_finalize_context(ISHExecContext *ctx, int exitCode,
 static void nexus_reap_zombies(void);
 static void nexus_schedule_reap(void);
 
-static void nexus_exit_hook(struct task *task, int code) {
-    if (task == NULL) return;
-    // Every thread-group exit decrements the process count, whatever
-    // its parentage (fork-guard accounting, 17/48).
-    nexus_process_count_add(-1);
-    struct task *leader = task->group ? task->group->leader : task;
-    // Only init's direct children are our commands / terminal shell.
-    // (Orphans reparented to init also land here, which is what makes
-    // their reaping our job.) parent pointer is stable under
-    // pids_lock (hook is called with it held).
-    struct task *parent = leader ? leader->parent : task->parent;
-    if (parent == NULL || parent->pid != 1) {
-        // A grandchild whose guest parent may never wait(): we cannot
-        // reap another task's children. If the parent later dies the
-        // zombie reparents to init and the reap below collects it.
-        return;
-    }
-    int pid = leader ? leader->pid : task->pid;
-    int exitCode = nexus_decode_wait_status(code);
+// Handle one init-child exit. Called with nexus_term_lock HELD
+// (acquired by the caller, released here after the terminal-tuple
+// check): the exit hook runs under the engine pids_lock, and
+// send/resize hold nexus_term_lock across engine calls that may
+// need pids_lock, so the hook must never BLOCK on nexus_term_lock
+// while holding pids_lock (ABBA). It tryLocks; on contention the
+// whole handling is deferred to a global queue where blocking is
+// safe. pid/leader are only ever compared as values in the
+// deferred path, never dereferenced, so a freed/reused task struct
+// cannot be touched — and a successor session would need the same
+// pid AND the same task address to false-match.
+static void nexus_handle_child_exit_locked(int pid,
+                                           struct task *leader,
+                                           int exitCode) {
     // Interactive terminal shell? It has no exec context; notify the UI
     // (with its generation) and reap. Pointer validation guards pid
-    // reuse. Runs under pids_lock: only look up + dispatch here.
-    nexus_term_state_init();
-    [nexus_term_lock lock];
+    // reuse.
     BOOL isTerminal = (pid != 0 && pid == nexus_term_pid &&
                        leader == nexus_term_task);
     void (^exitHandler)(int, uint64_t) =
@@ -802,7 +829,8 @@ static void nexus_exit_hook(struct task *task, int code) {
         // and handlers published let a post-exit resize signal the
         // dead session's (possibly recycled) fg pgid, and let guest
         // writes to the still-openable /dev/pts/N reach the dead
-        // session's output handler.
+        // session's output handler. Whoever clears the tuple owns
+        // releasing the host tty reference (exactly once).
         nexus_term_pid = 0;
         nexus_term_task = NULL;
         nexus_term_tty = NULL;
@@ -858,6 +886,41 @@ static void nexus_exit_hook(struct task *task, int code) {
     });
 }
 
+static void nexus_exit_hook(struct task *task, int code) {
+    if (task == NULL) return;
+    // Every thread-group exit decrements the process count, whatever
+    // its parentage (fork-guard accounting, 17/48).
+    nexus_process_count_add(-1);
+    struct task *leader = task->group ? task->group->leader : task;
+    // Only init's direct children are our commands / terminal shell.
+    // (Orphans reparented to init also land here, which is what makes
+    // their reaping our job.) parent pointer is stable under
+    // pids_lock (hook is called with it held).
+    struct task *parent = leader ? leader->parent : task->parent;
+    if (parent == NULL || parent->pid != 1) {
+        // A grandchild whose guest parent may never wait(): we cannot
+        // reap another task's children. If the parent later dies the
+        // zombie reparents to init and the reap below collects it.
+        return;
+    }
+    int pid = leader ? leader->pid : task->pid;
+    int exitCode = nexus_decode_wait_status(code);
+    nexus_term_state_init();
+    if ([nexus_term_lock tryLock]) {
+        nexus_handle_child_exit_locked(pid, leader, exitCode);
+    } else {
+        // Term lock contended (a send/resize is inside the engine):
+        // defer instead of blocking under pids_lock. The reap is
+        // still scheduled now so the zombie does not wait on it.
+        nexus_schedule_reap();
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [nexus_term_lock lock];
+                nexus_handle_child_exit_locked(pid, leader, exitCode);
+            });
+    }
+}
+
 // Single-finalize: exit, timeout, cancel, resource-kill and launch
 // failure race here; exactly one wins. Unregisters, signals the
 // waiter, and kicks off zombie reaping (PID 1 never wait()s on its
@@ -873,8 +936,15 @@ static void nexus_finalize_context(ISHExecContext *ctx, int exitCode,
     }
     ctx.finalized = YES;
     ctx.finalizedAt = [NSDate date];
-    ctx.resultExitCode = exitCode;
-    ctx.resultTimedOut = timedOut;
+    if (ctx.stopOverride) {
+        // The execute loop already declared a stop and is killing
+        // the group; this exit is kill-induced, not a clean finish.
+        ctx.resultExitCode = -1;
+        // resultTimedOut was preset by the stop declaration.
+    } else {
+        ctx.resultExitCode = exitCode;
+        ctx.resultTimedOut = timedOut;
+    }
     [ctx.lock unlock];
 
     nexus_registry_init();
@@ -972,8 +1042,15 @@ static struct nexus_kill_target *nexus_collect_targets(
     for (int i = 2; i < MAX_PID; i++) {
         struct task *t = pid_get_task(i);
         if (t == NULL || t->group == NULL) continue;
-        if (t == root || t->group->pgid == rootPgid ||
-            t->group->sid == rootSid || nexus_is_descendant(t, root)) {
+        // pgid/sid <= 1 would mean the root never got its own
+        // session (construct_task setsids, so this is belt-and-
+        // braces): matching on it would collect EVERY init child,
+        // including the terminal shell. Descendant matching alone
+        // is the safe fallback then.
+        if (t == root ||
+            (rootPgid > 1 && t->group->pgid == rootPgid) ||
+            (rootSid > 1 && t->group->sid == rootSid) ||
+            nexus_is_descendant(t, root)) {
             targets[*outCount] = (struct nexus_kill_target){i, t};
             (*outCount)++;
         }
@@ -1311,6 +1388,15 @@ static void nexus_setup_dns(NSString *rootPath) {
 
 static BOOL nexus_external_mounted = NO;
 static NSString *nexus_external_path = nil;
+// Written on the boot thread, read from arbitrary threads (UI
+// diagnostics, offload path translation): guard both fields.
+static NSLock *nexus_external_lock;
+static void nexus_external_state_init(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nexus_external_lock = [[NSLock alloc] init];
+    });
+}
 // Kept for the process lifetime: stopAccessingSecurityScopedResource is
 // deliberately never called, the guest may touch /var/external anytime.
 static NSURL *nexus_external_url = nil;
@@ -1381,10 +1467,17 @@ static void nexus_setup_workspace_binds(void) {
               url.path);
         return;
     }
-    nexus_external_url = url; // retained; access held for process lifetime
     if (nexus_bind_directory(@"/var/external", url.path, "external")) {
+        nexus_external_url = url; // retained; access held for process lifetime
+        nexus_external_state_init();
+        [nexus_external_lock lock];
         nexus_external_mounted = YES;
         nexus_external_path = url.path;
+        [nexus_external_lock unlock];
+    } else {
+        // Bind failed: do not hold the security scope (or the URL)
+        // for the process lifetime for a folder the guest cannot see.
+        [url stopAccessingSecurityScopedResource];
     }
 }
 
@@ -1449,11 +1542,21 @@ static char *nexus_flatten_strings(NSArray<NSString *> *strings) {
 @interface ISHKernelBridge ()
 @property (nonatomic, copy) NSString *rootPath;
 - (BOOL)nexus_bootWithRootPath:(NSString *)rootPath error:(NSError **)error;
+- (ISHShellResult *)nexus_executeCommand:(NSString *)command
+                                 timeout:(NSTimeInterval)timeout
+                               outputCap:(NSUInteger)outputCap
+                                   token:(uint64_t)token;
 @end
 
 // booted is read from arbitrary threads (terminal, UI diagnostics)
 // and written once at boot: atomic, not a plain BOOL property.
 static _Atomic int nexus_booted_flag = 0;
+// 0 = never attempted, 1 = boot in progress (or mounted but not
+// finished), 2 = booted, 3 = failed after mount (irreversible:
+// the guest may be half-mounted, retrying in-process is unsafe).
+// A mount_root failure resets to 0 — nothing was mounted yet, so a
+// retry after fixing the rootfs is still sound.
+static _Atomic int nexus_boot_state = 0;
 
 @implementation ISHKernelBridge
 
@@ -1487,18 +1590,29 @@ static _Atomic int nexus_booted_flag = 0;
         [NSUserDefaults.standardUserDefaults
             removeObjectForKey:@"nexus.externalFolderBookmark"];
     }
-    // Bind mounts are established at boot only. If the kernel is already
-    // booted the new folder appears at /var/external after the next app
-    // launch; say so instead of pretending it is live.
-    return ISHKernelBridge.shared.booted;
+    // Bind mounts are established at boot only. If boot has already
+    // started (not just finished), this change may miss the bind
+    // stage and only appear at /var/external after the next app
+    // launch; say so instead of pretending it is live. (Checking
+    // only `booted` raced an in-progress boot and promised a
+    // same-process pickup that might never happen.)
+    return atomic_load(&nexus_boot_state) != 0;
 }
 
 + (BOOL)workspaceExternalMounted {
-    return nexus_external_mounted;
+    nexus_external_state_init();
+    [nexus_external_lock lock];
+    BOOL mounted = nexus_external_mounted;
+    [nexus_external_lock unlock];
+    return mounted;
 }
 
 + (NSString *)workspaceExternalPath {
-    return nexus_external_path;
+    nexus_external_state_init();
+    [nexus_external_lock lock];
+    NSString *path = nexus_external_path;
+    [nexus_external_lock unlock];
+    return path;
 }
 
 - (BOOL)bootWithRootPath:(NSString *)rootPath error:(NSError **)error {
@@ -1506,7 +1620,34 @@ static _Atomic int nexus_booted_flag = 0;
     // mount/become PID 1. The loser sees booted=YES and returns.
     @synchronized (self) {
         if (self.booted) return YES;
-        return [self nexus_bootWithRootPath:rootPath error:error];
+        if (atomic_load(&nexus_boot_state) == 3) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"ISHKernelBridge"
+                    code:-3 userInfo:@{NSLocalizedDescriptionKey:
+                        @"沙盒内核此前启动失败且无法在本进程内重试，"
+                         "请完全退出并重新打开 NexusAI"}];
+            }
+            return NO;
+        }
+        if (rootPath.length == 0) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"ISHKernelBridge"
+                    code:-2 userInfo:@{NSLocalizedDescriptionKey:
+                        @"沙盒 rootfs 路径为空"}];
+            }
+            return NO;
+        }
+        atomic_store(&nexus_boot_state, 1);
+        BOOL ok = [self nexus_bootWithRootPath:rootPath error:error];
+        if (ok) {
+            atomic_store(&nexus_boot_state, 2);
+        } else if (atomic_load(&nexus_boot_state) == 1) {
+            // Failed before mount_root succeeded (the only failure
+            // that leaves state at 1): nothing is mounted, a retry
+            // is sound. Failures at/after mount set state 3 inside.
+            atomic_store(&nexus_boot_state, 0);
+        }
+        return ok;
     }
 }
 
@@ -1557,6 +1698,10 @@ static _Atomic int nexus_booted_flag = 0;
     // 1. Mount fakefs root. NOTE: data/ subdirectory, not the rootfs dir
     // itself — meta.db sits next to data/ and fakefs finds it by convention.
     int err = mount_root(&fakefs, dataPath.fileSystemRepresentation);
+    if (err >= 0) {
+        // Mounted: from here boot is irreversible in this process.
+        atomic_store(&nexus_boot_state, 3);
+    }
     if (err < 0) {
         if (error) {
             *error = [NSError errorWithDomain:@"ISHKernelBridge" code:err userInfo:@{
@@ -1686,6 +1831,9 @@ static void nexus_reader_loop(ISHExecContext *ctx, int readFd, BOOL isStderr) {
             break;
         }
         if (ready < 0 && errno != EINTR) break;
+        // POLLNVAL (fd invalidated): poll returns instantly forever,
+        // so without this the loop busy-spins until the leak guard.
+        if (ready > 0 && (pfd.revents & POLLNVAL)) break;
         // Timeout tick: stop if finalized a while ago (grandchild holding
         // the pipe) or absurdly old (leak guard).
         [ctx.lock lock];
@@ -1729,7 +1877,8 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
             if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             break;
         }
-        if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP))) break;
+        if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            break;
         if (ready < 0 && errno != EINTR) break;
     }
     close(writeFd);
@@ -1802,6 +1951,54 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
                            timeout:(NSTimeInterval)timeout
                          outputCap:(NSUInteger)outputCap
                              token:(uint64_t)token {
+    // Serialize inside the bridge, not just by caller contract:
+    // nexus_current_exec_ctx, the quota-sample statics and the
+    // cancel semantics all assume one command at a time, and a
+    // second concurrent caller (terminal shell vs agent, a future
+    // call site) must block rather than corrupt that state.
+    // Cancel paths never take this lock, so cancelling the running
+    // command still works while another caller waits here.
+    static NSLock *execLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ execLock = [[NSLock alloc] init]; });
+    [execLock lock];
+    ISHShellResult *result = [self nexus_executeCommand:command
+                                                timeout:timeout
+                                              outputCap:outputCap
+                                                  token:token];
+    if (token != 0) {
+        // A cancel that landed while this command was in pre-flight
+        // (before registration) or just after it finished left a
+        // pending-cancel entry. Consume it here so it cannot linger
+        // (bounded prune aside), and if the command never launched,
+        // report the cancellation honestly instead of a bare
+        // launch failure.
+        nexus_registry_init();
+        [nexus_registry_lock lock];
+        BOOL hadPending =
+            nexus_pending_cancels[@(token)] != nil;
+        if (hadPending) {
+            [nexus_pending_cancels removeObjectForKey:@(token)];
+        }
+        [nexus_registry_lock unlock];
+        if (hadPending && result.launchFailed) {
+            result.cancelled = YES;
+        }
+    }
+    [execLock unlock];
+    return result;
+}
+
+- (ISHShellResult *)nexus_executeCommand:(NSString *)command
+                                 timeout:(NSTimeInterval)timeout
+                               outputCap:(NSUInteger)outputCap
+                                   token:(uint64_t)token {
+    // Clamp caller inputs: a NaN timeout made the deadline
+    // comparison meaningless (potential unbounded wait), an
+    // unbounded outputCap is a jetsam vector.
+    if (!isfinite(timeout)) timeout = 60;
+    timeout = MIN(MAX(timeout, 0.1), 3600);
+    outputCap = MIN(outputCap, (NSUInteger)16 * 1024 * 1024);
     NSDate *startedAt = [NSDate date];
     nexus_install_altstack_for_current_thread();
     if (current != NULL) {
@@ -1813,6 +2010,13 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
     }
     if (!self.booted) {
         return [self launchFailureResult:@"沙盒内核尚未启动\n"
+                               startedAt:startedAt resourceLimited:NO];
+    }
+    if (command == nil ||
+        [command rangeOfString:@"\0"].location != NSNotFound) {
+        // A NUL byte in the script would silently truncate the
+        // command at the shell; refuse instead of running a prefix.
+        return [self launchFailureResult:@"沙盒命令为空或包含非法字符\n"
                                startedAt:startedAt resourceLimited:NO];
     }
     nexus_registry_init();
@@ -2051,6 +2255,8 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
             [ctx.lock lock];
             ctx.resultCancelled = YES;
             ctx.resultLimitNote = @"命令已被取消";
+            ctx.stopOverride = YES;
+            ctx.resultTimedOut = NO;
             [ctx.lock unlock];
             stopRequested = YES;
             break;
@@ -2067,6 +2273,8 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
                 ctx.resultResourceLimited = YES;
                 ctx.resultLimitNote =
                     @"命令写入超过磁盘配额，已提前终止";
+                ctx.stopOverride = YES;
+                ctx.resultTimedOut = NO;
                 [ctx.lock unlock];
                 stopRequested = YES;
                 break;
@@ -2074,6 +2282,10 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
         }
         if (!shellExited &&
             [NSDate.date compare:deadline] != NSOrderedAscending) {
+            [ctx.lock lock];
+            ctx.stopOverride = YES;
+            ctx.resultTimedOut = YES;
+            [ctx.lock unlock];
             stopRequested = YES;
             stopTimedOut = YES;
             break;
@@ -2111,6 +2323,13 @@ static void nexus_writer_loop(ISHExecContext *ctx, int writeFd,
             ctx.readersDone,
             dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)));
         [ctx.lock lock];
+        if (ctx.finalized) {
+            // Exit hook won the finalize race during the kill: the
+            // recorded exit is kill-induced, so the stop verdict
+            // (exitCode -1, timedOut as declared) still stands.
+            ctx.resultExitCode = -1;
+            ctx.resultTimedOut = stopTimedOut;
+        }
         ctx.resultKillConfirmed = confirmed;
         if (eofWait != 0) {
             ctx.stdoutTruncated = YES;
@@ -2247,6 +2466,14 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
         }
         return NO;
     }
+    if (generation == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge" code:-4
+                userInfo:@{NSLocalizedDescriptionKey:
+                    @"终端会话 generation 不能为 0"}];
+        }
+        return NO;
+    }
     // Atomic start (64): the whole launch is serialized. A second
     // start either replaces handlers on the same live generation,
     // fails explicitly (different generation still alive/terminating),
@@ -2256,6 +2483,23 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
     BOOL alive = nexus_term_pid != 0;
     BOOL terminating = nexus_term_terminating;
     uint64_t liveGeneration = nexus_term_generation;
+    if (!(alive && !terminating && generation == liveGeneration) &&
+        (generation < nexus_term_last_generation ||
+         (generation == nexus_term_last_generation && !alive))) {
+        // Stale/replayed generation: resurrecting it would make its
+        // queued input and output callbacks valid again, defeating
+        // generation isolation. (A generation whose start FAILED
+        // before task_start never entered last_generation, so
+        // retrying that same generation remains legal.)
+        [nexus_term_lock unlock];
+        [nexus_term_start_lock unlock];
+        if (error) {
+            *error = [NSError errorWithDomain:@"ISHKernelBridge" code:-5
+                userInfo:@{NSLocalizedDescriptionKey:
+                    @"终端会话 generation 已过期，请用新的 generation 重启"}];
+        }
+        return NO;
+    }
     if (alive && !terminating && generation == liveGeneration) {
         nexus_term_output_handler = [outputHandler copy];
         nexus_term_exit_handler = [exitHandler copy];
@@ -2298,19 +2542,21 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
     // Allocate the PTY slave with our driver. current == the new task,
     // so the slave inode gets the shell's uid/gid (root).
     struct tty *tty = pty_open_fake(&nexus_term_driver);
-    if (IS_ERR(tty)) {
+    if (tty == NULL || IS_ERR(tty)) {
         current = NULL;
         nexus_teardown_unstarted_task(task);
         [nexus_term_start_lock unlock];
         if (error) {
             *error = [NSError errorWithDomain:@"ISHKernelBridge"
-                                         code:(NSInteger)PTR_ERR(tty) userInfo:@{
+                                         code:tty ? (NSInteger)PTR_ERR(tty)
+                                                  : _ENOMEM userInfo:@{
                 NSLocalizedDescriptionKey: @"终端 PTY 分配失败"}];
         }
         return NO;
     }
     struct winsize_ winsize = {
-        .row = (word_t)MAX(rows, 1), .col = (word_t)MAX(columns, 1),
+        .row = (word_t)MIN(MAX(rows, 1), 1000),
+        .col = (word_t)MIN(MAX(columns, 1), 1000),
         .xpixel = 0, .ypixel = 0,
     };
     tty_set_winsize(tty, winsize);
@@ -2345,7 +2591,12 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
     if (err >= 0) {
         // Initial cwd /var/nexus (shared workspace). fs_chdir takes
         // ownership of the fd (same as sys_chdir) — do not close it.
+        // Fall back to /root if the workspace bind is missing, so
+        // the shell never silently starts in /.
         struct fd *dir = generic_open("/var/nexus", O_RDONLY_, 0);
+        if (dir == NULL || IS_ERR(dir)) {
+            dir = generic_open("/root", O_RDONLY_, 0);
+        }
         if (dir != NULL && !IS_ERR(dir)) {
             fs_chdir(task->fs, dir);
         }
@@ -2354,7 +2605,38 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
         [env removeObject:@"NO_COLOR=1"];
         [env removeObject:@"ENV=/etc/profile"];
         for (NSString *entry in extraEnvironment) {
-            if ([entry containsString:@"="]) [env addObject:entry];
+            // Validate KEY=value shape and layer OVER the defaults:
+            // execve env duplicates resolve first-match in musl
+            // getenv, so merely appending PATH=/HOME= entries left
+            // the defaults winning and the user's values dead.
+            NSRange eq = [entry rangeOfString:@"="];
+            if (eq.location == NSNotFound || eq.location == 0) continue;
+            if ([entry rangeOfString:@"\0"].location != NSNotFound)
+                continue;
+            NSString *key = [entry substringToIndex:eq.location];
+            NSCharacterSet *bad = [NSCharacterSet
+                characterSetWithCharactersInString:
+                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"];
+            if ([key rangeOfCharacterFromSet:bad.invertedSet].location
+                    != NSNotFound ||
+                [NSCharacterSet.decimalDigitCharacterSet
+                    characterIsMember:[key characterAtIndex:0]]) {
+                continue;
+            }
+            NSString *prefix = [key stringByAppendingString:@"="];
+            for (NSInteger i = (NSInteger)env.count - 1; i >= 0; i--) {
+                if ([env[i] hasPrefix:prefix]) {
+                    [env removeObjectAtIndex:(NSUInteger)i];
+                }
+            }
+            [env addObject:entry];
+        }
+        // ENV is forced below (prompt/aliases); drop any extra ENV=
+        // so the forced value is the only one getenv can find.
+        for (NSInteger i = (NSInteger)env.count - 1; i >= 0; i--) {
+            if ([env[i] hasPrefix:@"ENV="]) {
+                [env removeObjectAtIndex:(NSUInteger)i];
+            }
         }
         NSString *envFile = @"export PS1='\\[\x1b[1;32m\\]\\u@nexus\\[\x1b[0m\\]:\\[\x1b[1;34m\\]\\w\\[\x1b[0m\\]\\$ '\n"
                             @"alias ll='ls -la'\n"
@@ -2418,6 +2700,13 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
 
     err = task_start(task);
     current = NULL;
+    if (err >= 0) {
+        [nexus_term_lock lock];
+        if (generation > nexus_term_last_generation) {
+            nexus_term_last_generation = generation;
+        }
+        [nexus_term_lock unlock];
+    }
     if (err < 0) {
         [nexus_term_lock lock];
         if (nexus_term_generation == generation) {
@@ -2482,6 +2771,8 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
 - (void)setTerminalColumns:(int)columns rows:(int)rows
                 generation:(uint64_t)generation {
     if (columns < 1 || rows < 1) return;
+    columns = MIN(columns, 1000);
+    rows = MIN(rows, 1000);
     nexus_term_state_init();
     [nexus_term_lock lock];
     if (nexus_term_tty != NULL &&
@@ -2504,6 +2795,13 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
         (generation == 0 || generation == nexus_term_generation);
     int pid = matches ? nexus_term_pid : 0;
     struct task *task = matches ? nexus_term_task : NULL;
+    // Capture the incarnation actually matched. Generation 0 means
+    // "whatever is current NOW"; everything below must act on this
+    // captured session only, never on a successor that starts
+    // while the kill is in flight (the exit hook clears
+    // terminating, so a restart can legitimately begin before this
+    // kill confirms).
+    uint64_t matchedGeneration = matches ? nexus_term_generation : 0;
     if (matches) nexus_term_terminating = YES;
     [nexus_term_lock unlock];
     if (!matches) {
@@ -2519,8 +2817,9 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
         BOOL confirmed = nexus_kill_and_confirm(pid, task, 3.0);
         struct tty *deadTty = NULL;
         [nexus_term_lock lock];
-        if (nexus_term_generation == generation ||
-            generation == 0) {
+        if (nexus_term_generation == matchedGeneration &&
+            (nexus_term_pid == 0 ||
+             (nexus_term_pid == pid && nexus_term_task == task))) {
             // Clear only our own incarnation's state. If the exit
             // hook already cleared it (pid==0), its dispatch owns
             // releasing the host tty reference; if the shell is
@@ -2544,7 +2843,13 @@ static struct fd *nexus_terminal_open_slave(struct tty *tty,
         }
         [nexus_term_lock unlock];
         nexus_term_release_host_ref(deadTty);
-        if (completion) completion(confirmed);
+        if (completion) {
+            // Header contract: completion on a utility queue (the
+            // no-match path already did this; the kill path used to
+            // call it inline on the user-initiated kill queue).
+            dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_UTILITY, 0), ^{ completion(confirmed); });
+        }
     });
 }
 

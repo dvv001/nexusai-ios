@@ -1014,10 +1014,22 @@ final class AgentEngine: ObservableObject {
         }
         // Image results ride on the tool message as attachments so
         // the chat renders a real preview (tap: fullscreen/share).
-        let imageRefs = imagePaths.map { path in
-            AttachmentRef(
+        // Paths arrive canonicalised from Tools; dedupe + real
+        // size here too so the attachment chip never shows a
+        // duplicate or a bogus "0 B".
+        var seenImagePaths = Set<String>()
+        let imageRefs = imagePaths.compactMap { path -> AttachmentRef? in
+            guard seenImagePaths.insert(path).inserted else { return nil }
+            var sizeBytes = 0
+            if let host = ISHOffload.hostPath(forGuestPath: path),
+               let attrs = try? FileManager.default
+                   .attributesOfItem(atPath: host),
+               let size = attrs[.size] as? NSNumber {
+                sizeBytes = size.intValue
+            }
+            return AttachmentRef(
                 name: (path as NSString).lastPathComponent,
-                guestPath: path, sizeBytes: 0, kind: "image")
+                guestPath: path, sizeBytes: sizeBytes, kind: "image")
         }
         session.messages.append(ChatMessage(
             id: UUID().uuidString, role: "tool", text: text,
@@ -1117,10 +1129,9 @@ final class AgentEngine: ObservableObject {
             }) else { break }
             stubbed[largest] = "[大参数已省略]"
             serialized = serializeJSON(stubbed)
-            if stubbed.values.allSatisfy({
-                ($0 as? String) == "[大参数已省略]"
-                    || ($0 as? String)?.count ?? 0 <= 220
-            }) { break }
+            // No early break on "all values small": many 220-char
+            // values still sum past the cap, and each pass omits
+            // one more key, so the loop always makes progress.
         }
         return serialized
     }
@@ -1383,7 +1394,10 @@ final class AgentEngine: ObservableObject {
             estimates[largest] = shrunk
             dropped = true
         }
-        if dropped, let firstUser = wire.firstIndex(where: { $0.role == "user" }) {
+        if dropped, let firstUser = wire.firstIndex(where: { $0.role == "user" }),
+           !wire[firstUser].text.hasPrefix("[上下文已因 token 预算截断]") {
+            // Guard the prefix: shrinkForContext re-truncates the
+            // same wire per halving, stacking the note each time.
             wire[firstUser].text = "[上下文已因 token 预算截断]\n\n" + wire[firstUser].text
         }
         return wire
@@ -1539,7 +1553,10 @@ final class RepeatGuard {
                 "已拦截：同一工具相同参数本轮已调用 \(count) 次且无进展，本次未执行。不要再原样重试——换方法，或停下来向用户汇报卡在哪。")
         }
         var warnings: [String] = []
-        if count == limit {
+        // Limit-1 tools (file_write/memory_write/...) hit count ==
+        // limit on their FIRST, legitimate call; warning there
+        // appended "下一次将被拦截" noise to every such result.
+        if count == limit && limit > 1 {
             warnings.append("[提醒：这已是本轮第 \(limit) 次相同调用。若仍无进展，下一次将被拦截，请换方法或汇报。]")
         }
         if family != nil && familyCount == AgentEngine.familyLimit {

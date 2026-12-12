@@ -54,7 +54,11 @@ struct ChatView: View {
     @State private var showAttachPanel = false
     @State private var alertMessage: String? = nil
     @State private var quoting: ChatMessage? = nil
-    @State private var selecting: SelectTextItem? = nil
+    /// Inline passage-selection mode (build 27): the message
+    /// whose text is currently a selectable UITextView in place,
+    /// Muse-style — no separate 选取 page. Nil = normal bubbles.
+    @State private var selectingMessageId: String? = nil
+    @StateObject private var selection = InlineSelectionController()
     @State private var deleteCandidate: ChatMessage? = nil
     /// Custom long-press action panel target (build 26). Replaces
     /// .contextMenu: ControlGroup inside a context menu scattered
@@ -96,9 +100,9 @@ struct ChatView: View {
             .background { fileImporterAnchor }
             .background { photosPickerAnchor }
             .background { cameraAnchor }
-            .background { selectTextAnchor }
             .background { deleteAlertAnchor }
             .overlay { messageActionOverlay }
+            .overlay(alignment: .top) { selectionToolbar }
             .onChange(of: photoItems) { items in
                 guard !items.isEmpty else { return }
                 photoItems = []
@@ -110,13 +114,39 @@ struct ChatView: View {
                 Text(alertMessage ?? "")
             }
             .onAppear { refreshDerivedCaches() }
-            .onChange(of: messages) { _ in refreshDerivedCaches() }
+            .onChange(of: messages) { _ in
+                refreshDerivedCaches()
+                // Selected message deleted / session swapped under
+                // selection mode: exit instead of pointing at a
+                // row that no longer exists.
+                if let id = selectingMessageId,
+                   !messages.contains(where: { $0.id == id }) {
+                    endSelection()
+                }
+            }
+            // Focusing the composer or opening the attach panel
+            // means the user moved on from picking a passage.
+            .onChange(of: inputFocused) { focused in
+                if focused { endSelection() }
+            }
+            .onChange(of: showAttachPanel) { shown in
+                if shown { endSelection() }
+            }
             .onChange(of: isRunningHere) { running in
                 // A finished turn may have produced image files the
                 // preview scan could not see while it was running.
                 if !running { refreshDerivedCaches() }
             }
-            .onDisappear { speaker.stop() }
+            .onDisappear {
+                speaker.stop()
+                // Leaving the chat (terminal/settings/external
+                // prompt pushed above) ends selection: the
+                // UITextView must not stay first responder under
+                // the pushed page, fighting its keyboard, and
+                // returning to a stale toolbar whose row was
+                // recycled meanwhile reads as broken.
+                endSelection()
+            }
     }
 
     /// Recompute per-message preview paths + context size once per
@@ -136,20 +166,63 @@ struct ChatView: View {
 
     /// Sandbox images to preview per message: tool-result image
     /// attachments plus image paths mentioned in tool/assistant
-    /// text (covers build-24 sessions). Deduped conversation-wide
-    /// so a screenshot shows once, where it was produced.
+    /// text (covers build-24 sessions). Deduped per turn and
+    /// pinned to the turn's final message (build 27).
     private static func previewPaths(
         in messages: [ChatMessage]) -> [String: [String]] {
-        var seen = Set<String>()
+        // Build 27: group by turn (split on user messages). Within
+        // a turn every produced/mentioned image is shown ONCE,
+        // attached to the turn's final assistant message when one
+        // exists after the last tool result — previously the
+        // preview stayed on the tool row and the final reply
+        // ("截图已显示") pushed it off-screen, so the user saw
+        // the claim but no picture. While the turn is still
+        // running (no final message yet) previews sit on the
+        // producing tool row and move down when the final lands.
         var out: [String: [String]] = [:]
-        for message in messages where message.role != "user" {
-            var paths = message.attachments
-                .filter { $0.kind == "image" }
-                .map { $0.guestPath }
-            paths += AgentTools.existingImagePaths(in: message.text)
-            let fresh = paths.filter { seen.insert($0).inserted }
-            if !fresh.isEmpty { out[message.id] = fresh }
+        var turn: [ChatMessage] = []
+        func flushTurn() {
+            guard !turn.isEmpty else { return }
+            defer { turn = [] }
+            var seen = Set<String>()
+            var ordered: [(message: ChatMessage, paths: [String])] = []
+            for message in turn {
+                var paths = message.attachments
+                    .filter { $0.kind == "image" }
+                    .map { $0.guestPath }
+                paths += AgentTools.existingImagePaths(in: message.text)
+                let fresh = paths.filter { seen.insert($0).inserted }
+                if !fresh.isEmpty {
+                    ordered.append((message, fresh))
+                }
+            }
+            guard !ordered.isEmpty else { return }
+            let lastToolIndex = turn.lastIndex {
+                $0.role == "tool"
+            } ?? -1
+            let finalAssistant = turn.enumerated().last {
+                $0.offset > lastToolIndex
+                    && $0.element.role == "assistant"
+                    && !$0.element.text
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines).isEmpty
+            }?.element
+            if let finalAssistant {
+                out[finalAssistant.id] = ordered.flatMap { $0.paths }
+            } else {
+                for entry in ordered {
+                    out[entry.message.id] = entry.paths
+                }
+            }
         }
+        for message in messages {
+            if message.role == "user" {
+                flushTurn()
+            } else {
+                turn.append(message)
+            }
+        }
+        flushTurn()
         return out
     }
 
@@ -193,7 +266,7 @@ struct ChatView: View {
         if let target = actionTarget {
             GeometryReader { geo in
                 ZStack {
-                    Color.black.opacity(0.35)
+                    Color.black.opacity(0.45)
                         .ignoresSafeArea()
                         .onTapGesture { dismissActionPanel() }
                     // Fix 31: read the message and the mutation lock
@@ -212,12 +285,56 @@ struct ChatView: View {
                     ) { action in
                         handleMessageAction(action, target: target)
                     }
-                    .transition(.scale(scale: 0.92)
-                        .combined(with: .opacity))
+                    // Scale only, no opacity: a fading panel let
+                    // chat text show through the preview card
+                    // mid-animation (build 27 video).
+                    .transition(.scale(scale: 0.92))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    /// Floating bar while inline selection is active: copy the
+    /// picked passage, select all, or finish. The system edit
+    /// menu on the text itself (long-press) also works.
+    @ViewBuilder
+    private var selectionToolbar: some View {
+        if selectingMessageId != nil {
+            HStack(spacing: 4) {
+                Text("拖动手柄选段")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.leading, 10)
+                Button(selection.copied ? "已复制" : "复制所选") {
+                    selection.copySelected()
+                }
+                .font(.subheadline.weight(.semibold))
+                .disabled(!selection.hasSelection)
+                Button("全选") { selection.selectAll() }
+                    .font(.subheadline)
+                Button("完成") { endSelection() }
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.trailing, 6)
+            }
+            .padding(.vertical, 7)
+            .padding(.horizontal, 6)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(
+                Color.primary.opacity(0.10), lineWidth: 1))
+            .shadow(color: .black.opacity(0.22), radius: 14, y: 6)
+            .padding(.top, 8)
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private func endSelection() {
+        guard selectingMessageId != nil else { return }
+        withAnimation(.easeOut(duration: 0.18)) {
+            selectingMessageId = nil
+        }
+        selection.detach()
     }
 
     private func presentActionPanel(_ message: ChatMessage,
@@ -247,6 +364,12 @@ struct ChatView: View {
 
     private func handleMessageAction(_ action: MessageAction,
                                      target: MessageActionTarget) {
+        // The panel stays hittable through its scale-out
+        // transition; a rapid double tap would otherwise run
+        // the action twice (reaction toggles back off, 朗读
+        // starts then stops). First tap clears actionTarget
+        // via dismissActionPanel, so later taps land here.
+        guard actionTarget != nil else { return }
         // Fix 31: re-read the live message and re-check the
         // mutation lock at execution time; the snapshot taken at
         // long-press may be stale by the time the user taps.
@@ -268,10 +391,27 @@ struct ChatView: View {
         case .copy:
             UIPasteboard.general.string = actionText(message)
         case .select:
-            // Next runloop turn so the sheet never races the
-            // panel dismissal (same pattern as performAttach).
+            // Inline selection (build 27): no page jump — the
+            // message itself becomes selectable in place once
+            // the panel has dismissed.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                selecting = SelectTextItem(message: message)
+                // The user may have moved on inside the delay:
+                // tapped the composer (keyboard up — entering
+                // selection would steal first responder and
+                // desync @FocusState), opened the attach panel,
+                // long-pressed another row (new panel up), or
+                // the message was deleted. Entering selection
+                // then would fight that state or point the
+                // toolbar at a row that no longer exists.
+                guard actionTarget == nil, !inputFocused,
+                      !showAttachPanel,
+                      messages.contains(where: {
+                          $0.id == message.id
+                      }) else { return }
+                selection.reset()
+                withAnimation(.easeOut(duration: 0.18)) {
+                    selectingMessageId = message.id
+                }
             }
         case .share:
             let text = actionText(message)
@@ -405,13 +545,6 @@ struct ChatView: View {
             }
     }
 
-    private var selectTextAnchor: some View {
-        Color.clear
-            .sheet(item: $selecting) { item in
-                SelectTextView(message: item.message)
-            }
-    }
-
     private var deleteAlertAnchor: some View {
         Color.clear
             .alert("删除这条消息？", isPresented: deleteBinding) {
@@ -506,10 +639,42 @@ struct ChatView: View {
                             MessageView(
                                 message: message,
                                 previewPaths: previews[message.id] ?? [],
+                                isSelecting: selectingMessageId
+                                    == message.id,
+                                selectionActive:
+                                    selectingMessageId != nil,
+                                selection: selection,
                                 onLongPress: {
+                                    // Long-pressing another row
+                                    // while selecting: leave
+                                    // selection mode, then panel.
+                                    // (Long-press on the selected
+                                    // text itself is consumed by
+                                    // the UITextView for word
+                                    // picking and never lands here.)
+                                    if selectingMessageId != nil {
+                                        endSelection()
+                                    }
                                     presentActionPanel($0, full: $1)
                                 })
                                 .id(message.id)
+                                // Tapping any OTHER row exits
+                                // selection mode. Simultaneous +
+                                // masked off unless selecting, so
+                                // pills / image previews keep
+                                // their taps in normal mode.
+                                .simultaneousGesture(
+                                    TapGesture().onEnded {
+                                        if selectingMessageId != nil,
+                                           selectingMessageId
+                                               != message.id {
+                                            endSelection()
+                                        }
+                                    },
+                                    including: selectingMessageId != nil
+                                        && selectingMessageId
+                                            != message.id
+                                        ? .all : .none)
                         }
                         if isRunningHere {
                             streamingView
@@ -521,6 +686,27 @@ struct ChatView: View {
                                     value: geo.frame(
                                         in: .named("chatScroll")).minY)
                             })
+                    }
+                    // Blank-area tap exits selection. The
+                    // ScrollView tap gesture is masked off while
+                    // selecting (taps on the text itself place
+                    // the cursor), so blank space needs its own
+                    // catcher behind the rows: row contentShapes
+                    // cover the rows, gaps and the area below a
+                    // short list (minHeight stretches the stack
+                    // to the viewport; the bottom sentinel stays
+                    // at the content end) hit this instead.
+                    .frame(minHeight: max(
+                               0, scrollViewportHeight - 28),
+                           alignment: .top)
+                    .background {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if selectingMessageId != nil {
+                                    endSelection()
+                                }
+                            }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 14)
@@ -534,6 +720,20 @@ struct ChatView: View {
                         }
                 })
                 .scrollDismissesKeyboard(.interactively)
+                // Tap anywhere in the message area (blank space or
+                // a message) dismisses the keyboard. Simultaneous,
+                // so tool pills / image previews keep their taps
+                // and long-press still opens the action panel;
+                // masked off in selection mode, where taps belong
+                // to the selectable text and exiting selection.
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if selectingMessageId == nil {
+                            inputFocused = false
+                        }
+                    },
+                    including: selectingMessageId == nil
+                        ? .all : .none)
                 // Fix 33: dragging down (reading history) unpins;
                 // reaching the bottom again re-pins via the
                 // sentinel preference below. Content growth alone
@@ -574,6 +774,26 @@ struct ChatView: View {
                 .onChange(of: isRunningHere) { running in
                     if running && pinnedToBottom {
                         scrollToBottom(proxy)
+                    }
+                }
+                .onChange(of: selectingMessageId) { id in
+                    // Keep the whole selectable message in view:
+                    // the floating toolbar covers the top, and a
+                    // long reply's lower half must be reachable
+                    // for handle dragging.
+                    guard let id else { return }
+                    pinnedToBottom = false
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.1) {
+                        // Selection may have ended (or moved)
+                        // inside the delay; don't yank the list
+                        // to a row the user already left.
+                        guard selectingMessageId == id else {
+                            return
+                        }
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo(id, anchor: .center)
+                        }
                     }
                 }
                 .onChange(of: engine.streamingText.count / 400) { _ in
@@ -649,7 +869,15 @@ struct ChatView: View {
             ForEach(suggestions, id: \.self) { suggestion in
                 Button {
                     input = suggestion
-                    inputFocused = true
+                    // Deferred one runloop turn: the message
+                    // area's simultaneous tap-to-dismiss-keyboard
+                    // gesture also recognizes this tap, and its
+                    // onEnded order vs the button action is not
+                    // guaranteed — focusing synchronously could
+                    // be undone by the dismissal landing after.
+                    DispatchQueue.main.async {
+                        inputFocused = true
+                    }
                 } label: {
                     HStack {
                         Image(systemName: "sparkles")
@@ -965,6 +1193,10 @@ struct ChatView: View {
     /// Close the panel first, then act on the next runloop turn so
     /// no presentation ever races a dismissal.
     private func performAttach(_ action: AttachAction) {
+        // Panel rows stay hittable through the move-out
+        // transition; a double tap must not queue the action
+        // (picker/browser) twice.
+        guard showAttachPanel else { return }
         showAttachPanel = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             switch action {
@@ -1107,6 +1339,10 @@ struct ChatView: View {
         pending = []
         quoting = nil
         inputFocused = false
+        // Sending moves on from passage picking; otherwise the
+        // toolbar stays up while the list jumps to the bottom
+        // and the selected row is recycled out from under it.
+        endSelection()
         let userText = text.isEmpty ? "请查看我发的附件。" : text
         Task { @MainActor in
             let accepted = await engine.run(
@@ -1155,6 +1391,13 @@ struct ChatView: View {
         pending.compactMap { $0.imageData?.count }.reduce(0, +)
     }
 
+    /// Staged bytes already in `pending`, for the per-message
+    /// total cap (AttachProcessor.maxTotalBytesPerMessage).
+    /// Recomputed live per item, like the inline budget.
+    private var currentTotalBytes: Int {
+        pending.reduce(0) { $0 + $1.ref.sizeBytes }
+    }
+
     /// Append one processed attachment, rechecking the inline
     /// budget against live state. Over-budget images are demoted
     /// to file-only with an explicit note, never silently.
@@ -1194,10 +1437,12 @@ struct ChatView: View {
                 // Live count/budget per item (fix 15).
                 let inlineBytes = currentInlineBytes
                 let count = pending.count
+                let totalBytes = currentTotalBytes
                 let result = await Task.detached(priority: .userInitiated) {
                     AttachProcessor.saveResult(
                         fileAt: url, currentInlineBytes: inlineBytes,
-                        currentCount: count)
+                        currentCount: count,
+                        currentTotalBytes: totalBytes)
                 }.value
                 switch result {
                 case .success(let item):
@@ -1219,11 +1464,13 @@ struct ChatView: View {
         enqueueAttachJob {
             let inlineBytes = currentInlineBytes
             let count = pending.count
+            let totalBytes = currentTotalBytes
             let result = await Task.detached(priority: .userInitiated) {
                 AttachProcessor.saveResult(
                     data: data, suggestedName: name, kind: kind,
                     currentInlineBytes: inlineBytes,
-                    currentCount: count)
+                    currentCount: count,
+                    currentTotalBytes: totalBytes)
             }.value
             switch result {
             case .success(let item):
@@ -1242,7 +1489,8 @@ struct ChatView: View {
                 // Fix 6/52: validate the count BEFORE loading any
                 // bytes, so an over-limit pick costs no transfer.
                 if let rejection = AttachProcessor.validate(
-                    byteCount: 0, currentCount: pending.count) {
+                    byteCount: 0, currentCount: pending.count,
+                    currentTotalBytes: currentTotalBytes) {
                     rejections.append(rejection.userMessage)
                     continue
                 }
@@ -1277,12 +1525,14 @@ struct ChatView: View {
                 if let staging {
                     let inlineBytes = currentInlineBytes
                     let count = pending.count
+                    let totalBytes = currentTotalBytes
                     let result = await Task.detached(
                         priority: .userInitiated) {
                         AttachProcessor.saveResult(
                             fileAt: staging,
                             currentInlineBytes: inlineBytes,
-                            currentCount: count)
+                            currentCount: count,
+                            currentTotalBytes: totalBytes)
                     }.value
                     try? FileManager.default.removeItem(at: staging)
                     switch result {
@@ -1308,19 +1558,22 @@ struct ChatView: View {
                     // Size/count/space pre-check before processing.
                     if let rejection = AttachProcessor.validate(
                         byteCount: data.count,
-                        currentCount: pending.count) {
+                        currentCount: pending.count,
+                        currentTotalBytes: currentTotalBytes) {
                         rejections.append(rejection.userMessage)
                         continue
                     }
                     let inlineBytes = currentInlineBytes
                     let count = pending.count
+                    let totalBytes = currentTotalBytes
                     let name = "photo.\(ext)"
                     let result = await Task.detached(
                         priority: .userInitiated) {
                         AttachProcessor.saveResult(
                             data: data, suggestedName: name, kind: kind,
                             currentInlineBytes: inlineBytes,
-                            currentCount: count)
+                            currentCount: count,
+                            currentTotalBytes: totalBytes)
                     }.value
                     switch result {
                     case .success(let pendingItem):
@@ -1399,10 +1652,54 @@ struct PickedImageFile: Transferable {
 private struct MessageView: View {
     let message: ChatMessage
     var previewPaths: [String] = []
+    /// Inline selection mode for THIS row (build 27): its text
+    /// swaps to a selectable UITextView in place.
+    var isSelecting = false
+    /// Selection mode is active somewhere in the list. While
+    /// it is, row controls (tool pills, image previews,
+    /// attachment chips) must not fire: tapping another row
+    /// exits selection, and the same tap expanding a pill or
+    /// opening the image viewer is a double action. The
+    /// container long-press still works (panel entry).
+    var selectionActive = false
+    var selection: InlineSelectionController? = nil
     /// Long press opens the hand-drawn action panel in ChatView;
     /// `full` = user/assistant rows (reply + speak included),
     /// tool/system-note rows get the trimmed set, as before.
     var onLongPress: (ChatMessage, Bool) -> Void = { _, _ in }
+
+    /// Text selection acts on: raw message text, or attachment
+    /// names for attachment-only rows (same as panel actions).
+    private var selectableText: String {
+        if !message.text.isEmpty { return message.text }
+        return message.attachments.map { $0.name }
+            .joined(separator: "\n")
+    }
+
+    /// Selectable replacement for the row's text, styled to sit
+    /// where the bubble text was. `onAccent` = white-on-blue
+    /// user bubble.
+    @ViewBuilder
+    private func inlineSelection(onAccent: Bool = false) -> some View {
+        if let selection {
+            InlineSelectableText(
+                markdown: selectableText,
+                onAccent: onAccent,
+                controller: selection)
+        }
+    }
+
+    /// Subtle frame marking the row in selection mode.
+    private var selectionFrame: some View {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .stroke(Color.accentColor.opacity(0.55), lineWidth: 1.5)
+            .background(
+                RoundedRectangle(cornerRadius: 14,
+                                 style: .continuous)
+                    .fill(Color.accentColor.opacity(0.06)))
+            .padding(.horizontal, -8)
+            .padding(.vertical, -6)
+    }
 
     var body: some View {
         switch message.role {
@@ -1419,12 +1716,21 @@ private struct MessageView: View {
 
     private var toolBody: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ToolResultPill(name: message.toolName ?? "工具",
-                           text: message.text)
+            if isSelecting {
+                // The pill collapses its text; selection needs
+                // the full result laid out in place.
+                inlineSelection()
+            } else {
+                ToolResultPill(name: message.toolName ?? "工具",
+                               text: message.text)
+                    .allowsHitTesting(!selectionActive)
+            }
             SandboxImagePreviews(paths: previewPaths)
+                .allowsHitTesting(!selectionActive)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, reactionPadding)
+        .background { if isSelecting { selectionFrame } }
         .overlay(alignment: .bottomLeading) { reactionBadge }
         .contentShape(Rectangle())
         .onLongPressGesture(minimumDuration: 0.45) {
@@ -1433,16 +1739,23 @@ private struct MessageView: View {
     }
 
     private var systemNoteBody: some View {
-        Text(message.text)
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
-            .onLongPressGesture(minimumDuration: 0.45) {
-                onLongPress(message, false)
+        Group {
+            if isSelecting {
+                inlineSelection()
+            } else {
+                Text(message.text)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
             }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 2)
+        .background { if isSelecting { selectionFrame } }
+        .contentShape(Rectangle())
+        .onLongPressGesture(minimumDuration: 0.45) {
+            onLongPress(message, false)
+        }
     }
 
     private var reactionPadding: CGFloat {
@@ -1469,8 +1782,10 @@ private struct MessageView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 if !message.attachments.isEmpty {
                     AttachmentChips(refs: message.attachments)
+                        .allowsHitTesting(!selectionActive)
                 }
-                if !message.text.isEmpty || message.quoteText != nil {
+                if !message.text.isEmpty || message.quoteText != nil
+                    || isSelecting {
                     VStack(alignment: .leading, spacing: 6) {
                         if let quote = message.quoteText, !quote.isEmpty {
                             HStack(spacing: 6) {
@@ -1488,13 +1803,21 @@ private struct MessageView: View {
                                 cornerRadius: 10, style: .continuous))
                         }
                         if !message.text.isEmpty {
-                            // No .textSelection here (build 26):
-                            // selectable text swallows the long
-                            // press, so the action panel would
-                            // never open. Picking a passage lives
-                            // in the panel's 选取 page instead.
-                            Text(message.text)
-                                .foregroundColor(.white)
+                            // No .textSelection in normal mode
+                            // (build 26): selectable text swallows
+                            // the long press, so the action panel
+                            // would never open. Selection mode
+                            // swaps in a UITextView in place.
+                            if isSelecting {
+                                inlineSelection(onAccent: true)
+                            } else {
+                                Text(message.text)
+                                    .foregroundColor(.white)
+                            }
+                        } else if isSelecting {
+                            // Attachment-only row: pick from the
+                            // attachment names.
+                            inlineSelection(onAccent: true)
                         }
                     }
                     .padding(.horizontal, 13)
@@ -1517,17 +1840,23 @@ private struct MessageView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(message.toolCalls) { call in
                 ToolCallPill(call: call)
+                    .allowsHitTesting(!selectionActive)
             }
-            if !message.text.isEmpty {
+            if isSelecting {
+                inlineSelection()
+            } else if !message.text.isEmpty {
                 MarkdownText(text: message.text)
             }
             SandboxImagePreviews(paths: previewPaths)
+                .allowsHitTesting(!selectionActive)
             if !message.attachments.isEmpty {
                 AttachmentChips(refs: message.attachments)
+                    .allowsHitTesting(!selectionActive)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, reactionPadding)
+        .background { if isSelecting { selectionFrame } }
         .overlay(alignment: .bottomLeading) { reactionBadge }
         .contentShape(Rectangle())
         .onLongPressGesture(minimumDuration: 0.45) {
@@ -1595,6 +1924,11 @@ private struct MessageActionPanel: View {
                 Divider()
                 menuRows
             }
+            // Opaque fill on the CONTENT itself, not just the
+            // ScrollView frame: when the measured height lags
+            // the real content height the frame background left
+            // the preview area see-through (build 27 video).
+            .background(Color(.secondarySystemBackground))
             .background(GeometryReader { geo in
                 Color.clear.preference(
                     key: NXContentHeightKey.self,
@@ -1626,12 +1960,14 @@ private struct MessageActionPanel: View {
                 .foregroundColor(.secondary)
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground))
         } else {
             MarkdownText(text: String(actionText.prefix(8000)))
                 .font(.body)
                 .lineLimit(12)
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground))
         }
     }
 
@@ -1721,53 +2057,347 @@ private struct MessageActionPanel: View {
     }
 }
 
-/// Identifiable wrapper for the select-text sheet.
-struct SelectTextItem: Identifiable {
-    let message: ChatMessage
-    var id: String { message.id }
-}
+/// Owns the one live inline-selection UITextView so ChatView's
+/// floating toolbar can copy / select-all without reaching into
+/// the row. Weak: the row owns the view; leaving selection mode
+/// removes it and detach() drops the reference.
+final class InlineSelectionController: ObservableObject {
+    @Published private(set) var hasSelection = false
+    @Published private(set) var copied = false
+    private weak var textView: UITextView?
 
-/// Read-only selectable text: long-press to pick a passage, or
-/// copy the whole message from the toolbar. Shows markdown with
-/// the symbols stripped (build 26) — raw ** / # / ` markers are
-/// noise when picking or copying a passage — and copy-all copies
-/// that same stripped text.
-private struct SelectTextView: View {
-    let message: ChatMessage
-    @Environment(\.dismiss) private var dismiss
-    @State private var copied = false
-
-    private var plainText: String {
-        // Cached: the strip runs 8 regex passes over the whole
-        // message and body re-renders on copied-state changes.
-        NXMarkdownCache.plain(for: message.text)
+    func reset() {
+        hasSelection = false
+        copied = false
     }
 
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                Text(plainText.isEmpty ? "（无文本）" : plainText)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
+    func attach(_ view: UITextView) {
+        // updateUIView calls this on every SwiftUI update
+        // (streaming ticks included); re-attaching the same
+        // view only risks publishing during a view update.
+        guard textView !== view else { return }
+        textView = view
+        refresh()
+    }
+
+    func isAttached(to view: UITextView) -> Bool {
+        textView === view
+    }
+
+    func detach() {
+        textView?.resignFirstResponder()
+        textView = nil
+        if hasSelection { hasSelection = false }
+        if copied { copied = false }
+    }
+
+    func refresh() {
+        // Guard every publish: refresh runs from makeUIView /
+        // updateUIView, and publishing during a view update
+        // warns (and can loop) even when the value is unchanged.
+        let selected = (textView?.selectedRange.length ?? 0) > 0
+        if hasSelection != selected { hasSelection = selected }
+        // Any selection change after a copy (dragging a
+        // handle, collapsing to a cursor) retires 已复制.
+        if copied { copied = false }
+    }
+
+    func copySelected() {
+        guard let view = textView,
+              view.selectedRange.length > 0,
+              let range = Range(view.selectedRange,
+                                in: view.text) else { return }
+        UIPasteboard.general.string = String(view.text[range])
+        copied = true
+    }
+
+    func selectAll() {
+        guard let view = textView else { return }
+        view.becomeFirstResponder()
+        view.selectAll(nil)
+        refresh()
+    }
+}
+
+/// In-place selectable message text (build 27): a non-editable,
+/// non-scrolling UITextView sized to its content inside the
+/// chat list, so passage picking happens right in the bubble —
+/// drag handles, magnifier, system edit menu — instead of a
+/// separate page. Non-scrolling is what lets it live inside
+/// the outer ScrollView: the list scrolls, the handles drag.
+private struct InlineSelectableText: UIViewRepresentable {
+    let markdown: String
+    var onAccent = false
+    let controller: InlineSelectionController
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(controller: controller)
+    }
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = false
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.dataDetectorTypes = []
+        view.delegate = context.coordinator
+        // White handles/highlight on the blue user bubble; the
+        // default blue selection would vanish into it.
+        view.tintColor = onAccent ? .white : nil
+        let rendered = context.coordinator.rendered(
+            markdown: markdown, onAccent: onAccent)
+        view.attributedText = rendered
+        context.coordinator.appliedRendered = rendered
+        controller.attach(view)
+        // Enter with everything selected: handles are visible
+        // at once (the mode reads instantly) and the user drags
+        // them inward to the passage — Muse's flow. Deferred:
+        // first-responder during makeUIView races the panel
+        // dismissal and the scroll-to-row animation. Guarded:
+        // exiting selection (or switching rows) inside the
+        // deferral must not let this stale view steal first
+        // responder from the composer / the new selection.
+        DispatchQueue.main.async { [weak view] in
+            guard let view, view.window != nil,
+                  controller.isAttached(to: view) else { return }
+            view.becomeFirstResponder()
+            view.selectAll(nil)
+            controller.refresh()
+        }
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        // Only touch the text when it actually changed: resetting
+        // it on every SwiftUI update would clear the user's
+        // in-progress selection. The rendered string comes from
+        // the coordinator cache, so re-renders with the same
+        // message neither re-parse the markdown (streaming
+        // ticks re-render the list ~12x/s; a long tool result
+        // re-parsed per tick is pure jank) nor touch the view.
+        let rendered = context.coordinator.rendered(
+            markdown: markdown, onAccent: onAccent)
+        // Compare against what we last applied, not
+        // view.attributedText: UITextView copies the string,
+        // so identity against the view never matches and the
+        // text (and selection) would reset every update.
+        if context.coordinator.appliedRendered !== rendered {
+            context.coordinator.appliedRendered = rendered
+            let selected = view.selectedRange
+            view.attributedText = rendered
+            let length = (view.text as NSString).length
+            if selected.location + selected.length <= length {
+                view.selectedRange = selected
             }
-            .navigationTitle("选取文本")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("完成") { dismiss() }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button(copied ? "已复制" : "复制全文") {
-                        UIPasteboard.general.string = plainText
-                        copied = true
-                    }
-                    .disabled(plainText.isEmpty)
+        }
+        let tint: UIColor? = onAccent ? .white : nil
+        if view.tintColor !== tint { view.tintColor = tint }
+        // Idempotent; keeps the toolbar wired if the row was
+        // recycled mid-selection.
+        controller.attach(view)
+    }
+
+    static func dismantleUIView(_ view: UITextView,
+                                coordinator: Coordinator) {
+        // Row recycled off-screen / selection ended / chat
+        // popped: drop first responder and unwire the toolbar
+        // instead of leaving it pointing at a dead view with
+        // a stale hasSelection. Only when this view is still
+        // the attached one — a newer selection may already
+        // have replaced it.
+        view.resignFirstResponder()
+        view.delegate = nil
+        if coordinator.controller.isAttached(to: view) {
+            // Deferred: detach publishes toolbar state, and
+            // dismantle runs inside a SwiftUI update.
+            let controller = coordinator.controller
+            DispatchQueue.main.async {
+                if controller.isAttached(to: view) {
+                    controller.detach()
                 }
             }
         }
     }
+
+    func sizeThatFits(_ proposal: ProposedViewSize,
+                      uiView: UITextView,
+                      context: Context) -> CGSize? {
+        let cap = proposal.width ?? 320
+        guard cap > 0, cap.isFinite else { return nil }
+        return context.coordinator.fittedSize(
+            markdown: markdown, onAccent: onAccent, cap: cap)
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        let controller: InlineSelectionController
+        init(controller: InlineSelectionController) {
+            self.controller = controller
+        }
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            controller.refresh()
+        }
+
+        // Render + measure caches: updateUIView/sizeThatFits
+        // run on every list re-render, and both the markdown
+        // parse and the bounding-rect layout of a long message
+        // are far too heavy to repeat per streaming tick.
+        private var cachedMarkdown: String? = nil
+        private var cachedOnAccent = false
+        private var cachedFontSize: CGFloat = 0
+        private var cachedRendered: NSAttributedString? = nil
+        private var cachedCap: CGFloat = 0
+        private var cachedSize: CGSize? = nil
+        var appliedRendered: NSAttributedString? = nil
+
+        func rendered(markdown: String,
+                      onAccent: Bool) -> NSAttributedString {
+            // Font size in the key: a Dynamic Type change
+            // mid-selection must re-render, not serve the
+            // stale-size cache forever.
+            let fontSize = UIFont.preferredFont(
+                forTextStyle: .body).pointSize
+            if let cachedRendered,
+               cachedMarkdown == markdown,
+               cachedOnAccent == onAccent,
+               cachedFontSize == fontSize {
+                return cachedRendered
+            }
+            let rendered = InlineSelectableText.attributed(
+                markdown: markdown, onAccent: onAccent)
+            cachedMarkdown = markdown
+            cachedOnAccent = onAccent
+            cachedFontSize = fontSize
+            cachedRendered = rendered
+            cachedSize = nil
+            return rendered
+        }
+
+        func fittedSize(markdown: String, onAccent: Bool,
+                        cap: CGFloat) -> CGSize {
+            let text = rendered(markdown: markdown,
+                                onAccent: onAccent)
+            if let cachedSize, cachedCap == cap {
+                return cachedSize
+            }
+            // Shrink-wrap like Text: measure the laid-out text
+            // at the cap, then take its real width (short user
+            // bubbles must not stretch full-width in selection
+            // mode) and re-measure height at that width.
+            // Measured from the rendered string, not the
+            // UITextView, whose text may lag a prop change.
+            let options: NSStringDrawingOptions = [
+                .usesLineFragmentOrigin, .usesFontLeading]
+            let bounds = text.boundingRect(
+                with: CGSize(width: cap,
+                             height: .greatestFiniteMagnitude),
+                options: options, context: nil)
+            let width = min(cap, ceil(bounds.width) + 2)
+            let fitted = text.boundingRect(
+                with: CGSize(width: width,
+                             height: .greatestFiniteMagnitude),
+                options: options, context: nil)
+            let size = CGSize(width: width,
+                              height: ceil(fitted.height))
+            cachedCap = cap
+            cachedSize = size
+            return size
+        }
+    }
+
+    /// Markdown -> NSAttributedString close to the bubble's
+    /// MarkdownText rendering: block markers stripped per line
+    /// (bullets become •, fences drop), then inline markdown
+    /// parsed and its runs mapped to UIKit fonts — bold, italic,
+    /// code (mono + tint), strikethrough, links (colored, not
+    /// tappable: tapping must place the cursor, not navigate).
+    /// Copying therefore yields clean text, no ** symbols.
+    static func attributed(markdown: String,
+                           onAccent: Bool) -> NSAttributedString {
+        let baseColor: UIColor = onAccent ? .white : .label
+        let baseFont = UIFont.preferredFont(forTextStyle: .body)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2
+        let base: [NSAttributedString.Key: Any] = [
+            .font: baseFont,
+            .foregroundColor: baseColor,
+            .paragraphStyle: paragraph,
+        ]
+        let prepared = nxSelectionMarkdown(markdown)
+        guard let parsed = try? AttributedString(
+            markdown: prepared,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax:
+                    .inlineOnlyPreservingWhitespace))
+        else {
+            return NSAttributedString(
+                string: nxPlainText(fromMarkdown: markdown),
+                attributes: base)
+        }
+        let out = NSMutableAttributedString()
+        for run in parsed.runs {
+            let piece = String(parsed[run.range].characters)
+            var attrs = base
+            let intent = run.inlinePresentationIntent ?? []
+            var traits: UIFontDescriptor.SymbolicTraits = []
+            if intent.contains(.stronglyEmphasized) {
+                traits.insert(.traitBold)
+            }
+            if intent.contains(.emphasized) {
+                traits.insert(.traitItalic)
+            }
+            if intent.contains(.code) {
+                attrs[.font] = UIFont.monospacedSystemFont(
+                    ofSize: baseFont.pointSize - 1, weight: .regular)
+                attrs[.backgroundColor] = onAccent
+                    ? UIColor.white.withAlphaComponent(0.22)
+                    : UIColor.secondarySystemFill
+            } else if !traits.isEmpty,
+                      let descriptor = baseFont.fontDescriptor
+                          .withSymbolicTraits(traits) {
+                attrs[.font] = UIFont(
+                    descriptor: descriptor,
+                    size: baseFont.pointSize)
+            }
+            if intent.contains(.strikethrough) {
+                attrs[.strikethroughStyle] =
+                    NSUnderlineStyle.single.rawValue
+            }
+            if run.link != nil {
+                attrs[.foregroundColor] = onAccent
+                    ? UIColor.white : UIColor.link
+                attrs[.underlineStyle] =
+                    NSUnderlineStyle.single.rawValue
+            }
+            out.append(NSAttributedString(
+                string: piece, attributes: attrs))
+        }
+        return out
+    }
 }
+
+/// Line-level markdown prep for inline selection: same block
+/// handling as nxPlainText (fences drop, headings/quotes lose
+/// markers, bullets become •) but inline markers survive for
+/// the AttributedString parse in InlineSelectableText.
+private func nxSelectionMarkdown(_ raw: String) -> String {
+    var lines: [String] = []
+    var inFence = false
+    for rawLine in raw.components(separatedBy: "\n") {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+            inFence.toggle()
+            continue
+        }
+        lines.append(inFence ? rawLine
+                             : nxStripBlockMarkers(rawLine))
+    }
+    return lines.joined(separator: "\n")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 
 /// Strip markdown symbols down to readable plain text, keeping
 /// line structure: headings/blockquotes lose their markers,
@@ -1930,7 +2560,7 @@ final class MessageSpeaker: NSObject, ObservableObject,
 /// symbol-stripped plain text (never raw ** markers). No
 /// .textSelection (build 26): selectable text swallows the long
 /// press that opens the message action panel — passage picking
-/// lives in the panel's 选取 page.
+/// swaps in InlineSelectableText via the panel's 选取 row.
 struct MarkdownText: View {
     let text: String
     var useCache = true
@@ -2324,7 +2954,12 @@ private struct SandboxImageThumbnail: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: 280, maxHeight: 360)
+                    // Fixed box matching the placeholder below so
+                    // the row height never jumps when the decode
+                    // lands (a jump pushed the preview/final
+                    // reply out of the pinned viewport).
+                    .frame(width: 280, height: 320,
+                           alignment: .leading)
                     .clipShape(RoundedRectangle(cornerRadius: 14,
                                                 style: .continuous))
                     .overlay(alignment: .bottomTrailing) {
@@ -2344,7 +2979,7 @@ private struct SandboxImageThumbnail: View {
             } else {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .fill(Color(.secondarySystemGroupedBackground))
-                    .frame(width: 200, height: 140)
+                    .frame(width: 280, height: 320)
                     .overlay { ProgressView() }
             }
         }

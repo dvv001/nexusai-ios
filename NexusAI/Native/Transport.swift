@@ -217,8 +217,16 @@ enum AgentTransport {
                         onText: @escaping @MainActor (String) -> Void) async throws -> TransportResult {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw TransportError.missingKey }
-        let anthropic = provider.kind == "anthropic"
-            || provider.baseURL.lowercased().contains("/v1/messages")
+        // A full endpoint URL wins over the kind field both ways:
+        // kind=anthropic with a .../chat/completions URL would
+        // otherwise resolve to .../chat/completions/v1/messages.
+        let lowerBase = provider.baseURL.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let anthropic = (lowerBase.hasSuffix("/chat/completions")
+            || lowerBase.hasSuffix("/chat/completions/"))
+            ? false
+            : (provider.kind == "anthropic"
+                || lowerBase.contains("/v1/messages"))
         let endpoint = try resolveEndpoint(baseURL: provider.baseURL, anthropic: anthropic)
 
         // Track whether any text reached the UI: a retry after that
@@ -948,6 +956,12 @@ enum AgentTransport {
                 // With no partial it stays a retryable throw.
                 if case .idleTimeout = error {
                     let snap = partial.current()
+                    // Watchdog won the race but the stream had in
+                    // fact finished: a complete result (tool calls
+                    // included) must not be downgraded to partial.
+                    if let result = snap.result, result.streamComplete {
+                        return result
+                    }
                     if snap.hasPartial, var result = snap.result {
                         result.streamComplete = false
                         if !result.text.contains("流式输出中断") {
@@ -1036,29 +1050,40 @@ enum AgentTransport {
         if Task.isCancelled {
             throw CancellationError()
         }
-        if let error = delegate.completionError {
-            if let urlError = error as? URLError, urlError.code == .cancelled {
-                throw CancellationError()
-            }
-            // Mid-stream drop: keep partial output if we have any,
-            // labelled incomplete, instead of discarding it. With
-            // no partial this is a retryable network error.
-            if parser.hasPartialOutput {
-                var result = parser.result()
-                result.streamComplete = false
-                result.text += "\n\n[流式输出中断：\(error.localizedDescription)，回复未完成，工具未执行]"
-                return result
-            }
-            throw TransportError.network(error.localizedDescription)
-        }
+        // HTTP status first: a 429/413 whose body arrived and then
+        // the connection dropped must keep its classification
+        // (Retry-After / context-halving), not degrade to a generic
+        // network retry. No text was emitted on a non-2xx, so
+        // retry stays safe.
         let status = delegate.statusCode
         if !(200...299).contains(status) {
-            // No text was emitted, so 429/5xx retry stays safe.
             if let http = delegate.httpResponse {
                 try checkStatus(response: http, data: errorData)
             }
             throw TransportError.http(status: status, message: "HTTP \(status)",
                                       retryAfter: nil)
+        }
+        if let error = delegate.completionError {
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                throw CancellationError()
+            }
+            // Drop AFTER the finish marker ([DONE]/message_stop):
+            // the result is complete, tool calls included — do not
+            // downgrade it to a labelled partial.
+            let finished = parser.result()
+            if finished.streamComplete {
+                return finished
+            }
+            // Mid-stream drop: keep partial output if we have any,
+            // labelled incomplete, instead of discarding it. With
+            // no partial this is a retryable network error.
+            if parser.hasPartialOutput {
+                var result = finished
+                result.streamComplete = false
+                result.text += "\n\n[流式输出中断：\(error.localizedDescription)，回复未完成，工具未执行]"
+                return result
+            }
+            throw TransportError.network(error.localizedDescription)
         }
         if !lineBuffer.isEmpty {
             await handleLine(lineBuffer)
@@ -1075,6 +1100,12 @@ enum AgentTransport {
         private(set) var text = ""
         private var reasoning = ""
         private var reasoningSignature = ""
+        /// >1 thinking block (interleaved thinking): the blocks'
+        /// text is concatenated but only the last signature kept,
+        /// so echoing it as one signed block would fail signature
+        /// verification — drop the signature instead (unsigned
+        /// thinking is not echoed, see anthropicBody).
+        private var thinkingBlockCount = 0
         private var finishReason = ""
         private var promptTokens = 0
         private var completionTokens = 0
@@ -1304,6 +1335,7 @@ enum AgentTransport {
                             name: (block["name"] as? String) ?? "",
                             argumentsJSON: initialArgs)
                     case "thinking":
+                        thinkingBlockCount += 1
                         if let thinking = block["thinking"] as? String {
                             reasoning = Self.mergeFragment(reasoning, thinking)
                         }
@@ -1390,7 +1422,8 @@ enum AgentTransport {
                 finishReason: finishReason,
                 streamComplete: sawFinish && streamError == nil,
                 reasoningContent: reasoning,
-                reasoningSignature: reasoningSignature)
+                reasoningSignature: thinkingBlockCount > 1
+                    ? "" : reasoningSignature)
         }
 
         func finish() throws -> TransportResult {
@@ -1455,12 +1488,14 @@ enum AgentTransport {
             var text = ""
             var reasoning = ""
             var reasoningSignature = ""
+            var thinkingBlockCount = 0
             var calls: [WireToolCall] = []
             for block in (dict["content"] as? [[String: Any]]) ?? [] {
                 switch block["type"] as? String {
                 case "text":
                     text += (block["text"] as? String) ?? ""
                 case "thinking":
+                    thinkingBlockCount += 1
                     reasoning += (block["thinking"] as? String) ?? ""
                     if let signature = block["signature"] as? String,
                        !signature.isEmpty {
@@ -1489,7 +1524,9 @@ enum AgentTransport {
                 finishReason: (dict["stop_reason"] as? String) ?? "",
                 streamComplete: true,
                 reasoningContent: reasoning,
-                reasoningSignature: reasoningSignature)
+                // Same multi-thinking-block guard as the SSE path.
+                reasoningSignature: thinkingBlockCount > 1
+                    ? "" : reasoningSignature)
         }
         let choice = ((dict["choices"] as? [[String: Any]]) ?? []).first ?? [:]
         let message = (choice["message"] as? [String: Any]) ?? [:]

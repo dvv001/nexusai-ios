@@ -118,7 +118,18 @@ import WebKit
                 ("--timeout", "timeout"), ("--width", "width"),
                 ("--height", "height"), ("--wait-ms", "wait_ms"),
             ] {
-                if let v = args.value(flag), let n = Double(v) {
+                if let v = args.value(flag) {
+                    // An unparseable/non-finite number used to be
+                    // silently dropped, so e.g. --tab-id abc quietly
+                    // targeted the active tab instead of erroring.
+                    guard let n = Double(v), n.isFinite else {
+                        return ISHOffload.fail(
+                            tool: tool, action: "execute",
+                            stdoutFd: stdoutFd, stderrFd: stderrFd,
+                            error: .invalidArgs(
+                                "\(flag) 需要有限数值，收到 '\(v)'。"),
+                            args: args, helpText: helpText)
+                    }
                     params[key] = n
                 }
             }
@@ -162,11 +173,28 @@ import WebKit
             : actionName == "screenshot" ? 50 : 35
         let deadline = Date().addingTimeInterval(budget)
 
+        // Serialize browser actions across guest threads: the agent
+        // exec path and a terminal-shell invocation can otherwise
+        // interleave async actions on the same tab (navigate vs
+        // screenshot, waiter cross-talk). The slot is released when
+        // perform actually finishes — not when this caller times
+        // out — so a late completion cannot overlap the next action.
+        guard acquireBrowserSlot(deadline: deadline) else {
+            return ISHOffload.fail(
+                tool: tool, action: actionName, stdoutFd: stdoutFd,
+                stderrFd: stderrFd,
+                error: .timeout(
+                    "另一个浏览器动作仍在执行，本次未排队执行；稍后重试。"),
+                args: args)
+        }
         let outcome: Result<[String: Any], CommandError>? =
             ISHOffload.awaitValue(deadline: deadline) { done in
                 DispatchQueue.main.async {
                     perform(action: actionName, params: params,
-                            deadline: deadline) { done($0) }
+                            deadline: deadline) { result in
+                        releaseBrowserSlot()
+                        done(result)
+                    }
                 }
             }
         guard let outcome else {
@@ -191,6 +219,28 @@ import WebKit
         }
     }
 
+    // MARK: - Action serialization
+
+    private static let slotCondition = NSCondition()
+    private static var slotBusy = false
+
+    private static func acquireBrowserSlot(deadline: Date) -> Bool {
+        slotCondition.lock()
+        defer { slotCondition.unlock() }
+        while slotBusy {
+            if !slotCondition.wait(until: deadline) { return false }
+        }
+        slotBusy = true
+        return true
+    }
+
+    private static func releaseBrowserSlot() {
+        slotCondition.lock()
+        slotBusy = false
+        slotCondition.broadcast()
+        slotCondition.unlock()
+    }
+
     // MARK: - Parameter helpers
 
     private static func str(_ params: [String: Any],
@@ -201,17 +251,44 @@ import WebKit
 
     private static func num(_ params: [String: Any],
                             _ key: String) -> Double? {
-        (params[key] as? NSNumber)?.doubleValue
+        // Finite only: NaN/Inf from --json used to flow into JS
+        // interpolation and Int() conversions (the latter traps).
+        // Numeric strings are accepted (--json clients send both).
+        if let n = (params[key] as? NSNumber)?.doubleValue {
+            return n.isFinite ? n : nil
+        }
+        if let s = params[key] as? String,
+           let n = Double(s), n.isFinite {
+            return n
+        }
+        return nil
+    }
+
+    /// Clamped integer parameter; Int(Double) traps on huge values,
+    /// so never convert an unclamped num() directly.
+    private static func intParam(_ params: [String: Any],
+                                 _ key: String,
+                                 range: ClosedRange<Int>) -> Int? {
+        guard let n = num(params, key) else { return nil }
+        return Int(min(max(n, Double(range.lowerBound)),
+                       Double(range.upperBound)))
     }
 
     private static func flag(_ params: [String: Any],
                              _ key: String) -> Bool {
-        (params[key] as? NSNumber)?.boolValue ?? false
+        if let b = (params[key] as? NSNumber)?.boolValue { return b }
+        if let s = params[key] as? String {
+            return s == "true" || s == "1"
+        }
+        return false
     }
 
     private static func requireURL(_ params: [String: Any]) throws -> URL {
         guard let raw = str(params, "url") else {
             throw CommandError.invalidArgs("缺少 --url。")
+        }
+        guard raw.count <= 8192 else {
+            throw CommandError.invalidArgs("--url 过长（上限 8192 字符）。")
         }
         let candidate = raw.contains("://") || raw.hasPrefix("about:")
             ? raw : "https://" + raw
@@ -265,13 +342,13 @@ import WebKit
                                            "新标签页已打开")))
                 }
             case "close_tab":
-                let id = num(params, "tab_id").map(Int.init)
+                let id = intParam(params, "tab_id", range: 0...1_000_000)
                 guard manager.closeTab(id: id) else {
                     throw CommandError.notFound("标签页不存在。")
                 }
                 done(.success(withText(manager.stateInfo(), "标签页已关闭")))
             case "switch_tab":
-                guard let id = num(params, "tab_id").map(Int.init) else {
+                guard let id = intParam(params, "tab_id", range: 0...1_000_000) else {
                     throw CommandError.invalidArgs("缺少 --tab-id。")
                 }
                 guard manager.switchTab(id: id) else {
@@ -282,6 +359,7 @@ import WebKit
             case "navigate", "open":
                 let url = try requireURL(params)
                 let tab = try targetTab(manager, params)
+                tab.lastError = nil
                 tab.webView.load(URLRequest(url: url))
                 waitNavigation(tab, deadline: deadline) { result in
                     done(result.map {
@@ -290,6 +368,7 @@ import WebKit
                 }
             case "back", "forward", "reload":
                 let tab = try targetTab(manager, params)
+                tab.lastError = nil
                 if action == "back" {
                     guard tab.webView.canGoBack else {
                         throw CommandError.failed("没有可后退的页面。")
@@ -361,7 +440,7 @@ import WebKit
     private static func targetTab(
         _ manager: ISHBrowserManager, _ params: [String: Any]
     ) throws -> ISHBrowserTab {
-        if let id = num(params, "tab_id").map(Int.init) {
+        if let id = intParam(params, "tab_id", range: 0...1_000_000) {
             guard let tab = manager.tab(id: id) else {
                 throw CommandError.notFound("标签页 \(id) 不存在。")
             }
@@ -397,7 +476,15 @@ import WebKit
         // Give WebKit a beat to register the provisional navigation.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             if !tab.webView.isLoading && !tab.isLoadingPage {
-                done(.success(()))
+                // A load that already failed inside the grace beat
+                // is a failure, not a success (lastError is cleared
+                // before navigate/back/forward/reload, and a fresh
+                // tab starts with none).
+                if let message = tab.lastError {
+                    done(.failure(.failed("页面加载失败: \(message)")))
+                } else {
+                    done(.success(()))
+                }
                 return
             }
             var finished = false
@@ -477,11 +564,23 @@ extension ISHBrowserCommand {
                     "JS 执行失败: \(error.localizedDescription)")))
                 return
             }
-            guard let text = value as? String,
-                  let data = text.data(using: .utf8),
+            guard let text = value as? String else {
+                finish(.success(value ?? NSNull()))
+                return
+            }
+            // Bound the result: execute_js returning a huge string
+            // would otherwise be parsed, re-serialized and pushed
+            // through the sandbox pipe at full size (jetsam vector).
+            guard text.count <= 262_144 else {
+                finish(.failure(.failed(
+                    "JS 返回结果过大（\(text.count) 字符，上限 262144）；"
+                    + "请在脚本里 slice 后分段取。")))
+                return
+            }
+            guard let data = text.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data),
                   let dict = obj as? [String: Any] else {
-                finish(.success(value ?? NSNull()))
+                finish(.success(text))
                 return
             }
             if (dict["ok"] as? NSNumber)?.boolValue == true {
@@ -509,6 +608,13 @@ extension ISHBrowserCommand {
     private static func elementExpr(_ params: [String: Any]) throws
         -> String {
         if let ref = str(params, "ref") {
+            // Snapshot refs are e1, e2, ...; anything else is a
+            // caller bug (and interpolating it raw broke the JS).
+            guard ref.count <= 8, ref.hasPrefix("e"),
+                  ref.dropFirst().allSatisfy({ $0.isNumber }) else {
+                throw CommandError.invalidArgs(
+                    "--ref 格式应为 snapshot 给出的 eN（如 e3）。")
+            }
             return "document.querySelector('[data-nexus-ref=\"\(ref)\"]')"
         }
         if let selector = str(params, "selector") {
@@ -611,6 +717,10 @@ extension ISHBrowserCommand {
                 guard let text = params["text"] as? String else {
                     throw CommandError.invalidArgs("缺少 --text。")
                 }
+                guard text.count <= 50_000 else {
+                    throw CommandError.invalidArgs(
+                        "--text 过长（上限 50000 字符）。")
+                }
                 let submit = flag(params, "submit")
                 evalJSON(tab: tab, body: """
                     var el = \(try elementExpr(params));
@@ -687,7 +797,7 @@ extension ISHBrowserCommand {
                       truncated: s.length > 50000};
                     """, deadline: deadline) { finish($0, "已提取正文") }
             case "get_backbone":
-                let depth = Int(num(params, "max_depth") ?? 4)
+                let depth = intParam(params, "max_depth", range: 0...12) ?? 4
                 evalJSON(tab: tab, body: """
                     function walk(el, d){
                       if (d > \(depth)) return null;
@@ -711,7 +821,12 @@ extension ISHBrowserCommand {
                     """, deadline: deadline) { finish($0, "DOM 骨架") }
             case "scroll":
                 let direction = str(params, "direction") ?? "down"
-                let amount = num(params, "amount") ?? 600
+                guard direction == "up" || direction == "down" else {
+                    throw CommandError.invalidArgs(
+                        "--direction 取 up 或 down。")
+                }
+                let amount = min(max(abs(num(params, "amount") ?? 600),
+                                     0), 100_000)
                 let delta = direction == "up" ? -amount : amount
                 let body: String
                 if str(params, "selector") != nil
@@ -746,8 +861,9 @@ extension ISHBrowserCommand {
                     finish($0, "JS 已执行")
                 }
             case "wait", "wait_for_dom_stable":
-                let timeoutMs = num(params, "timeout")
-                    ?? num(params, "wait_ms") ?? 5000
+                let timeoutMs = min(max(
+                    num(params, "timeout") ?? num(params, "wait_ms")
+                        ?? 5000, 0), 60_000)
                 waitStable(tab: tab, timeoutMs: timeoutMs,
                            deadline: deadline) {
                     finish($0, "DOM 已稳定")
@@ -849,7 +965,7 @@ extension ISHBrowserCommand {
         guard let itemSelector = str(params, "item_selector") else {
             throw CommandError.invalidArgs("缺少 --item-selector。")
         }
-        let count = min(max(Int(num(params, "scroll_count") ?? 5), 1), 30)
+        let count = intParam(params, "scroll_count", range: 1...30) ?? 5
         let keywords = (str(params, "keywords") ?? "")
             .split(whereSeparator: { ", \t".contains($0) })
             .map(String.init)
@@ -933,8 +1049,13 @@ extension ISHBrowserCommand {
             let finish: (Result<[String: Any], CommandError>) -> Void = {
                 if finished { return }
                 finished = true
-                if fullPage && !wasPresented {
-                    manager.attachOffscreen(tab) // restore viewport
+                if !wasPresented {
+                    // Restore viewport (full-page grow) and let a
+                    // presented UI re-attach its active tab: this
+                    // tab may have been pulled out of the presented
+                    // hierarchy for the capture.
+                    manager.attachOffscreen(tab)
+                    manager.notify()
                 }
                 done($0)
             }
@@ -961,7 +1082,16 @@ extension ISHBrowserCommand {
                 data["height"] = Int(image.size.height * image.scale)
                 data["full_page"] = fullPage
                 if withBase64 {
-                    data["image_base64"] = png.base64EncodedString()
+                    // The sandbox pipe caps stdout at 256 KB; a
+                    // larger base64 payload would truncate the JSON
+                    // envelope into invalidity. Omit + say so.
+                    if png.count <= 180_000 {
+                        data["image_base64"] = png.base64EncodedString()
+                    } else {
+                        data["image_base64_omitted"] =
+                            "PNG \(png.count) 字节过大，base64 会超输出上限；"
+                            + "请读 image_path 文件"
+                    }
                 }
                 finish(.success(data))
             }
@@ -995,57 +1125,143 @@ extension ISHBrowserCommand {
         }
     }
 
+    /// Download delegate enforcing a hard size cap mid-transfer:
+    /// a plain downloadTask completion handler only learns the
+    /// size after the whole (unbounded) file is on disk, and the
+    /// sandbox disk monitor cannot stop a URLSession transfer by
+    /// killing the guest process.
+    private final class FetchDelegate: NSObject,
+        URLSessionDownloadDelegate {
+        static let maxBytes: Int64 = 100 * 1024 * 1024
+        var dest: URL?
+        var movedURL: URL?
+        var tooLarge = false
+        var statusCode: Int?
+        var contentType: String?
+        var completion: ((Result<URL, CommandError>) -> Void)?
+
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64,
+                        totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite: Int64) {
+            if totalBytesWritten > Self.maxBytes
+                || totalBytesExpectedToWrite > Self.maxBytes {
+                tooLarge = true
+                downloadTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession,
+                        downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {
+            guard let dest else { return }
+            // De-collide instead of overwriting an existing file.
+            var candidate = dest
+            let base = dest.deletingPathExtension().lastPathComponent
+            let ext = dest.pathExtension
+            var counter = 2
+            while FileManager.default.fileExists(
+                atPath: candidate.path) {
+                let name = ext.isEmpty ? "\(base)-\(counter)"
+                    : "\(base)-\(counter).\(ext)"
+                candidate = dest.deletingLastPathComponent()
+                    .appendingPathComponent(name)
+                counter += 1
+            }
+            do {
+                try FileManager.default.moveItem(at: location,
+                                                 to: candidate)
+                movedURL = candidate
+            } catch {
+                movedURL = nil
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            if let http = task.response as? HTTPURLResponse {
+                statusCode = http.statusCode
+                contentType = http.value(
+                    forHTTPHeaderField: "Content-Type")
+            }
+            let completion = self.completion
+            self.completion = nil
+            session.finishTasksAndInvalidate()
+            if tooLarge {
+                if let movedURL {
+                    try? FileManager.default.removeItem(at: movedURL)
+                }
+                completion?(.failure(.failed(
+                    "下载超过大小上限（100MB），已取消。")))
+            } else if let error {
+                completion?(.failure(.failed(
+                    "下载失败: \(error.localizedDescription)")))
+            } else if let movedURL {
+                completion?(.success(movedURL))
+            } else {
+                completion?(.failure(.failed(
+                    "下载失败: 保存文件失败")))
+            }
+        }
+    }
+
     private static func fetch(
         url: URL, deadline: Date,
         done: @escaping (Result<[String: Any], CommandError>) -> Void
     ) {
+        // Sanitize the file name: lastPathComponent is percent-
+        // decoded, so a crafted URL could yield ".." or embedded
+        // "/" and escape browser/ (the old code then removeItem'd
+        // the destination before moving — a traversal there could
+        // delete outside the download directory).
+        var name = url.lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        if name.isEmpty || name == "/" || name == "." || name == ".." {
+            name = "download_\(Int(Date().timeIntervalSince1970))"
+        }
+        if name.count > 180 { name = String(name.suffix(180)) }
+        let dest = browserDir().appendingPathComponent(name)
+
         var request = URLRequest(url: url)
         request.timeoutInterval = max(5, deadline.timeIntervalSinceNow - 2)
-        let task = URLSession.shared.downloadTask(with: request) {
-            tempURL, response, error in
+        let delegate = FetchDelegate()
+        delegate.dest = dest
+        let session = URLSession(
+            configuration: .default, delegate: delegate,
+            delegateQueue: nil)
+        delegate.completion = { result in
             DispatchQueue.main.async {
-                if let error {
-                    done(.failure(.failed(
-                        "下载失败: \(error.localizedDescription)")))
-                    return
+                switch result {
+                case .failure(let error):
+                    done(.failure(error))
+                case .success(let fileURL):
+                    let bytes = (try? FileManager.default
+                        .attributesOfItem(atPath: fileURL.path)[.size]
+                        as? NSNumber)?.intValue ?? 0
+                    let savedName = fileURL.lastPathComponent
+                    var data: [String: Any] = [
+                        "fetched_file": savedName,
+                        "fetched_path": "/var/nexus/browser/\(savedName)",
+                        "nexus_url": "nexus://browser/\(savedName)",
+                        "bytes": bytes,
+                        "page_url": url.absoluteString,
+                    ]
+                    if let status = delegate.statusCode {
+                        data["status_code"] = status
+                        data["content_type"] =
+                            delegate.contentType ?? NSNull()
+                    }
+                    let note = (delegate.statusCode ?? 200) >= 400
+                        ? "已下载 \(savedName)（HTTP "
+                            + "\(delegate.statusCode ?? 0)，内容可能是错误页）"
+                        : "已下载 \(savedName)"
+                    done(.success(withText(data, note)))
                 }
-                guard let tempURL else {
-                    done(.failure(.failed("下载失败: 无数据")))
-                    return
-                }
-                var name = url.lastPathComponent
-                if name.isEmpty || name == "/" {
-                    name = "download_\(Int(Date().timeIntervalSince1970))"
-                }
-                let dest = browserDir().appendingPathComponent(name)
-                try? FileManager.default.removeItem(at: dest)
-                do {
-                    try FileManager.default.moveItem(at: tempURL, to: dest)
-                } catch {
-                    done(.failure(.failed(
-                        "保存下载失败: \(error.localizedDescription)")))
-                    return
-                }
-                let bytes = (try? FileManager.default
-                    .attributesOfItem(atPath: dest.path)[.size]
-                    as? NSNumber)?.intValue ?? 0
-                var data: [String: Any] = [
-                    "fetched_file": name,
-                    "fetched_path": "/var/nexus/browser/\(name)",
-                    "nexus_url": "nexus://browser/\(name)",
-                    "bytes": bytes,
-                    "page_url": url.absoluteString,
-                ]
-                if let http = response as? HTTPURLResponse {
-                    data["status_code"] = http.statusCode
-                    data["content_type"] =
-                        http.value(forHTTPHeaderField: "Content-Type")
-                        ?? NSNull()
-                }
-                done(.success(withText(data, "已下载 \(name)")))
             }
         }
-        task.resume()
+        session.downloadTask(with: request).resume()
     }
 
     private static func getCookies(
@@ -1056,6 +1272,17 @@ extension ISHBrowserCommand {
             .split(whereSeparator: { ", \t".contains($0) })
             .map(String.init)
         let fuzzy = flag(params, "fuzzy")
+        var finished = false
+        let finish: (Result<[String: Any], CommandError>) -> Void = {
+            if finished { return }
+            finished = true
+            done($0)
+        }
+        DispatchQueue.main.asyncAfter(
+            deadline: .now()
+                + max(1, deadline.timeIntervalSinceNow - 1)) {
+            finish(.failure(.timeout("读取 cookie 超时。")))
+        }
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies {
             cookies in
             DispatchQueue.main.async {
@@ -1081,9 +1308,12 @@ extension ISHBrowserCommand {
                         } ?? NSNull(),
                     ]
                 }
-                done(.success(withText(
-                    ["cookies": list, "count": list.count],
-                    "共 \(list.count) 个 cookie")))
+                finish(.success(withText(
+                    ["cookies": list, "count": matched.count,
+                     "returned": list.count],
+                    "共 \(matched.count) 个 cookie"
+                        + (matched.count > list.count
+                           ? "（返回前 \(list.count) 个）" : ""))))
             }
         }
     }
@@ -1094,9 +1324,20 @@ extension ISHBrowserCommand {
     ) {
         var raw: String?
         if let file = str(params, "cookies_file") {
-            // Guest path: engine translates bind-mount paths in argv;
-            // fall back to workspace translation for /var/nexus forms.
-            let host = ISHOffload.hostPath(forGuestPath: file) ?? file
+            // Only contained workspace/external paths: the old
+            // `?? file` fallback read arbitrary host paths the
+            // guest should not reach. Engine-translated bind-mount
+            // paths are accepted by hostPath's containment check.
+            guard let host = ISHOffload.hostPath(forGuestPath: file),
+                  let size = (try? FileManager.default
+                      .attributesOfItem(atPath: host)[.size]
+                      as? NSNumber)?.intValue,
+                  size <= 1_048_576 else {
+                done(.failure(.invalidArgs(
+                    "--cookies-file 读不到或过大: \(file)"
+                    + "（放 /var/nexus 下，上限 1MB）")))
+                return
+            }
             raw = try? String(contentsOfFile: host, encoding: .utf8)
             if raw == nil {
                 done(.failure(.invalidArgs(
@@ -1105,6 +1346,10 @@ extension ISHBrowserCommand {
             }
         } else {
             raw = str(params, "cookies")
+        }
+        if let raw, raw.count > 1_048_576 {
+            done(.failure(.invalidArgs("--cookies 内容过大（上限 1MB）。")))
+            return
         }
         guard let raw else {
             done(.failure(.invalidArgs(
@@ -1120,20 +1365,42 @@ extension ISHBrowserCommand {
         }
         let store = WKWebsiteDataStore.default().httpCookieStore
         let defaultDomain = tab.webView.url?.host ?? ""
-        var remaining = entries.count
+        let cappedEntries = Array(entries.prefix(500))
+        var remaining = cappedEntries.count
         var setCount = 0
+        var failedCount = 0
+        var finished = false
+        let finish: () -> Void = {
+            if finished { return }
+            finished = true
+            done(.success(withText(
+                ["set": setCount, "failed": failedCount],
+                "已设置 \(setCount) 个 cookie"
+                    + (failedCount > 0
+                       ? "，\(failedCount) 个失败" : ""))))
+        }
+        // setCookie completions have no intrinsic deadline; without
+        // this a wedged cookie store hangs the action (and the
+        // serialization slot) past every budget.
+        DispatchQueue.main.asyncAfter(
+            deadline: .now()
+                + max(1, deadline.timeIntervalSinceNow - 1)) {
+            if !finished {
+                finished = true
+                done(.failure(.timeout(
+                    "设置 cookie 超时（已设置 \(setCount) 个）。")))
+            }
+        }
         if remaining == 0 {
-            done(.success(withText(["set": 0], "没有 cookie 可设置")))
+            finish()
             return
         }
-        for entry in entries {
+        for entry in cappedEntries {
             guard let name = entry["name"] as? String,
                   let value = entry["value"] as? String else {
                 remaining -= 1
-                if remaining == 0 {
-                    done(.success(withText(
-                        ["set": setCount], "已设置 \(setCount) 个 cookie")))
-                }
+                failedCount += 1
+                if remaining == 0 { finish() }
                 continue
             }
             var props: [HTTPCookiePropertyKey: Any] = [
@@ -1146,26 +1413,21 @@ extension ISHBrowserCommand {
                 props[.secure] = "TRUE"
             }
             if let expires = (entry["expires"] as? NSNumber)?.doubleValue
-                ?? (entry["expirationDate"] as? NSNumber)?.doubleValue {
+                ?? (entry["expirationDate"] as? NSNumber)?.doubleValue,
+               expires.isFinite, expires > 0, expires < 4_102_444_800 {
                 props[.expires] = Date(timeIntervalSince1970: expires)
             }
             guard let cookie = HTTPCookie(properties: props) else {
                 remaining -= 1
-                if remaining == 0 {
-                    done(.success(withText(
-                        ["set": setCount], "已设置 \(setCount) 个 cookie")))
-                }
+                failedCount += 1
+                if remaining == 0 { finish() }
                 continue
             }
             store.setCookie(cookie) {
                 DispatchQueue.main.async {
                     setCount += 1
                     remaining -= 1
-                    if remaining == 0 {
-                        done(.success(withText(
-                            ["set": setCount],
-                            "已设置 \(setCount) 个 cookie")))
-                    }
+                    if remaining == 0 { finish() }
                 }
             }
         }

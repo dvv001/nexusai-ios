@@ -109,10 +109,10 @@ targets:
           - zh-Hans
           - en
         UILaunchScreen: {}
-        NSCalendarsUsageDescription: "NexusAI 需要访问日历，以便编队读取和安排你的日程。"
-        NSRemindersUsageDescription: "NexusAI 需要访问提醒事项，以便编队查看和创建提醒。"
-        NSCalendarsFullAccessUsageDescription: "NexusAI 需要访问日历，以便编队读取和安排你的日程。"
-        NSRemindersFullAccessUsageDescription: "NexusAI 需要访问提醒事项，以便编队查看和创建提醒。"
+        NSCalendarsUsageDescription: "NexusAI 需要访问日历，以便智能体读取和安排你的日程。"
+        NSRemindersUsageDescription: "NexusAI 需要访问提醒事项，以便智能体查看和创建提醒。"
+        NSCalendarsFullAccessUsageDescription: "NexusAI 需要访问日历，以便智能体读取和安排你的日程。"
+        NSRemindersFullAccessUsageDescription: "NexusAI 需要访问提醒事项，以便智能体查看和创建提醒。"
         # Build 26: write-only calendar access (iOS 17+ EventKit
         # split) so adding an event does not demand full access, and
         # local-network access for LAN services the agent connects to
@@ -175,7 +175,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "26"
+        CURRENT_PROJECT_VERSION: "27"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -251,6 +251,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "26"
+        CURRENT_PROJECT_VERSION: "27"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"

@@ -31,6 +31,11 @@ final class ShareViewController: UIViewController {
     /// Hard cap for a single attachment; the extension memory limit is
     /// roughly 120 MB and writePayload copies the data once more.
     private static let maxAttachmentBytes = 50 * 1024 * 1024
+    /// Text/URL ceilings matching the app's message cap; a shared
+    /// book-length text must not become a multi-MB payload JSON /
+    /// pasteboard item. Text truncates with a visible marker.
+    private static let maxTextChars = 200_000
+    private static let maxURLChars = 8_192
 
     private enum TypeID {
         static let url = "public.url"
@@ -40,7 +45,7 @@ final class ShareViewController: UIViewController {
         static let data = "public.data"
     }
 
-    private struct Extracted {
+    private struct Extracted: Sendable {
         var kind: String
         var text: String?
         var url: String?
@@ -48,7 +53,7 @@ final class ShareViewController: UIViewController {
         var attachmentFileName: String?
     }
 
-    private enum ShareError: Error {
+    private enum ShareError: Error, Sendable {
         case message(String)
     }
 
@@ -278,10 +283,19 @@ final class ShareViewController: UIViewController {
                     in: .whitespacesAndNewlines).isEmpty }
         }
 
-        let cleanText = text?.trimmingCharacters(
+        var cleanText = text?.trimmingCharacters(
             in: .whitespacesAndNewlines)
-        let cleanURL = urlString?.trimmingCharacters(
+        if let value = cleanText, value.count > Self.maxTextChars {
+            cleanText = String(value.prefix(Self.maxTextChars))
+                + "\n…（分享内容过长，已截断）"
+        }
+        var cleanURL = urlString?.trimmingCharacters(
             in: .whitespacesAndNewlines)
+        if let value = cleanURL, value.count > Self.maxURLChars {
+            // A truncated URL is a broken URL; drop it and keep
+            // any accompanying text/attachment instead.
+            cleanURL = nil
+        }
         var finalText = (cleanText?.isEmpty == false) ? cleanText : nil
         let finalURL = (cleanURL?.isEmpty == false) ? cleanURL : nil
         if finalText != nil, finalText == finalURL {
@@ -486,7 +500,7 @@ final class ShareViewController: UIViewController {
 
     /// Read a (possibly security-scoped) file URL, refusing anything over
     /// the cap before it is loaded into memory.
-    private func readFile(at url: URL) throws -> Data {
+    private nonisolated func readFile(at url: URL) throws -> Data {
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
             if scoped { url.stopAccessingSecurityScopedResource() }
@@ -500,7 +514,7 @@ final class ShareViewController: UIViewController {
         return data
     }
 
-    private func checkSize(_ byteCount: Int) throws {
+    private nonisolated func checkSize(_ byteCount: Int) throws {
         guard byteCount <= Self.maxAttachmentBytes else {
             let mb = Double(byteCount) / (1024 * 1024)
             throw ShareError.message(String(
@@ -510,11 +524,19 @@ final class ShareViewController: UIViewController {
 
     /// Prefer the host app's suggested name; guarantee an extension so the
     /// main app can tell what the attachment is.
-    private func fileName(provider: NSItemProvider, fallback: String,
+    private nonisolated func fileName(provider: NSItemProvider, fallback: String,
                           ensuringExtension ext: String? = nil) -> String {
         var name = provider.suggestedName?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if name.isEmpty { name = fallback }
+        if name.count > 200 {
+            // Keep the extension; the stem is what gets clipped.
+            let ext = (name as NSString).pathExtension
+            let stem = (name as NSString).deletingPathExtension
+            name = ext.isEmpty || ext.count > 16
+                ? String(name.prefix(200))
+                : String(stem.prefix(199 - ext.count)) + ".\(ext)"
+        }
         if let ext {
             let current = (name as NSString).pathExtension.lowercased()
             let equivalent = (current == "jpg" && ext == "jpeg")
