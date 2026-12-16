@@ -52,6 +52,7 @@ struct ChatView: View {
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showCamera = false
     @State private var showAttachPanel = false
+    @State private var showVoiceLive = false
     @State private var alertMessage: String? = nil
     @State private var quoting: ChatMessage? = nil
     /// Inline passage-selection mode (build 27): the message
@@ -101,6 +102,7 @@ struct ChatView: View {
             .background { photosPickerAnchor }
             .background { cameraAnchor }
             .background { deleteAlertAnchor }
+            .background { voiceLiveAnchor }
             .overlay { messageActionOverlay }
             .overlay(alignment: .top) { selectionToolbar }
             .onChange(of: photoItems) { items in
@@ -935,6 +937,15 @@ struct ChatView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// Voice-live sheet on its own anchor (same rule as the
+    /// other presentations: one modifier per anchor view).
+    private var voiceLiveAnchor: some View {
+        Color.clear
+            .sheet(isPresented: $showVoiceLive) {
+                VoiceLiveView()
+            }
+    }
+
     private var providerBanner: some View {
         Button {
             pushRoute(.settings)
@@ -990,6 +1001,7 @@ struct ChatView: View {
             HStack(alignment: .bottom, spacing: 10) {
                 attachMenu
                 inputField
+                voiceLiveButton
                 sendOrStopButton
             }
         }
@@ -1024,6 +1036,20 @@ struct ChatView: View {
             .background(Color(.secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 20,
                                         style: .continuous))
+    }
+
+    /// 真·边听边干 (Gemini Live): tap to open the always-on
+    /// voice sheet; no press-and-hold.
+    private var voiceLiveButton: some View {
+        Button {
+            inputFocused = false
+            showVoiceLive = true
+        } label: {
+            Image(systemName: "waveform.circle.fill")
+                .font(.system(size: 32))
+                .foregroundColor(.accentColor)
+        }
+        .accessibilityLabel("语音模式，边听边干")
     }
 
     @ViewBuilder
