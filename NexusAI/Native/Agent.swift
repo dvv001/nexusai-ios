@@ -41,6 +41,14 @@
 //     step and each step end; per-tool-result saves debounced.
 //   * Incomplete streams (streamComplete=false) keep their
 //     partial text labelled and never execute tool calls.
+//   * 边说边干 (trial, after walidboulanouar/freefall): a tool
+//     call whose arguments finish streaming mid-reply starts
+//     executing immediately (shell_execute / file_read /
+//     memory_get only — write-side tools and ask_user still wait
+//     for the complete response), overlapping the rest of the
+//     stream. The step loop then reuses that execution instead
+//     of running the call twice; repeat-guard verdicts are taken
+//     at early-start time so counts never double.
 //   * run() returns Bool when busy; enqueue() queues prompts.
 //     runningSessionId isolates streaming/stop per session.
 //
@@ -91,6 +99,49 @@ final class AgentEngine: ObservableObject {
     }
     private var promptQueue: [QueuedPrompt] = []
     static let maxQueuedPrompts = 20
+
+    /// 边说边干 executions started mid-stream for the current
+    /// step, keyed by name + normalised arguments (ids are not
+    /// stable early: some gateways send them late or not at all,
+    /// and sanitisation may suffix duplicates). Identical calls
+    /// queue FIFO so each final call pops at most one early run.
+    /// MainActor-only access (engine + callbacks are @MainActor).
+    private final class EarlyToolBox {
+        struct Entry {
+            var task: Task<ToolOutcome, Never>
+            var started: Date
+            var verdict: RepeatGuard.Verdict
+        }
+        private var queues: [String: [Entry]] = [:]
+        private(set) var startedCount = 0
+
+        static func key(name: String, argumentsJSON: String) -> String {
+            name + "\u{1}"
+                + AgentTransport.normalizedArgumentsJSON(argumentsJSON)
+        }
+        func enqueue(_ entry: Entry, name: String, argumentsJSON: String) {
+            queues[Self.key(name: name, argumentsJSON: argumentsJSON),
+                   default: []].append(entry)
+            startedCount += 1
+        }
+        func pop(name: String, argumentsJSON: String) -> Entry? {
+            let key = Self.key(name: name, argumentsJSON: argumentsJSON)
+            guard var queue = queues[key], !queue.isEmpty else { return nil }
+            let entry = queue.removeFirst()
+            queues[key] = queue.isEmpty ? nil : queue
+            return entry
+        }
+        func cancelAll() {
+            for queue in queues.values {
+                for entry in queue { entry.task.cancel() }
+            }
+            queues = [:]
+        }
+    }
+    /// The running step's early box, so stop() can cancel
+    /// mid-stream executions (they are unstructured tasks and
+    /// would otherwise outlive the turn's cancellation).
+    private var activeEarlyBox: EarlyToolBox? = nil
 
     // Streaming publish throttle: deltas accumulate in the buffer;
     // the @Published string updates at most every 80ms so a long
@@ -184,6 +235,7 @@ final class AgentEngine: ObservableObject {
             queuedPromptCount = 0
         }
         stopRequested = true
+        activeEarlyBox?.cancelAll()
         runTask?.cancel()
     }
 
@@ -399,6 +451,12 @@ final class AgentEngine: ObservableObject {
             let noTools = forceFinishReason != nil || step >= Self.maxSteps - 2
 
             // ---- one model request, with context-halving retries
+            // 边说边干 box lives per step, outside the halving
+            // loop: if a retry re-emits the same call, the final
+            // loop pops the already-started run instead of
+            // executing the side effect twice.
+            let earlyBox = EarlyToolBox()
+            activeEarlyBox = earlyBox
             var result: TransportResult? = nil
             var halvings = 0
             // Failed attempts (transport retries, context halvings)
@@ -425,6 +483,13 @@ final class AgentEngine: ObservableObject {
                         },
                         onText: { [weak self] delta in
                             self?.appendStreamingDelta(delta)
+                        },
+                        onToolCallReady: { [weak self] call in
+                            // Wrap-up steps must not execute tools,
+                            // early or otherwise.
+                            guard !noTools else { return }
+                            self?.startEarlyTool(call, box: earlyBox,
+                                                 guardState: guardState)
                         })
                     result = response
                 } catch is CancellationError {
@@ -524,6 +589,15 @@ final class AgentEngine: ObservableObject {
                 } else if !text.contains("流式输出中断") {
                     text += "\n\n[流式输出中断，回复未完成，工具未执行。需要继续就发「继续」。]"
                 }
+                if earlyBox.startedCount > 0 {
+                    // Honesty over the old invariant: 边说边干 may
+                    // already have run (or be running) a tool from
+                    // this cut stream. Cancel what is unfinished;
+                    // a finished side effect cannot be undone and
+                    // its result is not fed back this turn.
+                    earlyBox.cancelAll()
+                    text += "\n\n[注：边说边干已提前启动 \(earlyBox.startedCount) 个工具，未完成的已请求取消；已完成的副作用无法撤销，结果未喂回模型。]"
+                }
                 finishWithAssistant(&session, text: text)
                 return
             }
@@ -539,16 +613,27 @@ final class AgentEngine: ObservableObject {
             let reason = response.finishReason.lowercased()
             let truncated = reason == "length" || reason == "max_tokens"
             if reason == "content_filter" || reason == "refusal" {
-                let text = response.text.isEmpty
+                var text = response.text.isEmpty
                     ? "模型拒绝了这次请求（finishReason: \(response.finishReason)），没有生成内容。"
                     : response.text + "\n\n[输出被内容策略中断]"
+                if earlyBox.startedCount > 0 {
+                    earlyBox.cancelAll()
+                    text += "\n\n[注：边说边干已提前启动 \(earlyBox.startedCount) 个工具，未完成的已请求取消；已完成的副作用无法撤销，结果未喂回模型。]"
+                }
                 finishWithAssistant(&session, text: text)
                 return
             }
             if truncated && !response.toolCalls.isEmpty {
-                // Truncated tool arguments must never execute.
-                let text = (response.text.isEmpty ? "" : response.text + "\n\n")
+                // Truncated tool arguments must never execute —
+                // except a 边说边干 call whose arguments had
+                // already closed before the cut; that one may
+                // have run, so say so instead of claiming none did.
+                var text = (response.text.isEmpty ? "" : response.text + "\n\n")
                     + "[输出达到长度上限，工具调用参数被截断，未执行。需要继续就发「继续」。]"
+                if earlyBox.startedCount > 0 {
+                    earlyBox.cancelAll()
+                    text += "\n\n[注：边说边干已提前启动 \(earlyBox.startedCount) 个参数完整的工具，未完成的已请求取消；已完成的副作用无法撤销，结果未喂回模型。]"
+                }
                 finishWithAssistant(&session, text: text)
                 return
             }
@@ -614,11 +699,29 @@ final class AgentEngine: ObservableObject {
                 // execution, including this response's calls. Stub
                 // them all and force the no-tools wrap-up next step.
                 for call in response.toolCalls {
-                    appendToolResult(&session, turnWire: &turnWire,
-                                     assistantMessageId: assistantMessageId,
-                                     call: call,
-                                     text: "（本轮 token 已达硬预算上限 \(Self.turnTokenHardBudget)，未执行）",
-                                     status: "blocked", durationMs: 0)
+                    if let early = earlyBox.pop(
+                        name: call.name, argumentsJSON: call.argumentsJSON),
+                       !early.verdict.blocked {
+                        // 边说边干 already ran it before the budget
+                        // verdict was knowable; feed the real
+                        // result back rather than a false 未执行 stub.
+                        let outcome = await early.task.value
+                        appendToolResult(
+                            &session, turnWire: &turnWire,
+                            assistantMessageId: assistantMessageId,
+                            call: call,
+                            text: AgentTools.capResult(outcome.text)
+                                + "\n[边说边干提前执行，本轮 token 已达硬预算上限]",
+                            status: outcome.isError ? "error" : "done",
+                            durationMs: Int(Date().timeIntervalSince(early.started) * 1000),
+                            imagePaths: outcome.imagePaths)
+                    } else {
+                        appendToolResult(&session, turnWire: &turnWire,
+                                         assistantMessageId: assistantMessageId,
+                                         call: call,
+                                         text: "（本轮 token 已达硬预算上限 \(Self.turnTokenHardBudget)，未执行）",
+                                         status: "blocked", durationMs: 0)
+                    }
                 }
                 turnWire.append(WireMessage(
                     role: "user", text: Self.forceFinishReminder("budget")))
@@ -645,8 +748,13 @@ final class AgentEngine: ObservableObject {
                     break
                 }
                 let title = callTitles[index]
-                let verdict = guardState.check(name: call.name,
-                                               argumentsJSON: call.argumentsJSON)
+                // 边说边干: if this call already started mid-stream,
+                // its guard verdict was taken then — checking again
+                // would double-count it toward the repeat limits.
+                let early = earlyBox.pop(name: call.name,
+                                         argumentsJSON: call.argumentsJSON)
+                let verdict = early?.verdict ?? guardState.check(
+                    name: call.name, argumentsJSON: call.argumentsJSON)
                 if verdict.blocked {
                     blockTotal += 1
                     appendToolResult(&session, turnWire: &turnWire,
@@ -670,9 +778,16 @@ final class AgentEngine: ObservableObject {
                 }
 
                 currentToolTitle = title
-                let started = Date()
-                let outcome = await Self.executeWithWatchdog(
-                    name: call.name, argumentsJSON: call.argumentsJSON)
+                let started = early?.started ?? Date()
+                let outcome: ToolOutcome
+                if let early {
+                    // Already running (or done) since mid-stream:
+                    // await that run, never execute twice.
+                    outcome = await early.task.value
+                } else {
+                    outcome = await Self.executeWithWatchdog(
+                        name: call.name, argumentsJSON: call.argumentsJSON)
+                }
                 let durationMs = Int(Date().timeIntervalSince(started) * 1000)
                 currentToolTitle = nil
 
@@ -706,11 +821,30 @@ final class AgentEngine: ObservableObject {
                 // repeat-block force-finish limit: emitting too
                 // many calls in one step is a formatting excess,
                 // not a stuck loop (the step cap still bounds it).
-                appendToolResult(&session, turnWire: &turnWire,
-                                 assistantMessageId: assistantMessageId,
-                                 call: call,
-                                 text: "已拦截：单步工具调用超过 \(Self.maxToolCallsPerStep) 个，本次未执行。请分步调用。",
-                                 status: "blocked", durationMs: 0)
+                // Exception: a call 边说边干 already started (early
+                // completion order can differ from final order)
+                // feeds its real result back instead of a false
+                // 未执行 stub.
+                if let early = earlyBox.pop(
+                    name: call.name, argumentsJSON: call.argumentsJSON),
+                   !early.verdict.blocked {
+                    let outcome = await early.task.value
+                    appendToolResult(
+                        &session, turnWire: &turnWire,
+                        assistantMessageId: assistantMessageId,
+                        call: call,
+                        text: AgentTools.capResult(outcome.text)
+                            + "\n[边说边干提前执行，超出单步上限]",
+                        status: outcome.isError ? "error" : "done",
+                        durationMs: Int(Date().timeIntervalSince(early.started) * 1000),
+                        imagePaths: outcome.imagePaths)
+                } else {
+                    appendToolResult(&session, turnWire: &turnWire,
+                                     assistantMessageId: assistantMessageId,
+                                     call: call,
+                                     text: "已拦截：单步工具调用超过 \(Self.maxToolCallsPerStep) 个，本次未执行。请分步调用。",
+                                     status: "blocked", durationMs: 0)
+                }
             }
             // Step end: force the debounced per-result saves to disk.
             persist(&session, force: true)
@@ -734,6 +868,50 @@ final class AgentEngine: ObservableObject {
 
         finishWithAssistant(&session,
                             text: "（已达单轮步数上限 \(Self.maxSteps)，先停在这里。需要继续就发「继续」。）")
+    }
+
+    /// 边说边干 entry point: Transport hands over a tool call the
+    /// moment its arguments finish streaming. Trial scope is
+    /// deliberately narrow — shell_execute (the long pole worth
+    /// overlapping) plus the two read-only tools. Write-side
+    /// tools (file_write / memory_write / schedule_task /
+    /// browser_use) and ask_user keep waiting for the complete
+    /// response, so finishReason / budget / truncation verdicts
+    /// still gate their side effects. The repeat guard is checked
+    /// here, once; a blocked call is queued as an already-decided
+    /// entry so the step loop reports it without re-checking.
+    private func startEarlyTool(_ call: WireToolCall,
+                                box: EarlyToolBox,
+                                guardState: RepeatGuard) {
+        guard !stopRequested,
+              box.startedCount < Self.maxToolCallsPerStep else { return }
+        let name = call.name.trimmingCharacters(in: .whitespaces)
+        guard ["shell_execute", "file_read", "memory_get"].contains(name)
+        else { return }
+        let verdict = guardState.check(name: name,
+                                       argumentsJSON: call.argumentsJSON)
+        let title = AgentTools.title(of: call)
+        if verdict.blocked {
+            box.enqueue(EarlyToolBox.Entry(
+                task: Task { ToolOutcome(text: verdict.blockMessage,
+                                         isError: true) },
+                started: Date(), verdict: verdict),
+                name: name, argumentsJSON: call.argumentsJSON)
+            return
+        }
+        currentToolTitle = title
+        let argumentsJSON = call.argumentsJSON
+        let task = Task { @MainActor [weak self] in
+            let outcome = await Self.executeWithWatchdog(
+                name: name, argumentsJSON: argumentsJSON)
+            if self?.currentToolTitle == title {
+                self?.currentToolTitle = nil
+            }
+            return outcome
+        }
+        box.enqueue(EarlyToolBox.Entry(task: task, started: Date(),
+                                       verdict: verdict),
+                    name: name, argumentsJSON: argumentsJSON)
     }
 
     /// Run one tool with an upper bound on the wait. A hung tool

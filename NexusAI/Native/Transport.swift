@@ -218,7 +218,8 @@ enum AgentTransport {
                         tools: [ToolDef],
                         estimatedPromptTokens: Int = 0,
                         onFailedAttempt: (@MainActor (Int, Int, Bool) -> Void)? = nil,
-                        onText: @escaping @MainActor (String) -> Void) async throws -> TransportResult {
+                        onText: @escaping @MainActor (String) -> Void,
+                        onToolCallReady: (@MainActor (WireToolCall) -> Void)? = nil) async throws -> TransportResult {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw TransportError.missingKey }
         // A full endpoint URL wins over the kind field both ways:
@@ -242,13 +243,27 @@ enum AgentTransport {
             if !delta.isEmpty { emitted.mark() }
             onText(delta)
         }
+        // 边说边干: a tool call handed out early may already be
+        // executing (side effects included), so a transport retry
+        // after that could execute it twice. Marking `emitted`
+        // forbids the retry exactly like visible text does.
+        let trackingOnToolCallReady: (@MainActor (WireToolCall) -> Void)?
+        if let onToolCallReady {
+            trackingOnToolCallReady = { call in
+                emitted.mark()
+                onToolCallReady(call)
+            }
+        } else {
+            trackingOnToolCallReady = nil
+        }
         var attempt = 0
         while true {
             do {
                 return try await perform(provider: provider, key: key,
                                          endpoint: endpoint, anthropic: anthropic,
                                          system: system, messages: messages,
-                                         tools: tools, onText: trackingOnText)
+                                         tools: tools, onText: trackingOnText,
+                                         onToolCallReady: trackingOnToolCallReady)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as TransportError {
@@ -453,7 +468,8 @@ enum AgentTransport {
                                 system: String,
                                 messages: [WireMessage],
                                 tools: [ToolDef],
-                                onText: @escaping @MainActor (String) -> Void) async throws -> TransportResult {
+                                onText: @escaping @MainActor (String) -> Void,
+                                onToolCallReady: (@MainActor (WireToolCall) -> Void)? = nil) async throws -> TransportResult {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -481,7 +497,8 @@ enum AgentTransport {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         if useStream {
-            return try await performStreaming(request: request, anthropic: anthropic, onText: onText)
+            return try await performStreaming(request: request, anthropic: anthropic, onText: onText,
+                                              onToolCallReady: onToolCallReady)
         }
         let data: Data
         let response: URLResponse
@@ -965,7 +982,8 @@ enum AgentTransport {
 
     private static func performStreaming(request: URLRequest,
                                          anthropic: Bool,
-                                         onText: @escaping @MainActor (String) -> Void) async throws -> TransportResult {
+                                         onText: @escaping @MainActor (String) -> Void,
+                                         onToolCallReady: (@MainActor (WireToolCall) -> Void)? = nil) async throws -> TransportResult {
         let activity = ActivityBox()
         let partial = PartialBox()
         // Race the stream against the idle watchdog. Whichever
@@ -975,7 +993,8 @@ enum AgentTransport {
             group.addTask {
                 try await streamBody(request: request, anthropic: anthropic,
                                      activity: activity, partial: partial,
-                                     onText: onText)
+                                     onText: onText,
+                                     onToolCallReady: onToolCallReady)
             }
             group.addTask {
                 while true {
@@ -1024,7 +1043,8 @@ enum AgentTransport {
                                    anthropic: Bool,
                                    activity: ActivityBox,
                                    partial: PartialBox,
-                                   onText: @escaping @MainActor (String) -> Void) async throws -> TransportResult {
+                                   onText: @escaping @MainActor (String) -> Void,
+                                   onToolCallReady: (@MainActor (WireToolCall) -> Void)? = nil) async throws -> TransportResult {
         let delegate = StreamDelegate()
         let streamSession = URLSession(
             configuration: session.configuration,
@@ -1046,6 +1066,14 @@ enum AgentTransport {
             guard let line = String(data: lineData, encoding: .utf8) else { return }
             if let delta = parser.consume(line: line), !delta.isEmpty {
                 await onText(delta)
+            }
+            // 边说边干: hand each just-completed tool call to the
+            // engine NOW, while the rest of the reply is still
+            // streaming, instead of after parser.finish().
+            if let onToolCallReady {
+                for call in parser.drainReadyCalls() {
+                    await onToolCallReady(call)
+                }
             }
         }
 
@@ -1163,6 +1191,10 @@ enum AgentTransport {
         private var pendingThoughtSignature: String? = nil
         // Anthropic: content blocks keyed by block index.
         private var anthropicCalls: [Int: WireToolCall] = [:]
+        // 边说边干: indexes already handed out early (once each),
+        // plus the queue streamBody drains after every line.
+        private var readyEmittedIndexes: Set<Int> = []
+        private var pendingReadyCalls: [WireToolCall] = []
 
         init(anthropic: Bool) {
             self.anthropic = anthropic
@@ -1177,6 +1209,48 @@ enum AgentTransport {
         func consume(line rawLine: String) -> String? {
             lock.lock(); defer { lock.unlock() }
             return consumeLocked(line: rawLine)
+        }
+
+        /// Tool calls that became complete since the last drain.
+        func drainReadyCalls() -> [WireToolCall] {
+            lock.lock(); defer { lock.unlock() }
+            let ready = pendingReadyCalls
+            pendingReadyCalls = []
+            return ready
+        }
+
+        /// Queue one call for early execution (once per index).
+        /// Arguments are normalised here so the engine's early
+        /// execution key matches the final sanitised call.
+        private func queueReadyCall(index: Int, call: WireToolCall) {
+            guard !readyEmittedIndexes.contains(index) else { return }
+            let name = call.name.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else { return }
+            readyEmittedIndexes.insert(index)
+            var ready = call
+            ready.name = name
+            ready.argumentsJSON =
+                AgentTransport.normalizedArgumentsJSON(call.argumentsJSON)
+            pendingReadyCalls.append(ready)
+        }
+
+        /// OpenAI has no per-call done event (only the choice-level
+        /// finish_reason), so completeness is structural: the
+        /// accumulated arguments form a closed, non-empty JSON
+        /// object. A closed object cannot gain more keys from
+        /// later fragments without becoming invalid JSON, and the
+        /// non-empty requirement keeps a placeholder "{}" some
+        /// gateways send first from firing early. Empty-argument
+        /// calls simply take the old end-of-stream path.
+        private func isEarlyReadyOpenAI(_ call: WireToolCall) -> Bool {
+            let args = call.argumentsJSON
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard args.hasSuffix("}"),
+                  let data = args.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  let dict = obj as? [String: Any],
+                  !dict.isEmpty else { return false }
+            return !call.name.trimmingCharacters(in: .whitespaces).isEmpty
         }
 
         func consumeLocked(line rawLine: String) -> String? {
@@ -1319,6 +1393,10 @@ enum AgentTransport {
                     }
                     openAICalls[index] = current
                 }
+                for (index, call) in openAICalls.sorted(by: { $0.key < $1.key })
+                where isEarlyReadyOpenAI(call) {
+                    queueReadyCall(index: index, call: call)
+                }
             }
             return changed
         }
@@ -1438,6 +1516,16 @@ enum AgentTransport {
                 default:
                     break
                 }
+            case "content_block_stop":
+                // Anthropic's per-block done event: a tool_use
+                // block's input_json_delta fragments are complete
+                // here (official streaming docs: accumulate, parse
+                // after content_block_stop) — the exact 边说边干
+                // trigger, no structural guessing needed.
+                let index = (dict["index"] as? Int) ?? -1
+                if let call = anthropicCalls[index] {
+                    queueReadyCall(index: index, call: call)
+                }
             case "message_delta":
                 if let delta = dict["delta"] as? [String: Any],
                    let reason = delta["stop_reason"] as? String, !reason.isEmpty {
@@ -1459,7 +1547,7 @@ enum AgentTransport {
                     streamError = message
                 }
             default:
-                break // ping, content_block_stop, ...
+                break // ping, ...
             }
             return nil
         }
