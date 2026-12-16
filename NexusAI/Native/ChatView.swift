@@ -53,6 +53,7 @@ struct ChatView: View {
     @State private var showCamera = false
     @State private var showAttachPanel = false
     @State private var showVoiceLive = false
+    @StateObject private var voiceSession = VoiceLiveSession()
     @State private var alertMessage: String? = nil
     @State private var quoting: ChatMessage? = nil
     /// Inline passage-selection mode (build 27): the message
@@ -90,6 +91,7 @@ struct ChatView: View {
     var body: some View {
         mainContent
             .animation(.easeOut(duration: 0.18), value: showAttachPanel)
+            .animation(.easeOut(duration: 0.18), value: showVoiceLive)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { titleToolbar }
@@ -102,7 +104,6 @@ struct ChatView: View {
             .background { photosPickerAnchor }
             .background { cameraAnchor }
             .background { deleteAlertAnchor }
-            .background { voiceLiveAnchor }
             .overlay { messageActionOverlay }
             .overlay(alignment: .top) { selectionToolbar }
             .onChange(of: photoItems) { items in
@@ -233,6 +234,16 @@ struct ChatView: View {
             ZStack(alignment: .bottomLeading) {
                 VStack(spacing: 0) {
                     messageList
+                    if showVoiceLive {
+                        // Compact voice bar above the input bar;
+                        // chat stays visible/scrollable (build 30
+                        // sheet covered the conversation).
+                        VoiceLiveBar(session: voiceSession) {
+                            showVoiceLive = false
+                        }
+                        .transition(.move(edge: .bottom)
+                            .combined(with: .opacity))
+                    }
                     if store.activeProvider() == nil {
                         providerBanner
                     }
@@ -937,15 +948,6 @@ struct ChatView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// Voice-live sheet on its own anchor (same rule as the
-    /// other presentations: one modifier per anchor view).
-    private var voiceLiveAnchor: some View {
-        Color.clear
-            .sheet(isPresented: $showVoiceLive) {
-                VoiceLiveView()
-            }
-    }
-
     private var providerBanner: some View {
         Button {
             pushRoute(.settings)
@@ -1038,16 +1040,23 @@ struct ChatView: View {
                                         style: .continuous))
     }
 
-    /// 真·边听边干 (Gemini Live): tap to open the always-on
-    /// voice sheet; no press-and-hold.
+    /// 真·边听边干 (Gemini Live): tap to toggle the always-on
+    /// voice bar above the input bar; no press-and-hold, no sheet.
     private var voiceLiveButton: some View {
         Button {
-            inputFocused = false
-            showVoiceLive = true
+            if showVoiceLive {
+                voiceSession.stop()
+                showVoiceLive = false
+            } else {
+                inputFocused = false
+                showVoiceLive = true
+                voiceSession.start()
+            }
         } label: {
             Image(systemName: "waveform.circle.fill")
                 .font(.system(size: 32))
-                .foregroundColor(.accentColor)
+                .foregroundColor(showVoiceLive
+                                 ? .red : .accentColor)
         }
         .accessibilityLabel("语音模式，边听边干")
     }
