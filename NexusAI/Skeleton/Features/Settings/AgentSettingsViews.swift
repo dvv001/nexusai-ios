@@ -19,8 +19,7 @@ struct UsageSettingsView: View {
             }
             Section {
                 Button("清空统计", role: .destructive) {
-                    EngineStore.shared.clearUsage()
-                    store.refreshFromEngine()
+                    store.clearUsage()
                 }
             }
         }
@@ -208,7 +207,6 @@ struct LogsView: View {
         List {
             ForEach(store.logs.reversed()) { entry in
                 VStack(alignment: .leading, spacing: 2) {
-                    // Engine log lines carry their own timestamp prefix.
                     Text(entry.message)
                         .font(.footnote)
                 }
@@ -218,8 +216,7 @@ struct LogsView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("清空") {
-                    EngineStore.shared.clearLogs()
-                    store.refreshFromEngine()
+                    store.clearLogs()
                 }
             }
         }

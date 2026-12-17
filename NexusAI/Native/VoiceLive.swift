@@ -5,8 +5,9 @@
 // - Endpoint wss://generativelanguage.googleapis.com/ws/
 //   google.ai.generativelanguage.v1beta.GenerativeService.
 //   BidiGenerateContent?key=<API key> — the key comes from the
-//   user's existing Gemini provider config (EngineKeychain), is
-//   never logged and never written anywhere else.
+//   user's existing Gemini provider config (injected by the
+//   v2 state layer), is never logged and never written
+//   anywhere else.
 // - First message must be setup {model, generationConfig,
 //   systemInstruction, tools, realtimeInputConfig,
 //   input/outputAudioTranscription}. Wait for setupComplete
@@ -76,6 +77,12 @@ final class VoiceLiveSession: ObservableObject {
         case idle, connecting, listening, speaking, tool(String), failed(String), ended
     }
 
+    // Pure-v2 wiring: injected by ChatView from AppStore.
+    var geminiKeyProvider: (@MainActor () -> String?)?
+    var toolDeclarationsProvider: (@MainActor () -> [[String: Any]])?
+    var executeTool: (@MainActor (String, String) async
+        -> (text: String, isError: Bool))?
+
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var userTranscript = ""
     @Published private(set) var modelTranscript = ""
@@ -121,24 +128,10 @@ final class VoiceLiveSession: ObservableObject {
 
     // MARK: - Provider lookup
 
-    /// The user's existing Gemini provider (base URL or model
-    /// mentions gemini / generativelanguage), active one first.
+    /// The user's existing Gemini provider key, injected by
+    /// the v2 state layer (active provider first).
     private func geminiKey() -> String? {
-        let store = EngineStore.shared
-        let ordered = store.providers.sorted {
-            $0.id == store.activeProviderId && $1.id != store.activeProviderId
-        }
-        for provider in ordered {
-            let hay = (provider.baseURL + " " + provider.model + " "
-                       + provider.name).lowercased()
-            guard hay.contains("gemini")
-                    || hay.contains("generativelanguage") else { continue }
-            if let key = EngineKeychain.get(providerId: provider.id),
-               !key.isEmpty {
-                return key
-            }
-        }
-        return nil
+        geminiKeyProvider?()
     }
 
     // MARK: - Lifecycle
@@ -241,15 +234,8 @@ final class VoiceLiveSession: ObservableObject {
     // MARK: - Setup message
 
     private func setupMessage() -> [String: Any] {
-        let declarations: [[String: Any]] = AgentTools.all
-            .filter { $0.name != "ask_user" }
-            .map { tool in
-                [
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": Self.geminiSchema(tool.schemaObject),
-                ]
-            }
+        let declarations: [[String: Any]] =
+            toolDeclarationsProvider?() ?? []
         return [
             "setup": [
                 "model": Self.model,
@@ -295,7 +281,7 @@ final class VoiceLiveSession: ObservableObject {
     /// JSON Schema -> Gemini Schema: type values are uppercase
     /// enums (OBJECT/STRING/NUMBER/ARRAY/...), everything else
     /// (properties/required/description/items) carries over.
-    private static func geminiSchema(_ value: Any) -> Any {
+    static func geminiSchema(_ value: Any) -> Any {
         if let dict = value as? [String: Any] {
             var out: [String: Any] = [:]
             for (k, v) in dict {
@@ -433,10 +419,14 @@ final class VoiceLiveSession: ObservableObject {
                     withJSONObject: args))
                     .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 self.toolTitle = (args["tool_title"] as? String)
-                    ?? AgentTools.defaultTitle(for: name)
+                    ?? ToolTitles.defaultTitle(for: name)
                 self.updatePhase()
-                let outcome = await AgentTools.execute(
-                    name: name, argumentsJSON: argsJSON)
+                let outcome: (text: String, isError: Bool)
+                if let executeTool = self.executeTool {
+                    outcome = await executeTool(name, argsJSON)
+                } else {
+                    outcome = (text: "工具执行未就绪。", isError: true)
+                }
                 if Task.isCancelled || self.stopped {
                     // Interrupted while running: server already
                     // discarded this call, do not send a response

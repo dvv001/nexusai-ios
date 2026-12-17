@@ -37,15 +37,14 @@ final class NexusAppDelegate: NSObject, UIApplicationDelegate,
 struct NexusAIApp: App {
     @UIApplicationDelegateAdaptor(NexusAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
-    // Full skeleton swap: skeleton @Observable AppStore over the
-    // real sandbox bridge (no MockSandboxBridge anywhere).
+    // v2 @Observable AppStore over the real sandbox bridge
+    // (no mock bridge anywhere).
     @State private var store = AppStore(bridge: RealSandboxBridge())
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(store)
-                .environmentObject(AgentEngine.shared)
                 .preferredColorScheme(store.appearance.colorScheme)
                 .task {
                     await store.bootstrap()
@@ -60,7 +59,7 @@ struct NexusAIApp: App {
             guard phase == .active else { return }
             // Foreground: start scheduler (catch-up missed runs, arm
             // timer), consume any share-extension payloads, flush
-            // queued prompts into the web core.
+            // queued prompts into the chat.
             ISHScheduler.shared.start()
             ISHInbox.shared.consumeSharePayloads()
             ISHInbox.shared.flush()

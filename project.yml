@@ -21,13 +21,15 @@ targets:
     platform: iOS
     sources:
       - path: NexusAI
-        # 2026-12-18 full skeleton swap: legacy WebApp + dead
-        # WebView/NativeBridge/BundleSchemeHandler and the old UI
-        # files are deleted from the local source, but push-files
-        # cannot delete repo files, so exclude them from the build
-        # here. UI/state are the user's native skeleton under
-        # NexusAI/Skeleton; sandbox/voice/tools retained. Legacy
-        # backup import parsing in Store.swift stays.
+        # 2026-12-18 pure-v2: the user's v2 source does
+        # everything (UI, state, LLMTransport, ToolEngine,
+        # SQLiteStore, AttachmentPipeline, Models) under
+        # NexusAI/Skeleton. Only the true iSH/Alpine sandbox
+        # (ISH*.swift + PTY + sandbox files) and Gemini Live
+        # voice (Native/VoiceLive.swift) are retained from
+        # before. Old engine/UI files are deleted locally, but
+        # push-files cannot delete repo files, so exclude them
+        # from the build here.
         excludes:
           - "WebApp/**"
           - "WebView.swift"
@@ -38,8 +40,18 @@ targets:
           - "Native/RootView.swift"
           - "Native/SettingsView.swift"
           - "Native/TerminalView.swift"
-          - "Native/Transport.swift"  # retired 2026-12-18: chat main path fully on v2 LLMTransport
-          - "Skeleton/Core/Models.swift"  # renamed SkeletonModels.swift (duplicate filename with Native/Models.swift)
+          - "Native/Transport.swift"
+          - "Native/Agent.swift"
+          - "Native/Attach.swift"
+          - "Native/ChatComponents.swift"
+          - "Native/Keychain.swift"
+          - "Native/LegacySettingsView.swift"
+          - "Native/Models.swift"
+          - "Native/NXRowIcon.swift"
+          - "Native/Store.swift"
+          - "Native/Tools.swift"
+          - "Skeleton/Core/Models.swift"  # renamed SkeletonModels.swift (duplicate filename)
+          - "Skeleton/Core/PersistenceActor.swift"  # v1 skeleton leftover, not v2
       # Batch D: share-handoff model compiled into BOTH app and share
       # extension (Minis pattern: shared file listed in two targets, no
       # shared framework). Explicit single-file path so the NexusAI/

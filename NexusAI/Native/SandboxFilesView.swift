@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ImageIO
 
 // Sandbox file browser kept from build-31 HomeView.
 
@@ -237,7 +238,7 @@ struct SandboxView: View {
     }
 
     private func iconName(for url: URL) -> String {
-        switch AttachProcessor.kind(forExtension: url.pathExtension) {
+        switch AttachmentKind.kind(forExtension: url.pathExtension) {
         case "image": return "photo"
         case "video": return "film"
         default:
@@ -289,13 +290,13 @@ private struct SandboxPreview: View {
             // BEFORE reading: Data(contentsOf:) on a multi-GB
             // sandbox file would OOM before any count check.
             let path = url.path
-            let isImage = AttachProcessor.kind(
+            let isImage = AttachmentKind.kind(
                 forExtension: url.pathExtension) == "image"
             let result = await Task.detached(
                 priority: .userInitiated) { () -> (UIImage?, String?) in
                 if isImage {
-                    return (NXThumbnailCache.thumbnail(
-                        atPath: path, maxPixel: 1800), nil)
+                    return (sandboxThumbnail(atPath: path,
+                                             maxPixel: 1800), nil)
                 }
                 let size = (try? FileManager.default
                     .attributesOfItem(atPath: path))?[.size]
@@ -343,4 +344,41 @@ private struct SandboxPreview: View {
             .padding(.top, 40)
         }
     }
+}
+
+
+// MARK: - Local helpers (pure-v2 wiring; formerly shared UI file)
+
+private struct NXRowIcon: View {
+    let systemName: String
+    let color: Color
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundColor(.white)
+            .frame(width: 30, height: 30)
+            .background(color)
+            .clipShape(RoundedRectangle(cornerRadius: 8,
+                                        style: .continuous))
+    }
+}
+
+private func nxBytes(_ n: Int) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+}
+
+/// Bounded ImageIO thumbnail decode (never full-resolution).
+private func sandboxThumbnail(atPath path: String,
+                              maxPixel: Int) -> UIImage? {
+    let url = URL(fileURLWithPath: path)
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+    else { return nil }
+    let options = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixel
+    ] as CFDictionary
+    guard let cg = CGImageSourceCreateThumbnailAtIndex(
+        source, 0, options) else { return nil }
+    return UIImage(cgImage: cg)
 }

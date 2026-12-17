@@ -2,11 +2,11 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-/// Skeleton ChatView (LazyVStack + safeAreaInset composer),
-/// full-swap edition: Gemini Live compact voice bar above the
-/// composer (never full-screen), real attachments
-/// (PhotosPicker / fileImporter / camera via AttachProcessor),
-/// in-place selection, floating shell terminal, provider switcher.
+/// v2 ChatView (LazyVStack + safeAreaInset composer) with
+/// wiring: Gemini Live compact voice bar above the composer
+/// (never full-screen), real attachments (PhotosPicker /
+/// fileImporter / camera via AttachmentPipeline), in-place
+/// selection, floating shell terminal, provider switcher.
 struct ChatView: View {
     @Environment(AppStore.self) private var store
     let sessionID: UUID
@@ -29,15 +29,23 @@ struct ChatView: View {
     }
 
     private var isRunningHere: Bool {
-        AgentEngine.shared.isRunning(sessionId: store.engineId(for: sessionID))
+        store.isRunning(sessionID: sessionID)
+    }
+
+    /// Tool-result messages render inside their assistant pill;
+    /// only tool messages carrying image previews show standalone.
+    private var displayMessages: [ChatMessage] {
+        (session?.messages ?? []).filter {
+            $0.role != .tool || !$0.attachments.isEmpty
+        }
     }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if let messages = session?.messages, !messages.isEmpty {
-                        ForEach(messages) { message in
+                    if !displayMessages.isEmpty {
+                        ForEach(displayMessages) { message in
                             MessageBubbleView(
                                 message: message,
                                 selectionActive: selectingMessageId == message.id,
@@ -129,7 +137,7 @@ struct ChatView: View {
         }
         .photosPicker(isPresented: $showPhotosPicker,
                       selection: $photoItems,
-                      maxSelectionCount: AttachProcessor.maxAttachmentsPerMessage,
+                      maxSelectionCount: AttachmentIntakeLimits.maxAttachmentsPerMessage,
                       matching: .any(of: [.images, .videos]))
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -160,6 +168,7 @@ struct ChatView: View {
         } message: {
             Text(attachError ?? "")
         }
+        .onAppear { configureVoice() }
         .onDisappear {
             if voiceOn {
                 voiceSession.stop()
@@ -216,10 +225,10 @@ struct ChatView: View {
                     HStack(spacing: 8) {
                         ForEach(pending) { item in
                             HStack(spacing: 6) {
-                                Image(systemName: item.ref.kind == "image"
-                                      ? "photo" : item.ref.kind == "video"
+                                Image(systemName: item.record.kind == "image"
+                                      ? "photo" : item.record.kind == "video"
                                       ? "film" : "doc")
-                                Text(item.ref.name)
+                                Text(item.record.filename)
                                     .font(.caption)
                                     .lineLimit(1)
                                 Button {
@@ -282,6 +291,7 @@ struct ChatView: View {
                         voiceSession.stop()
                         voiceOn = false
                     } else {
+                        configureVoice()
                         voiceOn = true
                         voiceSession.start()
                     }
@@ -332,18 +342,18 @@ struct ChatView: View {
         return empty ? Color(.systemGray3) : .accentColor
     }
 
-    // MARK: - Attachment intake (AttachProcessor, serial)
+    // MARK: - Attachment intake (AttachmentPipeline, serial)
 
     private var stagedInlineBytes: Int {
         pending.compactMap { $0.imageData?.count }.reduce(0, +)
     }
 
     private var stagedTotalBytes: Int {
-        pending.map { $0.ref.sizeBytes }.reduce(0, +)
+        pending.map { $0.record.sizeBytes }.reduce(0, +)
     }
 
     private func appendResult(
-        _ result: Result<PendingAttachment, AttachRejection>) {
+        _ result: Result<PendingAttachment, AttachmentIntakeError>) {
         switch result {
         case .success(let item):
             pending.append(item)
@@ -361,19 +371,15 @@ struct ChatView: View {
                 let total = stagedTotalBytes
                 if let movie = try? await item.loadTransferable(
                     type: PickedMovieFile.self) {
-                    let result = await Task.detached {
-                        AttachProcessor.saveResult(
-                            fileAt: movie.url, currentInlineBytes: inline,
-                            currentCount: count, currentTotalBytes: total)
-                    }.value
+                    let result = await store.stageAttachment(
+                        fileAt: movie.url, currentInlineBytes: inline,
+                        currentCount: count, currentTotalBytes: total)
                     appendResult(result)
                 } else if let image = try? await item.loadTransferable(
                     type: PickedImageFile.self) {
-                    let result = await Task.detached {
-                        AttachProcessor.saveResult(
-                            fileAt: image.url, currentInlineBytes: inline,
-                            currentCount: count, currentTotalBytes: total)
-                    }.value
+                    let result = await store.stageAttachment(
+                        fileAt: image.url, currentInlineBytes: inline,
+                        currentCount: count, currentTotalBytes: total)
                     appendResult(result)
                 } else {
                     attachError = "照片读取失败，未添加。"
@@ -388,11 +394,9 @@ struct ChatView: View {
                 let inline = stagedInlineBytes
                 let count = pending.count
                 let total = stagedTotalBytes
-                let result = await Task.detached {
-                    AttachProcessor.saveResult(
-                        fileAt: url, currentInlineBytes: inline,
-                        currentCount: count, currentTotalBytes: total)
-                }.value
+                let result = await store.stageAttachment(
+                    fileAt: url, currentInlineBytes: inline,
+                    currentCount: count, currentTotalBytes: total)
                 appendResult(result)
             }
         }
@@ -403,13 +407,51 @@ struct ChatView: View {
         let count = pending.count
         let total = stagedTotalBytes
         Task {
-            let result = await Task.detached {
-                AttachProcessor.saveResult(
-                    data: data, suggestedName: name, kind: kind,
-                    currentInlineBytes: inline, currentCount: count,
-                    currentTotalBytes: total)
-            }.value
+            let result = await store.stageAttachment(
+                data: data, name: name, kind: kind,
+                currentInlineBytes: inline, currentCount: count,
+                currentTotalBytes: total)
             appendResult(result)
+        }
+    }
+}
+
+
+extension ChatView {
+    /// Inject v2 state into the retained Gemini Live session:
+    /// Gemini provider key, tool declarations, tool execution.
+    func configureVoice() {
+        let store = self.store
+        voiceSession.geminiKeyProvider = {
+            let ordered = store.providers.sorted {
+                $0.id == store.activeProviderID
+                    && $1.id != store.activeProviderID
+            }
+            for provider in ordered {
+                let hay = (provider.baseURL + " " + provider.model
+                           + " " + provider.name).lowercased()
+                guard hay.contains("gemini")
+                        || hay.contains("generativelanguage")
+                else { continue }
+                let key = KeychainStore.loadAPIKey(for: provider.id)
+                if !key.isEmpty { return key }
+            }
+            return nil
+        }
+        voiceSession.toolDeclarationsProvider = {
+            ToolEngine.registry
+                .filter { $0.name != "ask_user" }
+                .map { tool in
+                    ["name": tool.name,
+                     "description": tool.description,
+                     "parameters": VoiceLiveSession.geminiSchema(
+                         tool.parametersSchema)]
+                }
+        }
+        voiceSession.executeTool = { name, argumentsJSON in
+            let outcome = await ToolEngine.shared.executeRealTool(
+                name: name, argumentsJSON: argumentsJSON)
+            return (text: outcome.text, isError: outcome.isError)
         }
     }
 }

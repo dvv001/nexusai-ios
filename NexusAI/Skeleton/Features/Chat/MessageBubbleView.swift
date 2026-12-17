@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// Skeleton message bubble, full-swap edition: real markdown,
-/// expandable tool pills, attachment chips, and Muse-style
-/// in-place selection (long press swaps the text for a selectable
+/// v2 message bubble with wiring: real markdown, expandable
+/// tool pills, attachment chips, and Muse-style in-place
+/// selection (long press swaps the text for a selectable
 /// UITextView in the bubble — drag handles, no separate page).
+/// Tool-result messages show only their image previews.
 struct MessageBubbleView: View {
     let message: ChatMessage
     var selectionActive: Bool = false
@@ -52,11 +53,26 @@ struct MessageBubbleView: View {
                 }
 
                 if !message.attachments.isEmpty {
-                    AttachmentChips(refs: message.attachments)
+                    AttachmentChips(records: message.attachments)
                         .allowsHitTesting(!selectionActive)
                 }
 
-                if let errorText = message.errorText {
+                if let quote = message.quoteText, !quote.isEmpty,
+                   message.role == .user {
+                    Text("引用：\(quote)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color(.tertiarySystemFill),
+                                    in: RoundedRectangle(cornerRadius: 10,
+                                                         style: .continuous))
+                }
+
+                if message.role == .tool {
+                    EmptyView()
+                } else if let errorText = message.errorText {
                     Label(errorText, systemImage: "exclamationmark.circle")
                         .font(.subheadline)
                         .foregroundStyle(.red)
@@ -79,6 +95,10 @@ struct MessageBubbleView: View {
                                                      style: .continuous))
                 } else if !message.content.isEmpty || isSelecting {
                     bubbleText
+                }
+
+                if let reaction = message.reaction, !reaction.isEmpty {
+                    Text(reaction).font(.caption)
                 }
             }
 

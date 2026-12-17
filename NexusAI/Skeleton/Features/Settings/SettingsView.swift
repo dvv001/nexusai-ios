@@ -79,12 +79,6 @@ struct SettingsView: View {
                 }
             }
 
-            Section("高级") {
-                NavigationLink("原版高级设置（技能/存储/备份导入/权限）") {
-                    LegacySettingsView()
-                }
-            }
-
             Section("系统") {
                 NavigationLink("运行日志（\(store.logs.count) 条）") {
                     LogsView()
@@ -92,7 +86,7 @@ struct SettingsView: View {
             }
 
             Section("关于") {
-                LabeledContent("版本", value: "3.0 Native (骨架界面 + 真沙盒/语音)")
+                LabeledContent("版本", value: "3.0 Native (v2 源码 + 真沙盒/语音)")
                 LabeledContent("形态", value: "全原生 UI + @Observable + AsyncBytes SSE")
             }
         }

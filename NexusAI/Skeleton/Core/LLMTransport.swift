@@ -1,11 +1,10 @@
-// LLMTransport — user v2 engine (2026-12-18 merge + full swap).
-// Chat/agent main path runs THIS transport (LLMTransport.request,
-// appended below): v2 SSE/retry/coalescing core plus the three
-// completions the plain-text v2 stream lacked, ported from the
-// proven AgentTransport wire logic into this file —
+// LLMTransport — user v2 engine. Chat/agent main path runs
+// LLMTransport.request (appended below): v2 SSE/retry/coalescing
+// core plus the three completions the plain-text v2 stream
+// lacked, added as wiring in this file —
 //   1. image attachments in the request (vision: OpenAI image_url
 //      data URLs / Anthropic base64 image blocks, guestPath note
-//      contract unchanged in Agent),
+//      contract in AgentPrompt),
 //   2. tool-result echo for multi-round tool loops (OpenAI tool
 //      messages / Anthropic tool_result blocks, strict merging),
 //   3. reasoning + Gemini thought_signature echo (extra_content
@@ -715,11 +714,11 @@ extension LLMTransport {
     /// finally thrown) so the engine's budget does not leak it:
     /// (prompt, completion, countInStoreUsage). Throws
     /// TransportError / CancellationError.
-    static func request(provider: ProviderConfig,
+    static func request(provider: ProviderPreset,
                         apiKey: String,
                         system: String,
                         messages: [WireMessage],
-                        tools: [ToolDef],
+                        tools: [AgentToolDefinition],
                         estimatedPromptTokens: Int = 0,
                         onFailedAttempt: (@MainActor (Int, Int, Bool) -> Void)? = nil,
                         onText: @escaping @MainActor (String) -> Void,
@@ -734,7 +733,7 @@ extension LLMTransport {
         let anthropic = (lowerBase.hasSuffix("/chat/completions")
             || lowerBase.hasSuffix("/chat/completions/"))
             ? false
-            : (provider.kind == "anthropic"
+            : (provider.apiProtocol == .anthropic
                 || lowerBase.contains("/v1/messages"))
         let endpoint = try resolveEndpoint(baseURL: provider.baseURL, anthropic: anthropic)
 
@@ -870,7 +869,7 @@ extension LLMTransport {
     /// `reasoning_content` echoed on assistant tool-call messages.
     /// Sending it to strict OpenAI endpoints 400s on unknown fields,
     /// so the allowlist is deliberately narrow.
-    private static func echoesReasoningContent(provider: ProviderConfig,
+    private static func echoesReasoningContent(provider: ProviderPreset,
                                                endpoint: URL) -> Bool {
         let host = (endpoint.host ?? "").lowercased()
         let model = provider.model.lowercased()
@@ -887,7 +886,7 @@ extension LLMTransport {
     /// tool_calls. Strict OpenAI endpoints may 400 on the
     /// unknown field, so signatures captured from Gemini are
     /// only sent back to Gemini-shaped endpoints/models.
-    private static func echoesThoughtSignature(provider: ProviderConfig,
+    private static func echoesThoughtSignature(provider: ProviderPreset,
                                                endpoint: URL) -> Bool {
         let host = (endpoint.host ?? "").lowercased()
         if host.contains("generativelanguage.googleapis.com") {
@@ -965,13 +964,13 @@ extension LLMTransport {
 
     // MARK: One attempt
 
-    private static func perform(provider: ProviderConfig,
+    private static func perform(provider: ProviderPreset,
                                 key: String,
                                 endpoint: URL,
                                 anthropic: Bool,
                                 system: String,
                                 messages: [WireMessage],
-                                tools: [ToolDef],
+                                tools: [AgentToolDefinition],
                                 onText: @escaping @MainActor (String) -> Void,
                                 onToolCallReady: (@MainActor (WireToolCall) -> Void)? = nil) async throws -> TransportResult {
         var request = URLRequest(url: endpoint)
@@ -1071,11 +1070,11 @@ extension LLMTransport {
 
     // MARK: - OpenAI-compatible body + merging
 
-    private static func openAIBody(provider: ProviderConfig,
+    private static func openAIBody(provider: ProviderPreset,
                                    endpoint: URL,
                                    system: String,
                                    messages: [WireMessage],
-                                   tools: [ToolDef],
+                                   tools: [AgentToolDefinition],
                                    stream: Bool) -> [String: Any] {
         var wire: [[String: Any]] = [["role": "system", "content": system]]
         for msg in messages {
@@ -1176,7 +1175,7 @@ extension LLMTransport {
                     "function": [
                         "name": tool.name,
                         "description": tool.description,
-                        "parameters": tool.schemaObject
+                        "parameters": tool.parametersSchema
                     ]
                 ] as [String: Any]
             }
@@ -1195,11 +1194,11 @@ extension LLMTransport {
 
     // MARK: - Anthropic body + merging
 
-    private static func anthropicBody(provider: ProviderConfig,
+    private static func anthropicBody(provider: ProviderPreset,
                                       endpoint: URL,
                                       system: String,
                                       messages: [WireMessage],
-                                      tools: [ToolDef],
+                                      tools: [AgentToolDefinition],
                                       stream: Bool) -> [String: Any] {
         // Conservative gateway compatibility: cache_control and the
         // block-form system prompt go only to Anthropic itself.
@@ -1307,7 +1306,7 @@ extension LLMTransport {
             [
                 "name": tool.name,
                 "description": tool.description,
-                "input_schema": tool.schemaObject
+                "input_schema": tool.parametersSchema
             ]
         }
         // Prompt caching: breakpoint after the tool list and on the

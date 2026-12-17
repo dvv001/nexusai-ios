@@ -786,6 +786,9 @@ final class TerminalEmulator: ObservableObject {
 @MainActor
 final class TerminalSession: ObservableObject {
     static let shared = TerminalSession()
+    /// Pure-v2 wiring: env vars injected by AppStore, read at
+    /// session start (restart to pick up changes).
+    var environmentProvider: (@MainActor () -> [String: String])?
 
     let emulator = TerminalEmulator()
     @Published private(set) var state: State = .idle
@@ -937,7 +940,7 @@ final class TerminalSession: ObservableObject {
         outputBuffer.beginGeneration(gen)
         purgePendingInput(except: gen)
         let cols = emulator.cols, rows = emulator.rows
-        let extraEnv = EngineStore.validEnv(EngineStore.shared.envVars)
+        let extraEnv = EnvWiring.validEnv(environmentProvider?() ?? [:])
             .map { "\($0.key)=\($0.value)" }
         ISHSandbox.shared.ensureBooted { [weak self] result in
             // Completion on the sandbox queue; bridge launch is

@@ -108,6 +108,9 @@ struct TerminalView: View {
                 }
             }
             .onAppear {
+                TerminalSession.shared.environmentProvider = {
+                    store.envVars
+                }
                 inputFocused = true
             }
         }

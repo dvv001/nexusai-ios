@@ -1,14 +1,17 @@
 import SwiftUI
 
-/// Skeleton RootView (NavigationStack + settings sheet + terminal
-/// cover), full-swap edition: sandbox-files sheet added, and the
-/// build-31 external-request flow retained — ISHInbox prompts
-/// (share/scheduler/App Intents) open a chat and run, external
-/// shell confirmations alert before executing.
+/// v2 RootView (NavigationStack + settings sheet + terminal
+/// cover) with wiring: sandbox-files sheet, and the external
+/// request flow — ISHInbox prompts (share/scheduler/App
+/// Intents) open a chat and run, external shell confirmations
+/// alert before executing (answered by id, so a stale alert
+/// cannot approve the next request).
 struct RootView: View {
     @Environment(AppStore.self) private var store
-    @State private var confirmQueue: [(title: String, body: String)] = []
-    @State private var currentConfirm: (title: String, body: String)?
+    @State private var confirmQueue:
+        [(id: String, title: String, body: String)] = []
+    @State private var currentConfirm:
+        (id: String, title: String, body: String)?
     @State private var didAppearOnce = false
 
     var body: some View {
@@ -45,6 +48,7 @@ struct RootView: View {
                 if !title.isEmpty, currentConfirm == nil,
                    confirmQueue.isEmpty {
                     confirmQueue.append((
+                        id: ISHInbox.shared.pendingExternalID,
                         title: title,
                         body: ISHInbox.shared.pendingExternalBody))
                     presentNextConfirm()
@@ -54,6 +58,7 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(
             for: Notification.Name("ISHInboxConfirmExternal"))) { note in
             confirmQueue.append((
+                id: note.userInfo?["id"] as? String ?? "",
                 title: note.userInfo?["title"] as? String ?? "外部请求",
                 body: note.userInfo?["body"] as? String ?? ""))
             presentNextConfirm()
@@ -82,7 +87,8 @@ struct RootView: View {
     }
 
     private func answerConfirm(_ approved: Bool) {
-        ISHInbox.shared.confirmPendingExternal(approved)
+        ISHInbox.shared.confirmPendingExternal(
+            approved, id: currentConfirm?.id)
         currentConfirm = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             presentNextConfirm()

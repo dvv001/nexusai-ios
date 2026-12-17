@@ -14,18 +14,21 @@ protocol NativeSandboxBridge: Sendable {
     func deleteSchedule(id: String) async throws
 }
 
-/// Real bridge to the retained build-31 runtime. No mock anywhere:
-/// shell goes to ISHSandbox (serial FIFO queue, boot, timeout,
-/// cancellation), browser presents ISHBrowserManager, schedules go
-/// to ISHScheduler, workspace is /var/nexus (ISHOffload).
+/// Real bridge to the retained sandbox runtime. No mock
+/// anywhere: shell goes to ISHSandbox (serial FIFO queue, boot,
+/// timeout, cancellation), browser presents ISHBrowserManager,
+/// schedules go to ISHScheduler, workspace is /var/nexus
+/// (ISHOffload). Env vars are injected by AppStore (pure-v2).
 final class RealSandboxBridge: NativeSandboxBridge, @unchecked Sendable {
+    var envProvider: (@MainActor () -> [String: String])?
 
     func execShell(command: String,
                    timeoutSeconds: TimeInterval) async throws -> BridgeShellResult {
         let start = Date()
         // Env vars configured in Settings ride along, same as the
         // agent's shell_execute path.
-        let prefix = await MainActor.run { EngineStore.shared.envPrefix() }
+        let env = await envProvider?() ?? [:]
+        let prefix = EnvWiring.envPrefix(env)
         let fullCommand = prefix + command
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -39,7 +42,10 @@ final class RealSandboxBridge: NativeSandboxBridge, @unchecked Sendable {
                             stdout: shell.stdout,
                             stderr: shell.stderr,
                             exitCode: Int32(clamping: shell.exitCode),
-                            elapsedMs: shell.durationMs))
+                            elapsedMs: shell.durationMs,
+                            timedOut: shell.timedOut,
+                            cancelled: shell.cancelled,
+                            truncated: shell.truncated))
                     case .failure(let error):
                         continuation.resume(throwing: error)
                     }
