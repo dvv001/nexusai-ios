@@ -34,6 +34,7 @@ enum MessageRole: String, Codable, Sendable {
 
 struct ToolExecutionRecord: Identifiable, Codable, Hashable, Sendable {
     var id: UUID = UUID()
+    var callID: String = UUID().uuidString
     var name: String
     var title: String
     var detail: String
@@ -217,4 +218,44 @@ struct BridgeShellResult: Sendable {
     let stderr: String
     let exitCode: Int32
     let elapsedMs: Int
+}
+
+
+// MARK: - v2 engine model types (2026-12-18 engine merge)
+
+struct AttachmentRecord: Identifiable, Codable, Hashable, Sendable {
+    var id: UUID = UUID()
+    var sessionID: UUID?
+    var messageID: UUID?
+    var sha256: String
+    var filename: String
+    var mimeType: String
+    var byteSize: Int64
+    var relativePath: String
+    var thumbnailRelativePath: String?
+    var width: Int?
+    var height: Int?
+    var createdAt: Date = .now
+
+    var isImage: Bool { mimeType.hasPrefix("image/") }
+    var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: byteSize, countStyle: .file)
+    }
+}
+
+struct ToolCallPayload: Identifiable, Codable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var argumentsJSON: String
+    /// Gemini 3 thought signature, echoed verbatim on replay.
+    var thoughtSignature: String = ""
+}
+
+struct ToolOutputChunk: Identifiable, Sendable {
+    let id: UUID = UUID()
+    let callID: String
+    let toolName: String
+    let text: String
+    let isError: Bool
+    let timestamp: Date = .now
 }

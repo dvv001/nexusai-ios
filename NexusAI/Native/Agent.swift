@@ -117,7 +117,7 @@ final class AgentEngine: ObservableObject {
 
         static func key(name: String, argumentsJSON: String) -> String {
             name + "\u{1}"
-                + AgentTransport.normalizedArgumentsJSON(argumentsJSON)
+                + LLMTransport.normalizedArgumentsJSON(argumentsJSON)
         }
         func enqueue(_ entry: Entry, name: String, argumentsJSON: String) {
             queues[Self.key(name: name, argumentsJSON: argumentsJSON),
@@ -471,7 +471,7 @@ final class AgentEngine: ObservableObject {
                         $0 + Self.estimateTokens($1)
                     }
                 do {
-                    let response = try await AgentTransport.request(
+                    let response = try await LLMTransport.request(
                         provider: provider, apiKey: apiKey, system: system,
                         messages: requestMessages,
                         tools: noTools ? [] : AgentTools.all,
@@ -535,7 +535,7 @@ final class AgentEngine: ObservableObject {
             // Entry normalisation: empty/duplicate ids, malformed
             // arguments JSON — cleaned once here so storage, wire
             // and execution all see the same safe calls.
-            response.toolCalls = AgentTransport.sanitizedToolCalls(
+            response.toolCalls = LLMTransport.sanitizedToolCalls(
                 response.toolCalls, usedIds: &turnUsedCallIds)
 
             // Vision images are stripped after the first response:
@@ -927,7 +927,10 @@ final class AgentEngine: ObservableObject {
             name: name, argumentsJSON: argumentsJSON)
         let race = ToolRaceBox()
         let toolTask = Task { @MainActor in
-            let outcome = await AgentTools.execute(
+            // v2 engine merge: dispatch through ToolEngine gates
+            // (sandbox-touching tools serial, others max-4); the
+            // watchdog race below is unchanged.
+            let outcome = await ToolEngine.shared.executeRealTool(
                 name: name, argumentsJSON: argumentsJSON)
             race.resume(outcome)
         }
@@ -1286,11 +1289,11 @@ final class AgentEngine: ObservableObject {
     /// preserved; long string values are clipped with a note.
     static func stubLargeArguments(_ argumentsJSON: String) -> String {
         // Invalid arguments never ride the wire/storage as-is.
-        guard AgentTransport.isValidArgumentsJSON(argumentsJSON) else {
+        guard LLMTransport.isValidArgumentsJSON(argumentsJSON) else {
             return "{}"
         }
         guard estimateTokens(argumentsJSON) > 600 else {
-            return AgentTransport.normalizedArgumentsJSON(argumentsJSON)
+            return LLMTransport.normalizedArgumentsJSON(argumentsJSON)
         }
         let args = AgentTools.parseArgs(argumentsJSON)
         guard !args.isEmpty else { return "{}" }

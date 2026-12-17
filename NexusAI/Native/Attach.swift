@@ -588,6 +588,18 @@ enum AttachProcessor {
         }
     }
 
+    /// v2 engine merge: register staged attachments with
+    /// AttachmentPipeline (SHA-256 dedup + thumbnail + SQLite
+    /// metadata). Fire-and-forget; staging result never depends on it.
+    private static func registerWithPipeline(_ pending: PendingAttachment) {
+        let url = inboxURL().appendingPathComponent(pending.ref.name)
+        let name = pending.ref.name
+        Task.detached(priority: .utility) {
+            await AttachmentPipeline.shared.registerExistingFile(
+                at: url, filename: name)
+        }
+    }
+
     // MARK: - Save entry points
 
     /// Save raw data (PhotosPicker / camera) into inbox.
@@ -610,10 +622,14 @@ enum AttachProcessor {
             // Content wins over the caller's kind/extension.
             let outcome = processImage(source: source, type: type,
                                        currentInlineBytes: currentInlineBytes)
-            return finishImage(outcome, base: suggestedName) { ext in
+            let result = finishImage(outcome, base: suggestedName) { ext in
                 writeToInbox(data: data, base: suggestedName, ext: ext)
                     .map { ($0, data.count) }
             }
+            if case .success(let pending) = result {
+                registerWithPipeline(pending)
+            }
+            return result
         }
         if kind == "image" {
             // Claimed image, unrecognisable bytes: refuse rather than
@@ -631,9 +647,11 @@ enum AttachProcessor {
                                       ext: ext) else {
             return .failure(.copyFailed)
         }
-        return .success(PendingAttachment(
+        let pending = PendingAttachment(
             ref: makeRef(name: name, size: data.count, kind: safeKind),
-            imageData: nil, note: nil))
+            imageData: nil, note: nil)
+        registerWithPipeline(pending)
+        return .success(pending)
     }
 
     static func save(data: Data,
@@ -693,6 +711,9 @@ enum AttachProcessor {
                                 limit: maxAttachmentBytes)
                     : .totalTooLarge(limit: maxTotalBytesPerMessage))
             }
+            if case .success(let pending) = result {
+                registerWithPipeline(pending)
+            }
             return result
         }
 
@@ -714,9 +735,11 @@ enum AttachProcessor {
                 ? .tooLarge(bytes: copied.size, limit: maxAttachmentBytes)
                 : .totalTooLarge(limit: maxTotalBytesPerMessage))
         }
-        return .success(PendingAttachment(
+        let pending = PendingAttachment(
             ref: makeRef(name: copied.name, size: copied.size, kind: kind),
-            imageData: nil, note: nil))
+            imageData: nil, note: nil)
+        registerWithPipeline(pending)
+        return .success(pending)
     }
 
     static func save(fileAt url: URL,

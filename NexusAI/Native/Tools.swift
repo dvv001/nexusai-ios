@@ -24,7 +24,7 @@ struct ToolDef: Sendable {
     var schemaJSON: String
 
     var schemaObject: [String: Any] {
-        AgentTransport.jsonObject(from: schemaJSON)
+        LLMTransport.jsonObject(from: schemaJSON)
     }
 }
 
@@ -131,7 +131,7 @@ enum AgentTools {
     // MARK: - Argument helpers
 
     static func parseArgs(_ argumentsJSON: String) -> [String: Any] {
-        AgentTransport.jsonObject(from: argumentsJSON)
+        LLMTransport.jsonObject(from: argumentsJSON)
     }
 
     /// Chinese display name per tool, used whenever the model omits
@@ -495,7 +495,7 @@ enum AgentTools {
         // must fail loudly here, never degrade to {} and execute
         // with silently-empty fields (file_write truncating a file
         // to empty was the worst case).
-        guard AgentTransport.isValidArgumentsJSON(argumentsJSON) else {
+        guard LLMTransport.isValidArgumentsJSON(argumentsJSON) else {
             return ToolOutcome(
                 text: "工具参数不是合法 JSON 对象，未执行。请重新调用并给出完整参数。",
                 isError: true)

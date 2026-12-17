@@ -169,6 +169,10 @@ final class EngineStore: ObservableObject {
 
         init() {}
 
+        init(sessionsOnly sessions: [EngineSession]) {
+            self.sessions = sessions
+        }
+
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
@@ -262,6 +266,7 @@ final class EngineStore: ObservableObject {
             isReadOnlyProtected = false
             storeLoadNotice = nil
             apply(EngineStore.normalized(PersistedState()))
+            recoverSessionsFromSQLiteIfAvailable()
             return
         }
 
@@ -299,6 +304,14 @@ final class EngineStore: ObservableObject {
             storeLoadNotice = nil
             truncationNotice = report.summary
             apply(state)
+            // v2 engine merge: migrate sessions/messages into
+            // SQLite (incremental UPSERT). store.json stays the
+            // fallback/backup; a SQLite failure loses nothing.
+            let migratedSessions = state.sessions
+            Task.detached(priority: .utility) {
+                try? await SQLiteStore.shared.syncEngineSessions(
+                    migratedSessions)
+            }
             EngineStore.excludeFromBackup(EngineStore.storeDirectoryURL)
             EngineStore.excludeFromBackup(url)
         } catch {
@@ -323,6 +336,23 @@ final class EngineStore: ObservableObject {
             appendLog("store.json 解析失败，已停放为 \(parked.lastPathComponent) 并重置",
                       persist: false)
             save(force: true)
+        }
+    }
+
+    /// v2 engine merge fallback: store.json missing (first launch
+    /// or parked corrupt file) but SQLite holds migrated sessions —
+    /// restore them instead of starting empty.
+    private func recoverSessionsFromSQLiteIfAvailable() {
+        Task { @MainActor [weak self] in
+            guard let self, self.sessions.isEmpty,
+                  let recovered = try? await SQLiteStore.shared
+                    .fetchEngineSessions(),
+                  !recovered.isEmpty else { return }
+            self.sessions = EngineStore.normalized(
+                PersistedState(sessionsOnly: recovered)).sessions
+            self.storeLoadNotice =
+                "store.json 不存在，已从 SQLite 恢复 \(recovered.count) 个会话。"
+            self.save(force: true)
         }
     }
 
@@ -431,6 +461,18 @@ final class EngineStore: ObservableObject {
             let result: Result<TruncationReport, Error>
             do {
                 try EngineStore.write(persisted)
+                // v2 engine merge: mirror sessions/messages into
+                // SQLite incrementally. Failure is logged only —
+                // store.json already landed and remains fallback.
+                let sessionsCopy = persisted.sessions
+                Task.detached(priority: .utility) {
+                    do {
+                        try await SQLiteStore.shared.syncEngineSessions(
+                            sessionsCopy)
+                    } catch {
+                        // SQLite mirror failed; JSON is authoritative.
+                    }
+                }
                 result = .success(report)
             } catch {
                 result = .failure(error)
