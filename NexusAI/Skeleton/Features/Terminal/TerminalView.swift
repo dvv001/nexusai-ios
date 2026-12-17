@@ -88,7 +88,6 @@ struct TerminalView: View {
             }
                 }
                 }
-            }
             .background(Color(red: 0.03, green: 0.06, blue: 0.07))
             .navigationTitle("沙盒终端")
             .navigationBarTitleDisplayMode(.inline)
