@@ -24,6 +24,15 @@ struct ProvidersSettingsView: View {
                         }
                     }
                 }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if store.providers.count > 1 {
+                        Button(role: .destructive) {
+                            deleteProvider(preset.id)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
+                    }
+                }
             }
         }
         .navigationTitle("模型供应商")
@@ -42,6 +51,17 @@ struct ProvidersSettingsView: View {
                 .accessibilityLabel("添加服务商")
             }
         }
+    }
+
+    /// 真删供应商并落盘（kv_settings providers/activeProviderID）。
+    /// 只剩一个时不许删；删掉当前选中时切到剩余第一个。
+    private func deleteProvider(_ id: String) {
+        guard store.providers.count > 1 else { return }
+        store.providers.removeAll { $0.id == id }
+        if store.activeProviderID == id, let first = store.providers.first {
+            store.activeProviderID = first.id
+        }
+        store.saveAsync()
     }
 }
 
