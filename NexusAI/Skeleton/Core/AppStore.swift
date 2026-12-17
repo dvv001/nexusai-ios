@@ -1540,15 +1540,20 @@ extension AppStore {
             return "未配置 API Key，先在模型供应商里填入。"
         }
         do {
-            let stream = await runtime.streamReply(
+            // Probe through the exact chat main path
+            // (LLMTransport.request: endpoint resolution, body,
+            // headers). The old probe used the v2 stream() path
+            // with the raw baseURL, which 404s on providers
+            // whose baseURL is not a full endpoint (Gemini)
+            // while chat itself works.
+            let result = try await LLMTransport.request(
                 provider: provider, apiKey: key,
-                systemPrompt: "只回复一个字：好",
-                messages: [ChatMessage(role: .user, content: "ping")],
-                useMockWhenNoKey: false)
-            for try await delta in stream {
-                if !delta.isEmpty {
-                    return "连接正常（\(provider.model)）"
-                }
+                system: "只回复一个字：好",
+                messages: [WireMessage(role: "user", text: "ping")],
+                tools: [],
+                onText: { _ in })
+            if !result.text.isEmpty {
+                return "连接正常（\(provider.model)）"
             }
             return "连接完成但无内容返回（\(provider.model)）"
         } catch {
