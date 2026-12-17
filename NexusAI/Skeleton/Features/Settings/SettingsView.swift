@@ -10,6 +10,14 @@ struct SettingsView: View {
     @State private var testResult: String?
     @State private var showClearSessionsConfirm = false
 
+    /// Real bundle version, e.g. "3.0 (36)".
+    private static var bundleVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+
     var body: some View {
         @Bindable var store = store
 
@@ -109,8 +117,7 @@ struct SettingsView: View {
             }
 
             Section("关于") {
-                LabeledContent("版本", value: "3.0 Native (v2 源码 + 真沙盒/语音)")
-                LabeledContent("形态", value: "全原生 UI + @Observable + AsyncBytes SSE")
+                LabeledContent("版本", value: Self.bundleVersion)
             }
         }
         .navigationTitle("设置")
