@@ -401,8 +401,16 @@ actor ToolEngine {
         let args = LLMTransport.jsonObject(from: argumentsJSON)
         switch name {
         case "shell_execute":
-            let command = ((args["command"] as? String) ?? "")
+            // Build 33: models sometimes send the command as
+            // "script" instead of the schema's "command" (seen
+            // on device, 7 failed retries). Accept both,
+            // "command" first.
+            var command = ((args["command"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if command.isEmpty {
+                command = ((args["script"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             guard !command.isEmpty else {
                 return ToolOutcome(text: "命令为空，未执行。", isError: true)
             }
