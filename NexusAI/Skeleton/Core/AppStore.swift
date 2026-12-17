@@ -429,6 +429,27 @@ final class AppStore {
         }
     }
 
+    /// Write one finished voice turn into the chat record as
+    /// user/assistant bubbles and persist it.
+    func appendVoiceTurn(sessionID: UUID, userText: String,
+                         modelText: String) {
+        guard let index = sessionIndex(sessionID) else { return }
+        if !userText.isEmpty {
+            sessions[index].messages.append(ChatMessage(
+                sessionID: sessionID, role: .user, content: userText))
+            if sessions[index].title == "新对话" {
+                sessions[index].title = String(userText.prefix(24))
+            }
+        }
+        if !modelText.isEmpty {
+            sessions[index].messages.append(ChatMessage(
+                sessionID: sessionID, role: .assistant,
+                content: modelText))
+        }
+        sessions[index].updatedAt = .now
+        persistSession(sessions[index])
+    }
+
     func session(for id: UUID) -> ChatSession? {
         sessions.first { $0.id == id }
     }

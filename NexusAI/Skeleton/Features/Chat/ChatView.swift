@@ -453,5 +453,11 @@ extension ChatView {
                 name: name, argumentsJSON: argumentsJSON)
             return (text: outcome.text, isError: outcome.isError)
         }
+        let sessionID = self.sessionID
+        voiceSession.onVoiceTurn = { userText, modelText in
+            store.appendVoiceTurn(sessionID: sessionID,
+                                  userText: userText,
+                                  modelText: modelText)
+        }
     }
 }

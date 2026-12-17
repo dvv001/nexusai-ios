@@ -82,6 +82,9 @@ final class VoiceLiveSession: ObservableObject {
     var toolDeclarationsProvider: (@MainActor () -> [[String: Any]])?
     var executeTool: (@MainActor (String, String) async
         -> (text: String, isError: Bool))?
+    /// One finished voice turn (user + model transcript), for
+    /// writing into the chat record. Injected by ChatView.
+    var onVoiceTurn: (@MainActor (String, String) -> Void)?
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var userTranscript = ""
@@ -106,6 +109,8 @@ final class VoiceLiveSession: ObservableObject {
     private var turnCompleteSeen = false
     private var awaitingNewModelTurn = false
     private var awaitingNewUserTurn = false
+    private var pendingUserText = ""
+    private var pendingModelText = ""
     private var pendingFrames = 0
     private var playbackRunning = false
     private var needsPrebuffer = true
@@ -152,6 +157,7 @@ final class VoiceLiveSession: ObservableObject {
     }
 
     func stop() {
+        flushVoiceTurn()
         stopped = true
         toolTask?.cancel()
         receiveTask?.cancel()
@@ -160,6 +166,18 @@ final class VoiceLiveSession: ObservableObject {
         task = nil
         stopAudio()
         if isActive { phase = .ended }
+    }
+
+    /// Hand one finished turn's transcripts to the chat record.
+    private func flushVoiceTurn() {
+        let user = pendingUserText.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        let model = pendingModelText.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        pendingUserText = ""
+        pendingModelText = ""
+        guard !user.isEmpty || !model.isEmpty else { return }
+        onVoiceTurn?(user, model)
     }
 
     private func resetTurnState() {
@@ -253,6 +271,8 @@ final class VoiceLiveSession: ObservableObject {
                         就立刻调用工具开始干，不要等他把话说完，也不要先复述一遍。\
                         干活时简短告诉用户正在做什么；工具结果回来后用一两句话汇报。\
                         危险或不可逆的操作（删除、发送、付款、改密码）先口头确认再执行。\
+                        查天气直接跑 apple-weather（裸跑就是用户当前位置，不要问城市、不要说读不到位置）；\
+                        查位置跑 apple-location。\
                         不知道就说不知道，不要编造。
                         """,
                     ]],
@@ -373,6 +393,7 @@ final class VoiceLiveSession: ObservableObject {
                 awaitingNewUserTurn = false
             }
             userTranscript += text
+            pendingUserText += text
         }
         if let output = content["outputTranscription"] as? [String: Any],
            let text = output["text"] as? String, !text.isEmpty {
@@ -381,6 +402,7 @@ final class VoiceLiveSession: ObservableObject {
                 awaitingNewModelTurn = false
             }
             modelTranscript += text
+            pendingModelText += text
         }
         if let turn = content["modelTurn"] as? [String: Any],
            let parts = turn["parts"] as? [[String: Any]] {
@@ -397,6 +419,7 @@ final class VoiceLiveSession: ObservableObject {
             // (updatePhase + completion handlers), and flush a
             // short reply that never reached the pre-buffer.
             turnCompleteSeen = true
+            flushVoiceTurn()
             modelTurnOpen = false
             awaitingNewModelTurn = true
             if pendingFrames > 0 && !playbackRunning {

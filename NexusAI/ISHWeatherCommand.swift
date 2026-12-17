@@ -220,7 +220,16 @@ import Foundation
                     // waits. didChangeAuthorization resumes the flow.
                     manager.requestWhenInUseAuthorization()
                 case .authorizedWhenInUse, .authorizedAlways:
-                    manager.requestLocation()
+                    // A recent cached fix is enough for weather
+                    // and avoids a cold requestLocation() failing
+                    // with locationUnknown (seen on the voice
+                    // path, where no typed request had warmed it).
+                    if let cached = manager.location,
+                       Date().timeIntervalSince(cached.timestamp) < 600 {
+                        finish(location: cached)
+                    } else {
+                        manager.requestLocation()
+                    }
                 default:
                     finish(error: Self.deniedError())
                 }
@@ -247,6 +256,13 @@ import Foundation
                              didFailWithError error: Error) {
             if let clError = error as? CLError, clError.code == .denied {
                 finish(error: Self.deniedError())
+            } else if let clError = error as? CLError,
+                      clError.code == .locationUnknown {
+                // Transient: requestLocation() commonly reports
+                // locationUnknown first, then delivers a fix.
+                // Keep waiting until the deadline instead of
+                // failing the whole weather query at once.
+                return
             } else {
                 finish(error: CommandError(
                     code: "not_available", exit: 4,
