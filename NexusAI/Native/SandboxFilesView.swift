@@ -363,10 +363,6 @@ private struct NXRowIcon: View {
     }
 }
 
-private func nxBytes(_ n: Int) -> String {
-    ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
-}
-
 /// Bounded ImageIO thumbnail decode (never full-resolution).
 private func sandboxThumbnail(atPath path: String,
                               maxPixel: Int) -> UIImage? {
