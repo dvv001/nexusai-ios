@@ -492,12 +492,17 @@ extension ChatView {
                          tool.parametersSchema)]
                 }
         }
+        let sessionID = self.sessionID
         voiceSession.executeTool = { name, argumentsJSON in
             let outcome = await ToolEngine.shared.executeRealTool(
                 name: name, argumentsJSON: argumentsJSON)
+            if !outcome.imagePaths.isEmpty {
+                store.appendToolImages(
+                    sessionID: sessionID,
+                    imagePaths: outcome.imagePaths)
+            }
             return (text: outcome.text, isError: outcome.isError)
         }
-        let sessionID = self.sessionID
         voiceSession.onVoiceTurn = { userText, modelText in
             store.appendVoiceTurn(sessionID: sessionID,
                                   userText: userText,

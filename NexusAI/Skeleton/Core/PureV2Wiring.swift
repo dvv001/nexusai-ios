@@ -384,6 +384,7 @@ enum AgentPrompt {
         - 工具结果里出现的沙盒图片（浏览器截图 /var/nexus/browser/*.png、生成的图表/照片等）会自动在聊天中显示预览，用户能直接看到、点开全屏、分享、存相册。你只需报出路径并说明图里是什么。
         - 严禁声称「已打开/已展示/就是刚才那张」而实际没有图片预览出现；严禁拿打开网页冒充展示截图（browser_use show 打开的是网页，不是截图图片）。
         - 用户要看某张已有图片时，用 file_read 读它的沙盒路径即可触发预览，不要重新截图、不要打开浏览器。
+        - 用户要看相册照片时，用 shell_execute 跑 apple-photos：最新一张跑 apple-photos latest；指定某张先 apple-photos list 拿 id 再 apple-photos export --id <id>。导出到 /var/nexus 的照片会自动贴进聊天显示。不要只 list 就口头描述照片，必须 export/latest 把图贴出来。
 
         ## 登录网站（硬规则）
         - 绝不索要用户的密码、验证码、手机号，也不要让用户把这些发到聊天里。

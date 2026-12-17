@@ -53,8 +53,18 @@ struct MessageBubbleView: View {
                 }
 
                 if !message.attachments.isEmpty {
-                    AttachmentChips(records: message.attachments)
-                        .allowsHitTesting(!selectionActive)
+                    if message.role == .tool {
+                        // Tool-produced images (photos, screenshots)
+                        // show as big inline previews, tap fullscreen.
+                        SandboxImagePreviews(
+                            paths: message.attachments
+                                .filter { $0.kind == "image" }
+                                .map { $0.guestPath })
+                            .allowsHitTesting(!selectionActive)
+                    } else {
+                        AttachmentChips(records: message.attachments)
+                            .allowsHitTesting(!selectionActive)
+                    }
                 }
 
                 if let quote = message.quoteText, !quote.isEmpty,

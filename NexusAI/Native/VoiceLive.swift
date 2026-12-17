@@ -275,6 +275,9 @@ final class VoiceLiveSession: ObservableObject {
                         每个工具调用必须带 tool_title（给用户看的简短标题）。\
                         查天气直接用 shell_execute 跑 apple-weather（裸跑就是用户当前位置，不要问城市、不要说读不到位置）；\
                         查位置用 shell_execute 跑 apple-location。\
+                        用户要看相册照片时用 shell_execute 跑 apple-photos latest（最新一张），\
+                        或先 apple-photos list 拿 id 再 apple-photos export --id <id>；\
+                        导出的照片会自动贴进聊天显示，不要只口头描述。\
                         需要真实数据时必须调用工具，不要口头编造结果。\
                         不知道就说不知道，不要编造。
                         """,

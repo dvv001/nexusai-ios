@@ -495,6 +495,35 @@ final class AppStore {
         persistSession(sessions[index])
     }
 
+    /// Voice tool produced sandbox images (e.g. apple-photos
+    /// export): post them into the chat as an image message so
+    /// the user actually sees the photo, and persist it.
+    func appendToolImages(sessionID: UUID, imagePaths: [String]) {
+        guard !imagePaths.isEmpty,
+              let index = sessionIndex(sessionID) else { return }
+        sessions[index].messages.append(ChatMessage(
+            sessionID: sessionID, role: .tool, content: "",
+            attachments: Self.imageAttachmentRecords(
+                sessionID: sessionID, paths: imagePaths)))
+        sessions[index].updatedAt = .now
+        persistSession(sessions[index])
+    }
+
+    private static func imageAttachmentRecords(
+        sessionID: UUID, paths: [String]
+    ) -> [AttachmentRecord] {
+        paths.map { path in
+            AttachmentRecord(
+                sessionID: sessionID, sha256: "",
+                filename: (path as NSString).lastPathComponent,
+                mimeType: UTType(filenameExtension:
+                    (path as NSString).pathExtension)?
+                    .preferredMIMEType ?? "image/png",
+                byteSize: 0, relativePath: "", guestPath: path,
+                kind: "image")
+        }
+    }
+
     func session(for id: UUID) -> ChatSession? {
         sessions.first { $0.id == id }
     }
@@ -1490,16 +1519,8 @@ extension AppStore {
                     status != "error" && status != "blocked"
             }
         }
-        let attachments = imagePaths.map { path in
-            AttachmentRecord(
-                sessionID: sessionID, sha256: "",
-                filename: (path as NSString).lastPathComponent,
-                mimeType: UTType(filenameExtension:
-                    (path as NSString).pathExtension)?
-                    .preferredMIMEType ?? "image/png",
-                byteSize: 0, relativePath: "", guestPath: path,
-                kind: "image")
-        }
+        let attachments = Self.imageAttachmentRecords(
+            sessionID: sessionID, paths: imagePaths)
         sessions[index].messages.append(ChatMessage(
             sessionID: sessionID, role: .tool, content: text,
             attachments: attachments,
