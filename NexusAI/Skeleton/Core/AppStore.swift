@@ -104,13 +104,15 @@ final class AppStore {
         await wireContextProviders()
         do {
             try await sqlite.openIfNeeded()
-            // v2 flag: build 32 set "pureV2Migrated" even when the
-            // legacy file failed to decode (all-or-nothing decode,
-            // error swallowed), so migration never re-ran and old
-            // sessions stayed missing. The versioned flag forces
-            // one re-run with the tolerant merge below.
+            // v3 flag: build 32 set "pureV2Migrated" even when the
+            // legacy file failed to decode, and build 34's v2
+            // re-run could still mark done after decoding zero
+            // sessions without logging. The versioned flag forces
+            // one more re-run; migrateLegacyData now logs what it
+            // found and only marks done when sessions decoded
+            // (or the legacy file is genuinely absent).
             let migrated = (try? await sqlite.getSetting(
-                "pureV2MigratedV2", as: Bool.self)) ?? nil
+                "pureV2MigratedV3", as: Bool.self)) ?? nil
             if migrated == true {
                 await loadFromSQLite()
             } else {
@@ -248,9 +250,20 @@ final class AppStore {
         // Legacy store.json settings + sessions. Settings only
         // on the very first migration; sessions merge on every
         // re-run (deterministic UUIDs dedupe, newer row wins).
-        var legacyFileHandled = !legacyStoreFileExists()
+        let legacyExists = legacyStoreFileExists()
+        let legacySize = (try? FileManager.default.attributesOfItem(
+            atPath: legacyStoreFileURL().path)[.size] as? NSNumber)?
+            .intValue ?? 0
+        log("info", "旧会话迁移检查：store.json 存在=\(legacyExists)，大小=\(legacySize) 字节")
+        var legacyFileHandled = !legacyExists
+        var legacyDecodedSessions = -1
         if let legacy = loadLegacyStoreFile() {
-            legacyFileHandled = true
+            legacyDecodedSessions = legacy.sessions.count
+            log("info", "旧 store.json 解出 \(legacy.sessions.count) 个会话")
+            // Zero decoded sessions from an existing file is not
+            // "done": leave the flag unset so the next launch
+            // retries instead of silently losing old sessions.
+            legacyFileHandled = !legacy.sessions.isEmpty
             if !alreadyMigrated {
                 applyLegacySettings(legacy)
             }
@@ -276,6 +289,9 @@ final class AppStore {
         if legacyFileHandled {
             try? await sqlite.setSetting("pureV2Migrated", value: true)
             try? await sqlite.setSetting("pureV2MigratedV2", value: true)
+            try? await sqlite.setSetting("pureV2MigratedV3", value: true)
+        } else if legacyDecodedSessions == 0 {
+            log("error", "旧 store.json 存在但解出 0 个会话，未置迁移完成标志，下次启动重试")
         } else {
             log("error", "旧 store.json 存在但解析失败，旧会话未迁移，下次启动重试")
         }

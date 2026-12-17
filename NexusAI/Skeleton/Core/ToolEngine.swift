@@ -121,7 +121,7 @@ actor ToolEngine {
             name: "shell_execute",
             description: "在 Alpine Linux 沙盒里执行 shell 命令。原生能力都是命令：apple-weather（天气，裸跑按定位）、apple-calendar list、apple-reminders list、apple-contacts、apple-speak \"文字\"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-music、apple-vision ocr/classify <图片路径>、apple-health、apple-home、apple-maps、apple-alarm、apple-bluetooth、apple-listen、apple-nfc、ffmpeg、minis-browser-use navigate <url> / screenshot / snapshot、apple-drive（网盘）、nexus-proxy。每个命令加 --help 看用法。工作区 /var/nexus 持久化。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题，5-10 个字，如「获取当前天气」"},\
             "command":{"type":"string","description":"要执行的 shell 命令"},\
             "timeout_seconds":{"type":"number","description":"超时秒数，默认 120，上限 300"}},\
@@ -131,7 +131,7 @@ actor ToolEngine {
             name: "file_read",
             description: "读取沙盒里的文本文件（如 /var/nexus/...）。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
             "path":{"type":"string","description":"文件路径"}},\
             "required":["tool_title","path"]}
@@ -140,7 +140,7 @@ actor ToolEngine {
             name: "file_write",
             description: "把文本写入沙盒文件（覆盖），父目录自动创建。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
             "path":{"type":"string","description":"文件路径"},\
             "content":{"type":"string","description":"文件内容"}},\
@@ -150,7 +150,7 @@ actor ToolEngine {
             name: "browser_use",
             description: "操作内置浏览器：navigate 打开网址，snapshot 看页面结构，screenshot 截图存 /var/nexus/browser/，click/type/fill 需先 snapshot 拿 ref，show 把浏览器打开给用户看/登录。需要登录时不要索要密码/验证码/手机号，引导用户点「+」→「打开浏览器」自己登录。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
             "action":{"type":"string","description":"navigate|snapshot|screenshot|click|type|fill|extract|tabs|back|forward|reload|show|hide"},\
             "url":{"type":"string","description":"navigate 时的网址"},\
@@ -161,7 +161,7 @@ actor ToolEngine {
             name: "memory_write",
             description: "把一条长期记忆存下来（用户偏好、重要事实），以后对话可读。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
             "text":{"type":"string","description":"要记住的内容，一句话"}},\
             "required":["tool_title","text"]}
@@ -170,7 +170,7 @@ actor ToolEngine {
             name: "memory_get",
             description: "读取全部长期记忆。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"}},\
             "required":["tool_title"]}
             """),
@@ -178,7 +178,7 @@ actor ToolEngine {
             name: "schedule_task",
             description: "建定时任务：每天（或指定星期）hour:minute 执行 prompt（到点发通知并排队运行）。weekdays 用 1=周日…7=周六，省略表示每天。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
             "title":{"type":"string","description":"任务名"},\
             "prompt":{"type":"string","description":"到点要执行的任务描述"},\
@@ -191,7 +191,7 @@ actor ToolEngine {
             name: "ask_user",
             description: "信息不足、必须由用户决定时，向用户提问并结束本轮。",
             parametersSchemaJSON: """
-            {"type":"object","properties":\
+            {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
             "question":{"type":"string","description":"要问用户的问题"}},\
             "required":["tool_title","question"]}

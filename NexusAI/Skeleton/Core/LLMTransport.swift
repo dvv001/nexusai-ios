@@ -1371,7 +1371,14 @@ extension LLMTransport {
     static func jsonObject(from string: String) -> [String: Any] {
         guard let data = string.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data),
-              let dict = obj as? [String: Any] else { return [:] }
+              let dict = obj as? [String: Any] else {
+            // Never swallow silently: an invalid tool schema once
+            // degraded to empty parameters and the voice model
+            // stopped calling tools altogether (build 34).
+            NSLog("[NexusAI] jsonObject 解析失败，返回空字典：%@",
+                  String(string.prefix(200)))
+            return [:]
+        }
         return dict
     }
 

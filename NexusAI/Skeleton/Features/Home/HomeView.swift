@@ -107,7 +107,7 @@ private struct SessionRowView: View {
                         .font(.body.weight(.semibold))
                         .lineLimit(1)
                     Spacer()
-                    Text(session.updatedAt, style: .relative)
+                    Text(Self.fixedTime(session.updatedAt))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -119,5 +119,33 @@ private struct SessionRowView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    /// Fixed timestamp (no per-second relative ticking):
+    /// today "今天 04:57", this week "周四 04:57",
+    /// older "12月15日".
+    private static func fixedTime(_ date: Date) -> String {
+        let cal = Calendar.current
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        if cal.isDateInToday(date) {
+            fmt.dateFormat = "HH:mm"
+            return "今天 " + fmt.string(from: date)
+        }
+        let days = cal.dateComponents(
+            [.day],
+            from: cal.startOfDay(for: date),
+            to: cal.startOfDay(for: Date())).day ?? 99
+        if days >= 0 && days < 7 {
+            fmt.dateFormat = "EEE HH:mm"
+            return fmt.string(from: date)
+        }
+        if cal.component(.year, from: date)
+            == cal.component(.year, from: Date()) {
+            fmt.dateFormat = "M月d日"
+        } else {
+            fmt.dateFormat = "yyyy年M月d日"
+        }
+        return fmt.string(from: date)
     }
 }
