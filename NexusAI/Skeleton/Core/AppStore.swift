@@ -45,6 +45,9 @@ final class AppStore {
     var floatingShellCommand: String?
     var floatingShellOutput: String = ""
     var floatingShellStartedAt: Date?
+    /// Set when the /shell command finishes; the card timer
+    /// freezes at the total elapsed time (build 36).
+    var floatingShellFinishedAt: Date?
 
     // Full-screen terminal history (command mode)
     var terminalLog: String =
@@ -741,6 +744,7 @@ extension AppStore {
         floatingShellCommand = command
         floatingShellOutput = ""
         floatingShellStartedAt = .now
+        floatingShellFinishedAt = nil
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -754,6 +758,7 @@ extension AppStore {
                 floatingShellOutput = "[error] \(error.localizedDescription)"
                 log("error", error.localizedDescription)
             }
+            floatingShellFinishedAt = .now
         }
     }
 

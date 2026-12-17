@@ -22,18 +22,25 @@ struct RootView: View {
                     ChatView(sessionID: sessionID)
                 }
         }
+        // Sheets/covers are separate presentation contexts and do
+        // not inherit the root preferredColorScheme, so each one
+        // re-applies the appearance (build 36: settings stayed
+        // dark when light/system was chosen).
         .sheet(isPresented: $store.isShowingSettings) {
             NavigationStack {
                 SettingsView()
             }
+            .preferredColorScheme(store.appearance.colorScheme)
         }
         .sheet(isPresented: $store.isShowingSandboxFiles) {
             NavigationStack {
                 SandboxView()
             }
+            .preferredColorScheme(store.appearance.colorScheme)
         }
         .fullScreenCover(isPresented: $store.isShowingTerminal) {
             TerminalView()
+                .preferredColorScheme(store.appearance.colorScheme)
         }
         .onAppear {
             ISHInbox.shared.onNativePrompt = { text in

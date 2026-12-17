@@ -40,6 +40,52 @@ struct ChatView: View {
         }
     }
 
+    /// New-chat empty state (build 36): sparkle icon over a
+    /// plain command cheat-sheet, no title text. Every apple-*
+    /// row is a registered offload command (ISHKernelBridge).
+    private var emptyStateCommands: some View {
+        let rows: [(String, String)] = [
+            ("apple-weather", "当前位置天气"),
+            ("apple-location", "我在哪里"),
+            ("apple-calendar", "日历"),
+            ("apple-reminders", "提醒事项"),
+            ("apple-contacts", "通讯录"),
+            ("apple-speak 你好", "朗读"),
+            ("apple-clipboard", "剪贴板"),
+            ("uname -a", "系统信息"),
+            ("ls / pwd / cd", "文件目录"),
+            ("python3 / node", "跑脚本"),
+            ("apk add 包名", "装软件"),
+            ("curl 网址", "抓网页"),
+            ("git clone", "拉代码"),
+        ]
+        return VStack(spacing: 18) {
+            Image(systemName: "sparkle")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(rows, id: \.0) { row in
+                    HStack(spacing: 8) {
+                        Text(row.0)
+                            .font(.caption.monospaced())
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Color.secondary.opacity(0.15),
+                                in: RoundedRectangle(cornerRadius: 6))
+                        Text(row.1)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Text("输入 /shell 空格加命令直接跑，如 /shell uname -a")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -60,12 +106,8 @@ struct ChatView: View {
                             .id(message.id)
                         }
                     } else {
-                        ContentUnavailableView(
-                            "问我任何事",
-                            systemImage: "sparkle",
-                            description: Text("支持附件、语音边听边干，或输入 /shell uname -a 测试沙盒命令。")
-                        )
-                        .padding(.top, 48)
+                        emptyStateCommands
+                            .padding(.top, 32)
                     }
 
                     if let cmd = store.floatingShellCommand,
@@ -73,11 +115,13 @@ struct ChatView: View {
                         FloatingTerminalView(
                             command: cmd,
                             output: store.floatingShellOutput,
-                            startedAt: started
+                            startedAt: started,
+                            finishedAt: store.floatingShellFinishedAt
                         ) {
                             store.floatingShellCommand = nil
                             store.floatingShellOutput = ""
                             store.floatingShellStartedAt = nil
+                            store.floatingShellFinishedAt = nil
                         }
                     }
                 }

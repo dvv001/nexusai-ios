@@ -4,6 +4,9 @@ struct FloatingTerminalView: View {
     let command: String
     let output: String
     let startedAt: Date
+    /// Non-nil once the command has finished: the timer stops
+    /// and shows the total elapsed time instead of ticking on.
+    let finishedAt: Date?
     let onClose: () -> Void
 
     var body: some View {
@@ -14,11 +17,18 @@ struct FloatingTerminalView: View {
                     .lineLimit(1)
                     .foregroundStyle(.white)
                 Spacer()
-                TimelineView(.periodic(from: startedAt, by: 0.2)) { context in
-                    let elapsed = max(0, context.date.timeIntervalSince(startedAt))
-                    Text(String(format: "%.1fs", elapsed))
+                if let finishedAt {
+                    Text(String(format: "%.1fs",
+                                max(0, finishedAt.timeIntervalSince(startedAt))))
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.teal)
+                } else {
+                    TimelineView(.periodic(from: startedAt, by: 0.2)) { context in
+                        let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+                        Text(String(format: "%.1fs", elapsed))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.teal)
+                    }
                 }
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")

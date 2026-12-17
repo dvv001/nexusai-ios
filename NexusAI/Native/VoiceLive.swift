@@ -934,7 +934,7 @@ struct VoiceLiveBar: View {
         switch session.phase {
         case .idle: return "准备中…"
         case .connecting: return "连接中…"
-        case .listening: return "在听，说吧（可插话）"
+        case .listening: return "在听，说吧"
         case .speaking: return "NexusAI 正在说"
         case .tool(let title): return "正在干：\(title)"
         case .failed(let message): return message
