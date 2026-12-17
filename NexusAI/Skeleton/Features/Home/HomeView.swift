@@ -101,14 +101,6 @@ private struct SessionRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14))
-                    .frame(width: 40, height: 40)
-                Text(String(session.title.prefix(1)))
-                    .font(.headline)
-                    .foregroundStyle(Color.accentColor)
-            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(session.title)
