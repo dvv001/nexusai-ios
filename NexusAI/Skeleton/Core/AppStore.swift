@@ -158,36 +158,36 @@ final class AppStore {
     private func loadFromSQLite() async {
         sessions = (try? await sqlite.fetchSessions()) ?? []
         if let value = try? await sqlite.getSetting(
-            "providers", as: [ProviderPreset].self), let value,
+            "providers", as: [ProviderPreset].self),
            !value.isEmpty {
             providers = value
         }
         if let value = try? await sqlite.getSetting(
-            "activeProviderID", as: String.self), let value {
+            "activeProviderID", as: String.self) {
             activeProviderID = value
         }
         if let value = try? await sqlite.getSetting(
-            "appearance", as: AppearanceMode.self), let value {
+            "appearance", as: AppearanceMode.self) {
             appearance = value
         }
         if let value = try? await sqlite.getSetting(
-            "soulPrompt", as: String.self), let value {
+            "soulPrompt", as: String.self) {
             soulPrompt = value
         }
         if let value = try? await sqlite.getSetting(
-            "memories", as: [MemoryEntry].self), let value {
+            "memories", as: [MemoryEntry].self) {
             memories = value
         }
         if let value = try? await sqlite.getSetting(
-            "envVars", as: [String: String].self), let value {
+            "envVars", as: [String: String].self) {
             envVars = value
         }
         if let value = try? await sqlite.getSetting(
-            "usageDays", as: [UsageDay].self), let value {
+            "usageDays", as: [UsageDay].self) {
             usageDays = value
         }
         if let value = try? await sqlite.getSetting(
-            "logs", as: [LogEntry].self), let value {
+            "logs", as: [LogEntry].self) {
             logs = value
         }
     }

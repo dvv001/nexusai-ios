@@ -1859,7 +1859,7 @@ extension LLMTransport {
             // Gemini may put the signature on the delta itself
             // (text part) before the tool call arrives; stash it
             // for the first call that lacks one.
-            if let signature = LLMTransport.LLMTransport.thoughtSignature(in: delta) {
+            if let signature = LLMTransport.thoughtSignature(in: delta) {
                 pendingThoughtSignature = signature
             }
             if let calls = delta["tool_calls"] as? [[String: Any]] {
@@ -1870,7 +1870,7 @@ extension LLMTransport {
                     if let id = call["id"] as? String, !id.isEmpty {
                         current.id = id
                     }
-                    if let signature = LLMTransport.LLMTransport.thoughtSignature(in: call) {
+                    if let signature = LLMTransport.thoughtSignature(in: call) {
                         current.thoughtSignature = signature
                     } else if current.thoughtSignature.isEmpty,
                               let pending = pendingThoughtSignature {
