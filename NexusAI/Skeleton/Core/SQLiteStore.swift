@@ -291,6 +291,23 @@ actor SQLiteStore {
         }
     }
 
+    /// Delete every session row (messages cascade via the
+    /// foreign key, PRAGMA foreign_keys = ON) plus attachment
+    /// metadata rows. kv_settings (providers/Key, appearance,
+    /// migration flags) and sandbox files are untouched.
+    func deleteAllSessions() throws {
+        try openIfNeeded()
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            try execute("DELETE FROM attachments;")
+            try execute("DELETE FROM sessions;")
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
     func databaseFileSizeBytes() -> Int64 {
         let attrs = try? FileManager.default
             .attributesOfItem(atPath: dbURL.path)

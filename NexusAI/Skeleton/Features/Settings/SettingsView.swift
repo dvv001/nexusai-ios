@@ -8,6 +8,7 @@ struct SettingsView: View {
     @State private var storageLabel = "计算中…"
     @State private var backupPreview: String?
     @State private var testResult: String?
+    @State private var showClearSessionsConfirm = false
 
     var body: some View {
         @Bindable var store = store
@@ -76,6 +77,28 @@ struct SettingsView: View {
                     Text(backupPreview)
                         .font(.caption)
                         .foregroundStyle(.green)
+                }
+                Button(role: .destructive) {
+                    showClearSessionsConfirm = true
+                } label: {
+                    Text("清空全部会话（\(store.sessions.count) 条）")
+                        .foregroundStyle(.red)
+                }
+                .disabled(store.sessions.isEmpty)
+                .confirmationDialog(
+                    "清空全部会话？",
+                    isPresented: $showClearSessionsConfirm,
+                    titleVisibility: .visible
+                ) {
+                    Button("清空全部会话", role: .destructive) {
+                        store.clearAllSessions()
+                        Task {
+                            storageLabel = await store.storageSizeLabel()
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("将删除全部 \(store.sessions.count) 条会话及其消息，不可恢复。模型 Key、设置和沙盒文件不受影响。")
                 }
             }
 

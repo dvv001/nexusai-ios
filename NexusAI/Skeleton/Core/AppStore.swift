@@ -448,6 +448,32 @@ final class AppStore {
         }
     }
 
+    /// Clear every session for real (build 36): stop any
+    /// running turn, drop the in-memory list (home list
+    /// refreshes immediately) and delete all session rows from
+    /// SQLite on the persist chain, so queued upserts land
+    /// first and cannot resurrect cleared sessions. Providers/
+    /// Key, settings, memories and sandbox files are untouched;
+    /// the migration flag stays set, so legacy store.json is
+    /// not re-imported on next launch.
+    func clearAllSessions() {
+        if let runningSessionID { stopStreaming(in: runningSessionID) }
+        promptQueue.removeAll()
+        sessions = []
+        navigationPath = []
+        let sqlite = self.sqlite
+        let previous = persistChain
+        persistChain = Task {
+            await previous?.value
+            do {
+                try await sqlite.deleteAllSessions()
+                log("info", "已清空全部会话（SQLite sessions 表）")
+            } catch {
+                log("error", "清空会话失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
     /// Write one finished voice turn into the chat record as
     /// user/assistant bubbles and persist it.
     func appendVoiceTurn(sessionID: UUID, userText: String,
