@@ -39,6 +39,7 @@ targets:
           - "Native/SettingsView.swift"
           - "Native/TerminalView.swift"
           - "Native/Transport.swift"  # retired 2026-12-18: chat main path fully on v2 LLMTransport
+          - "Skeleton/Core/Models.swift"  # renamed SkeletonModels.swift (duplicate filename with Native/Models.swift)
       # Batch D: share-handoff model compiled into BOTH app and share
       # extension (Minis pattern: shared file listed in two targets, no
       # shared framework). Explicit single-file path so the NexusAI/
