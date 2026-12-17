@@ -220,7 +220,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "3.0"
-        CURRENT_PROJECT_VERSION: "33"
+        CURRENT_PROJECT_VERSION: "34"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -296,6 +296,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "3.0"
-        CURRENT_PROJECT_VERSION: "33"
+        CURRENT_PROJECT_VERSION: "34"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"

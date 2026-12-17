@@ -104,8 +104,13 @@ final class AppStore {
         await wireContextProviders()
         do {
             try await sqlite.openIfNeeded()
+            // v2 flag: build 32 set "pureV2Migrated" even when the
+            // legacy file failed to decode (all-or-nothing decode,
+            // error swallowed), so migration never re-ran and old
+            // sessions stayed missing. The versioned flag forces
+            // one re-run with the tolerant merge below.
             let migrated = (try? await sqlite.getSetting(
-                "pureV2Migrated", as: Bool.self)) ?? nil
+                "pureV2MigratedV2", as: Bool.self)) ?? nil
             if migrated == true {
                 await loadFromSQLite()
             } else {
@@ -197,6 +202,17 @@ final class AppStore {
     /// session), written into v2 SQLite. store.json is kept.
     private func migrateLegacyData() async {
         var byID: [UUID: ChatSession] = [:]
+        var changedIDs: Set<UUID> = []
+
+        // Sessions already in SQLite (created on build 32/33, or
+        // migrated earlier) are the base; legacy data only adds
+        // or updates, never replaces a newer row. Settings are
+        // loaded first so a re-run does not clobber changes the
+        // user made after the first migration.
+        let alreadyMigrated = ((try? await sqlite.getSetting(
+            "pureV2Migrated", as: Bool.self)) ?? nil) == true
+        await loadFromSQLite()
+        for session in sessions { byID[session.id] = session }
 
         // Legacy SQLite payloads (pre-v2 rows).
         if let raws = try? await sqlite.fetchRawSessionPayloads() {
@@ -209,7 +225,9 @@ final class AppStore {
                         try? decoder.decode(ChatMessage.self,
                                             from: Data($0.utf8))
                     }
-                    byID[session.id] = session
+                    if byID[session.id] == nil {
+                        byID[session.id] = session
+                    }
                 } else if var legacy = try? JSONDecoder().decode(
                     LegacySession.self, from: Data(raw.sessionJSON.utf8)) {
                     legacy.messages = raw.messageJSONs.compactMap {
@@ -217,32 +235,52 @@ final class AppStore {
                             LegacyMessage.self, from: Data($0.utf8))
                     }
                     let converted = PureV2Migration.convert(legacy)
+                    if let existing = byID[converted.id],
+                       existing.updatedAt >= converted.updatedAt {
+                        continue
+                    }
                     byID[converted.id] = converted
+                    changedIDs.insert(converted.id)
                 }
             }
         }
 
-        // Legacy store.json settings + sessions.
+        // Legacy store.json settings + sessions. Settings only
+        // on the very first migration; sessions merge on every
+        // re-run (deterministic UUIDs dedupe, newer row wins).
+        var legacyFileHandled = !legacyStoreFileExists()
         if let legacy = loadLegacyStoreFile() {
-            applyLegacySettings(legacy)
+            legacyFileHandled = true
+            if !alreadyMigrated {
+                applyLegacySettings(legacy)
+            }
             for legacySession in legacy.sessions {
                 let converted = PureV2Migration.convert(legacySession)
                 if let existing = byID[converted.id],
-                   existing.updatedAt > converted.updatedAt {
+                   existing.updatedAt >= converted.updatedAt {
                     continue
                 }
                 byID[converted.id] = converted
+                changedIDs.insert(converted.id)
             }
         }
 
         sessions = byID.values.sorted { $0.updatedAt > $1.updatedAt }
-        for session in sessions {
+        for session in sessions where changedIDs.contains(session.id) {
             try? await sqlite.upsertSession(session)
         }
         await persistSettings()
-        try? await sqlite.setSetting("pureV2Migrated", value: true)
-        if !sessions.isEmpty {
-            log("info", "已迁移 \(sessions.count) 个旧会话到 SQLite（旧 store.json 保留作备份）")
+        // Only mark done when the legacy file was actually read
+        // (or genuinely absent); a decode failure retries next
+        // launch instead of silently losing the old sessions.
+        if legacyFileHandled {
+            try? await sqlite.setSetting("pureV2Migrated", value: true)
+            try? await sqlite.setSetting("pureV2MigratedV2", value: true)
+        } else {
+            log("error", "旧 store.json 存在但解析失败，旧会话未迁移，下次启动重试")
+        }
+        if !changedIDs.isEmpty {
+            log("info", "已迁移 \(changedIDs.count) 个旧会话到 SQLite（旧 store.json 保留作备份）")
         }
     }
 
@@ -265,16 +303,56 @@ final class AppStore {
         }
     }
 
-    private func loadLegacyStoreFile() -> LegacyPersistedState? {
+    private func legacyStoreFileURL() -> URL {
         let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask)
             .first ?? FileManager.default.temporaryDirectory
-        let url = base.appendingPathComponent("NexusAI",
-                                              isDirectory: true)
+        return base.appendingPathComponent("NexusAI",
+                                           isDirectory: true)
             .appendingPathComponent("store.json")
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(LegacyPersistedState.self,
-                                         from: data)
+    }
+
+    private func legacyStoreFileExists() -> Bool {
+        FileManager.default.fileExists(
+            atPath: legacyStoreFileURL().path)
+    }
+
+    private func loadLegacyStoreFile() -> LegacyPersistedState? {
+        guard let data = try? Data(contentsOf: legacyStoreFileURL())
+        else { return nil }
+        if let state = try? JSONDecoder().decode(
+            LegacyPersistedState.self, from: data) {
+            return state
+        }
+        // Tolerant fallback: one malformed field (usage, logs,
+        // a single session/message) must not lose every old
+        // session. Decode sessions one by one, keep what parses.
+        guard let root = (try? JSONSerialization.jsonObject(
+            with: data)) as? [String: Any] else { return nil }
+        var state = LegacyPersistedState()
+        if let rawSessions = root["sessions"] as? [Any] {
+            state.sessions = rawSessions.compactMap { item in
+                guard let itemData = try? JSONSerialization.data(
+                    withJSONObject: item) else { return nil }
+                return try? JSONDecoder().decode(
+                    LegacySession.self, from: itemData)
+            }
+        }
+        if let rawProviders = root["providers"] as? [Any] {
+            state.providers = rawProviders.compactMap { item in
+                guard let itemData = try? JSONSerialization.data(
+                    withJSONObject: item) else { return nil }
+                return try? JSONDecoder().decode(
+                    LegacyProvider.self, from: itemData)
+            }
+        }
+        state.activeProviderId = root["activeProviderId"] as? String ?? ""
+        state.soul = root["soul"] as? String ?? ""
+        state.memories = root["memories"] as? [String] ?? []
+        state.envVars = root["envVars"] as? [String: String] ?? [:]
+        state.appearance = root["appearance"] as? String ?? "system"
+        state.logs = root["logs"] as? [String] ?? []
+        return state
     }
 
     // MARK: - Persistence
