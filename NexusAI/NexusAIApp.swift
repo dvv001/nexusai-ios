@@ -37,14 +37,23 @@ final class NexusAppDelegate: NSObject, UIApplicationDelegate,
 struct NexusAIApp: App {
     @UIApplicationDelegateAdaptor(NexusAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
+    // Full skeleton swap: skeleton @Observable AppStore over the
+    // real sandbox bridge (no MockSandboxBridge anywhere).
+    @State private var store = AppStore(bridge: RealSandboxBridge())
 
     var body: some Scene {
         WindowGroup {
             RootView()
+                .environment(store)
+                .environmentObject(AgentEngine.shared)
+                .preferredColorScheme(store.appearance.colorScheme)
+                .task {
+                    await store.bootstrap()
+                }
                 // nexusai:// URL scheme (Batch D): prompt / shell / share
                 // deep links land in ISHInbox; see ISHInbox.handle(url:).
                 .onOpenURL { url in
-                    _ = ISHInbox.shared.handle(url: url)
+                    store.handleIncomingURL(url)
                 }
         }
         .onChange(of: scenePhase) { phase in

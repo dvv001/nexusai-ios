@@ -329,12 +329,12 @@ final class AgentEngine: ObservableObject {
                          attachments: [AttachmentRef], images: [Data],
                          quoteText: String? = nil,
                          quoteRole: String? = nil) async {
-        let store = AppStore.shared
+        let store = EngineStore.shared
         let loaded = store.session(id: sessionId)
-        var session = loaded ?? ChatSession(
+        var session = loaded ?? EngineSession(
             id: sessionId, title: "新对话",
-            createdAt: ChatSession.nowMs(),
-            updatedAt: ChatSession.nowMs(), messages: [])
+            createdAt: EngineSession.nowMs(),
+            updatedAt: EngineSession.nowMs(), messages: [])
         // Merge baseline for persist(): what the store held when
         // the turn started.
         persistBaseMessageIds = Set(session.messages.map { $0.id })
@@ -363,10 +363,10 @@ final class AgentEngine: ObservableObject {
         }
 
         // Persist the user message first (incremental save #1).
-        let userMessage = ChatMessage(
+        let userMessage = EngineMessage(
             id: UUID().uuidString, role: "user", text: userText,
             toolCalls: [], toolCallId: nil, toolName: nil,
-            createdAt: ChatSession.nowMs(), attachments: attachments,
+            createdAt: EngineSession.nowMs(), attachments: attachments,
             quoteText: quoteText, quoteRole: quoteRole)
         session.messages.append(userMessage)
         if session.title.isEmpty || session.title == "新对话" {
@@ -380,7 +380,7 @@ final class AgentEngine: ObservableObject {
                                 text: "还没有配置模型服务商，请先在设置里添加一个（接口地址、模型、API Key）。")
             return
         }
-        let apiKey = KeychainStore.get(providerId: provider.id) ?? ""
+        let apiKey = EngineKeychain.get(providerId: provider.id) ?? ""
         guard !apiKey.trimmingCharacters(in: .whitespaces).isEmpty else {
             finishWithAssistant(&session,
                                 text: "「\(provider.name)」还没有填写 API Key，请先在设置里配置。")
@@ -679,10 +679,10 @@ final class AgentEngine: ObservableObject {
                     thoughtSignature: call.thoughtSignature.isEmpty
                         ? nil : call.thoughtSignature)
             }
-            session.messages.append(ChatMessage(
+            session.messages.append(EngineMessage(
                 id: assistantMessageId, role: "assistant", text: response.text,
                 toolCalls: records, toolCallId: nil, toolName: nil,
-                createdAt: ChatSession.nowMs(), attachments: []))
+                createdAt: EngineSession.nowMs(), attachments: []))
             var assistantWire = WireMessage(
                 role: "assistant", text: response.text,
                 toolCalls: response.toolCalls)
@@ -1018,8 +1018,8 @@ final class AgentEngine: ObservableObject {
     /// `force` writes immediately (step end / turn end) and its
     /// real result is awaited via saveAsync(); the per-tool-
     /// result saves are debounced through the store.
-    private func persist(_ session: inout ChatSession, force: Bool = false) {
-        let store = AppStore.shared
+    private func persist(_ session: inout EngineSession, force: Bool = false) {
+        let store = EngineStore.shared
         if persistSessionDeleted { return }
         guard let current = store.session(id: session.id) else {
             if persistBaseExisted || !persistWrittenMessageIds.isEmpty {
@@ -1029,7 +1029,7 @@ final class AgentEngine: ObservableObject {
                 return
             }
             // Brand-new session: first write.
-            session.updatedAt = ChatSession.nowMs()
+            session.updatedAt = EngineSession.nowMs()
             store.upsertSession(session)
             persistWrittenMessageIds = Set(
                 session.messages.map { $0.id })
@@ -1088,7 +1088,7 @@ final class AgentEngine: ObservableObject {
                 persistWrittenMessageIds.insert(message.id)
             }
         }
-        merged.updatedAt = ChatSession.nowMs()
+        merged.updatedAt = EngineSession.nowMs()
         store.upsertSession(merged)
         if let stored = store.session(id: session.id) {
             session = stored
@@ -1105,7 +1105,7 @@ final class AgentEngine: ObservableObject {
     /// baseline. updateValue (not subscript assignment) so a
     /// nil reaction is stored as a known baseline instead of
     /// removing the key.
-    private func snapshotPersistReactions(_ messages: [ChatMessage]) {
+    private func snapshotPersistReactions(_ messages: [EngineMessage]) {
         persistBaseReactions = [:]
         for message in messages {
             persistBaseReactions.updateValue(
@@ -1114,7 +1114,7 @@ final class AgentEngine: ObservableObject {
     }
 
     private func saveAfterPersist(force: Bool) {
-        let store = AppStore.shared
+        let store = EngineStore.shared
         if force {
             // save(force:) only reports acceptance — the write
             // lands async on the store's serial writer queue, so
@@ -1142,33 +1142,33 @@ final class AgentEngine: ObservableObject {
         }
     }
 
-    private func finishWithAssistant(_ session: inout ChatSession, text: String) {
-        session.messages.append(ChatMessage(
+    private func finishWithAssistant(_ session: inout EngineSession, text: String) {
+        session.messages.append(EngineMessage(
             id: UUID().uuidString, role: "assistant", text: text,
             toolCalls: [], toolCallId: nil, toolName: nil,
-            createdAt: ChatSession.nowMs(), attachments: []))
+            createdAt: EngineSession.nowMs(), attachments: []))
         persist(&session, force: true)
     }
 
-    private func finishStopped(_ session: inout ChatSession) {
+    private func finishStopped(_ session: inout EngineSession) {
         // Keep whatever partial text had streamed, labelled, rather
         // than discarding the user's half-answer on stop.
         let partial = streamingBuffer.isEmpty
             ? streamingText : streamingBuffer
         if !partial.trimmingCharacters(
             in: .whitespacesAndNewlines).isEmpty {
-            session.messages.append(ChatMessage(
+            session.messages.append(EngineMessage(
                 id: UUID().uuidString, role: "assistant",
                 text: partial + "\n\n[已停止，回复未完成，工具未执行]",
                 toolCalls: [], toolCallId: nil, toolName: nil,
-                createdAt: ChatSession.nowMs(), attachments: []))
+                createdAt: EngineSession.nowMs(), attachments: []))
         }
         resetStreaming()
-        session.messages.append(ChatMessage(
+        session.messages.append(EngineMessage(
             id: UUID().uuidString, role: "system-note",
             text: "已停止。如有沙盒命令在跑，已请求取消（排队的不会再跑，运行中的会被终止），结果不会再喂给模型。",
             toolCalls: [], toolCallId: nil, toolName: nil,
-            createdAt: ChatSession.nowMs(), attachments: []))
+            createdAt: EngineSession.nowMs(), attachments: []))
         persist(&session, force: true)
     }
 
@@ -1176,7 +1176,7 @@ final class AgentEngine: ObservableObject {
     /// update its ToolCallRecord, stub the wire copy of its (possibly
     /// huge) arguments. Persistence is debounced here; the step
     /// end forces it to disk.
-    private func appendToolResult(_ session: inout ChatSession,
+    private func appendToolResult(_ session: inout EngineSession,
                                   turnWire: inout [WireMessage],
                                   assistantMessageId: String,
                                   call: WireToolCall,
@@ -1211,10 +1211,10 @@ final class AgentEngine: ObservableObject {
                 name: (path as NSString).lastPathComponent,
                 guestPath: path, sizeBytes: sizeBytes, kind: "image")
         }
-        session.messages.append(ChatMessage(
+        session.messages.append(EngineMessage(
             id: UUID().uuidString, role: "tool", text: text,
             toolCalls: [], toolCallId: call.id, toolName: call.name,
-            createdAt: ChatSession.nowMs(), attachments: imageRefs))
+            createdAt: EngineSession.nowMs(), attachments: imageRefs))
         turnWire.append(WireMessage(role: "tool", text: text,
                                     toolCallId: call.id, toolName: call.name))
         // Large-argument placeholder: the executed call's arguments
@@ -1372,7 +1372,7 @@ final class AgentEngine: ObservableObject {
         return "[引用\(who)：\(String(quoteText.prefix(2000)))]\n"
     }
 
-    static func buildHistoryWire(from messages: [ChatMessage],
+    static func buildHistoryWire(from messages: [EngineMessage],
                                  budgetTokens: Int) -> [WireMessage] {
         var wire: [WireMessage] = []
         for message in messages {
@@ -1669,7 +1669,7 @@ final class FailedUsageBox {
 
     /// Fold into store usage; returns the budget total to add to
     /// the turn's usageTotal. Resets the box.
-    func foldIntoStore(store: AppStore, model: String) -> Int {
+    func foldIntoStore(store: EngineStore, model: String) -> Int {
         if storePrompt + storeCompletion > 0 {
             store.addUsage(model: model, prompt: storePrompt,
                            completion: storeCompletion)

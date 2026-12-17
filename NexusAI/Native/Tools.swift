@@ -270,7 +270,7 @@ enum AgentTools {
     /// are dropped rather than breaking the whole command.
     @MainActor
     static func envPrefix() -> String {
-        let env = AppStore.shared.envVars
+        let env = EngineStore.shared.envVars
         let valid = env.filter { key, _ in
             key.range(of: "^[A-Za-z_][A-Za-z0-9_]*$",
                       options: .regularExpression) != nil
@@ -543,7 +543,7 @@ enum AgentTools {
             guard !text.isEmpty else {
                 return ToolOutcome(text: "记忆内容为空，未保存。", isError: true)
             }
-            let store = AppStore.shared
+            let store = EngineStore.shared
             let clipped = String(text.prefix(500))
             if store.memories.contains(clipped) {
                 return ToolOutcome(text: "这条已经记过了：\(clipped)")
@@ -556,7 +556,7 @@ enum AgentTools {
             return ToolOutcome(text: "已记住：\(clipped)")
 
         case "memory_get":
-            let memories = AppStore.shared.memories
+            let memories = EngineStore.shared.memories
             return ToolOutcome(text: memories.isEmpty
                 ? "（暂无长期记忆）" : memories.joined(separator: "\n"))
 
@@ -734,7 +734,7 @@ enum AgentPrompt {
 
     @MainActor
     static func build() -> String {
-        let store = AppStore.shared
+        let store = EngineStore.shared
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")

@@ -2,7 +2,7 @@ name: NexusAI
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"  # full skeleton swap: @Observable requires iOS 17
 settings:
   base:
     SWIFT_VERSION: "5.9"
@@ -21,11 +21,23 @@ targets:
     platform: iOS
     sources:
       - path: NexusAI
+        # 2026-12-18 full skeleton swap: legacy WebApp + dead
+        # WebView/NativeBridge/BundleSchemeHandler and the old UI
+        # files are deleted from the local source, but push-files
+        # cannot delete repo files, so exclude them from the build
+        # here. UI/state are the user's native skeleton under
+        # NexusAI/Skeleton; sandbox/voice/tools retained. Legacy
+        # backup import parsing in Store.swift stays.
         excludes:
-          - WebApp
-          - WebApp/**
-      - path: NexusAI/WebApp
-        type: folder
+          - "WebApp/**"
+          - "WebView.swift"
+          - "NativeBridge.swift"
+          - "BundleSchemeHandler.swift"
+          - "Native/ChatView.swift"
+          - "Native/HomeView.swift"
+          - "Native/RootView.swift"
+          - "Native/SettingsView.swift"
+          - "Native/TerminalView.swift"
       # Batch D: share-handoff model compiled into BOTH app and share
       # extension (Minis pattern: shared file listed in two targets, no
       # shared framework). Explicit single-file path so the NexusAI/
@@ -48,6 +60,25 @@ targets:
       - path: vendor/ish/resources/RootfsPatch.bundle
         type: folder
         buildPhase: resources
+    # Build 32 icon (white terminal window, user-picked): binary PNGs
+    # cannot go through push-files, so the 1024 master ships as
+    # base64 text at repo root and is decoded + resized here before
+    # the asset catalog compiles (WeatherApp-proven route).
+    preBuildScripts:
+      - name: Decode AppIcon
+        basedOnDependencyAnalysis: false
+        script: |
+          ICON="$SRCROOT/NexusAI/Assets.xcassets/AppIcon.appiconset"
+          mkdir -p "$ICON"
+          base64 -D -i "$SRCROOT/AppIcon1024.png.b64" -o "$ICON/AppIcon1024.png"
+          sips -z 40 40 "$ICON/AppIcon1024.png" --out "$ICON/icon-20@2x.png" >/dev/null
+          sips -z 60 60 "$ICON/AppIcon1024.png" --out "$ICON/icon-20@3x.png" >/dev/null
+          sips -z 58 58 "$ICON/AppIcon1024.png" --out "$ICON/icon-29@2x.png" >/dev/null
+          sips -z 87 87 "$ICON/AppIcon1024.png" --out "$ICON/icon-29@3x.png" >/dev/null
+          sips -z 80 80 "$ICON/AppIcon1024.png" --out "$ICON/icon-40@2x.png" >/dev/null
+          sips -z 120 120 "$ICON/AppIcon1024.png" --out "$ICON/icon-40@3x.png" >/dev/null
+          sips -z 120 120 "$ICON/AppIcon1024.png" --out "$ICON/icon-60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON/AppIcon1024.png" --out "$ICON/icon-60@3x.png" >/dev/null
     # Batch B native deps, staged in CI (never committed):
     # vendor/ffmpeg/frameworks/*.xcframework — FFmpeg 6.1.2 LGPL dynamic
     # frameworks built by pinned OpenMinis deps/build_lame.sh +
@@ -174,8 +205,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "31"
+        MARKETING_VERSION: "3.0"
+        CURRENT_PROJECT_VERSION: "32"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -250,7 +281,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "2.0"
-        CURRENT_PROJECT_VERSION: "31"
+        MARKETING_VERSION: "3.0"
+        CURRENT_PROJECT_VERSION: "32"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"

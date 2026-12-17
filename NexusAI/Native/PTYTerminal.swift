@@ -937,7 +937,7 @@ final class TerminalSession: ObservableObject {
         outputBuffer.beginGeneration(gen)
         purgePendingInput(except: gen)
         let cols = emulator.cols, rows = emulator.rows
-        let extraEnv = AppStore.validEnv(AppStore.shared.envVars)
+        let extraEnv = EngineStore.validEnv(EngineStore.shared.envVars)
             .map { "\($0.key)=\($0.value)" }
         ISHSandbox.shared.ensureBooted { [weak self] result in
             // Completion on the sandbox queue; bridge launch is

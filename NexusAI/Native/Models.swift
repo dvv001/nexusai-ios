@@ -5,7 +5,7 @@ import Foundation
 // Conventions shared by Agent (B) and Views (C):
 // - All timestamps (`createdAt` / `updatedAt`) are **milliseconds since
 //   1970**, matching the legacy WebApp (`Date.now()`), so imported legacy
-//   sessions keep their ordering. Use `ChatSession.nowMs()` /
+//   sessions keep their ordering. Use `EngineSession.nowMs()` /
 //   `Date(timeIntervalSince1970: ms / 1000)` to convert.
 // - `role` is one of "user" | "assistant" | "tool" | "system-note".
 //   Tool results are their own messages with role "tool", `toolCallId`
@@ -19,22 +19,22 @@ import Foundation
 // - Decoding is tolerant: missing fields fall back to defaults, so older
 //   store.json files and hand-edited backups do not fail the whole load.
 
-struct ChatSession: Codable, Identifiable, Equatable, Hashable, Sendable {
+struct EngineSession: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var title: String
     var createdAt: Double
     var updatedAt: Double
-    var messages: [ChatMessage]
+    var messages: [EngineMessage]
 
     init(id: String = UUID().uuidString,
          title: String = "新对话",
-         createdAt: Double = ChatSession.nowMs(),
-         updatedAt: Double = ChatSession.nowMs(),
-         messages: [ChatMessage] = []) {
+         createdAt: Double = EngineSession.nowMs(),
+         updatedAt: Double = EngineSession.nowMs(),
+         messages: [EngineMessage] = []) {
         self.id = id
         self.title = title
-        self.createdAt = ChatSession.clampMs(createdAt)
-        self.updatedAt = ChatSession.clampMs(updatedAt)
+        self.createdAt = EngineSession.clampMs(createdAt)
+        self.updatedAt = EngineSession.clampMs(updatedAt)
         self.messages = messages
     }
 
@@ -60,16 +60,16 @@ struct ChatSession: Codable, Identifiable, Equatable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新对话"
-        createdAt = ChatSession.clampMs(
+        createdAt = EngineSession.clampMs(
             try c.decodeIfPresent(Double.self, forKey: .createdAt)
-                ?? ChatSession.nowMs())
-        updatedAt = ChatSession.clampMs(
+                ?? EngineSession.nowMs())
+        updatedAt = EngineSession.clampMs(
             try c.decodeIfPresent(Double.self, forKey: .updatedAt) ?? createdAt)
-        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        messages = try c.decodeIfPresent([EngineMessage].self, forKey: .messages) ?? []
     }
 }
 
-struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
+struct EngineMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: String
     var role: String // user | assistant | tool | system-note
     var text: String
@@ -106,18 +106,18 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
          toolCalls: [ToolCallRecord] = [],
          toolCallId: String? = nil,
          toolName: String? = nil,
-         createdAt: Double = ChatSession.nowMs(),
+         createdAt: Double = EngineSession.nowMs(),
          attachments: [AttachmentRef] = [],
          reaction: String? = nil,
          quoteText: String? = nil,
          quoteRole: String? = nil) {
         self.id = id
-        self.role = ChatMessage.normalizedRole(role)
+        self.role = EngineMessage.normalizedRole(role)
         self.text = text
         self.toolCalls = toolCalls
         self.toolCallId = toolCallId
         self.toolName = toolName
-        self.createdAt = ChatSession.clampMs(createdAt)
+        self.createdAt = EngineSession.clampMs(createdAt)
         self.attachments = attachments
         self.reaction = reaction
         self.quoteText = quoteText
@@ -132,15 +132,15 @@ struct ChatMessage: Codable, Identifiable, Equatable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        role = ChatMessage.normalizedRole(
+        role = EngineMessage.normalizedRole(
             try c.decodeIfPresent(String.self, forKey: .role) ?? "assistant")
         text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
         toolCalls = try c.decodeIfPresent([ToolCallRecord].self, forKey: .toolCalls) ?? []
         toolCallId = try c.decodeIfPresent(String.self, forKey: .toolCallId)
         toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
-        createdAt = ChatSession.clampMs(
+        createdAt = EngineSession.clampMs(
             try c.decodeIfPresent(Double.self, forKey: .createdAt)
-                ?? ChatSession.nowMs())
+                ?? EngineSession.nowMs())
         attachments = try c.decodeIfPresent([AttachmentRef].self, forKey: .attachments) ?? []
         reaction = try c.decodeIfPresent(String.self, forKey: .reaction)
         quoteText = try c.decodeIfPresent(String.self, forKey: .quoteText)
@@ -250,7 +250,7 @@ struct ProviderConfig: Codable, Identifiable, Equatable, Hashable, Sendable {
     var model: String
     var kind: String // openai | anthropic
     var streaming: Bool
-    // NOTE: no apiKey field by design. Keys live in KeychainStore only,
+    // NOTE: no apiKey field by design. Keys live in EngineKeychain only,
     // so neither store.json nor an exported backup can contain one.
 
     init(id: String = UUID().uuidString,

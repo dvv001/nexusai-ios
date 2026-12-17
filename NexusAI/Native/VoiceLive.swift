@@ -5,7 +5,7 @@
 // - Endpoint wss://generativelanguage.googleapis.com/ws/
 //   google.ai.generativelanguage.v1beta.GenerativeService.
 //   BidiGenerateContent?key=<API key> — the key comes from the
-//   user's existing Gemini provider config (KeychainStore), is
+//   user's existing Gemini provider config (EngineKeychain), is
 //   never logged and never written anywhere else.
 // - First message must be setup {model, generationConfig,
 //   systemInstruction, tools, realtimeInputConfig,
@@ -124,7 +124,7 @@ final class VoiceLiveSession: ObservableObject {
     /// The user's existing Gemini provider (base URL or model
     /// mentions gemini / generativelanguage), active one first.
     private func geminiKey() -> String? {
-        let store = AppStore.shared
+        let store = EngineStore.shared
         let ordered = store.providers.sorted {
             $0.id == store.activeProviderId && $1.id != store.activeProviderId
         }
@@ -133,7 +133,7 @@ final class VoiceLiveSession: ObservableObject {
                        + provider.name).lowercased()
             guard hay.contains("gemini")
                     || hay.contains("generativelanguage") else { continue }
-            if let key = KeychainStore.get(providerId: provider.id),
+            if let key = EngineKeychain.get(providerId: provider.id),
                !key.isEmpty {
                 return key
             }

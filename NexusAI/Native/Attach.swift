@@ -106,7 +106,7 @@ enum AttachProcessor {
         if !FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.createDirectory(
                 at: url, withIntermediateDirectories: true)
-            AppStore.excludeFromBackup(url)
+            EngineStore.excludeFromBackup(url)
         }
         return url
     }
@@ -115,7 +115,7 @@ enum AttachProcessor {
     /// `keepingGuestPaths`. Containment is checked after symlink
     /// resolution, so a crafted ref (/var/nexus/inbox/../secret, or
     /// a symlink pointing out) never deletes outside the inbox.
-    /// Used by AppStore after load-cap drops and backup import;
+    /// Used by EngineStore after load-cap drops and backup import;
     /// ChatView's chip/session GC has its own equivalent.
     static func removeUnreferencedInboxFiles(
         _ refs: [AttachmentRef], keepingGuestPaths: Set<String>

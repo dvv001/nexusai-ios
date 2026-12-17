@@ -24,10 +24,10 @@ import Security
 // keeping a secret. The Bool/String? wrappers keep the old contract
 // signatures for read-only callers (Agent).
 
-enum KeychainStore {
+enum EngineKeychain {
     private static let service = "com.nexusai.provider-keys"
 
-    /// Bounds matching AppStore normalization (provider id) and a
+    /// Bounds matching EngineStore normalization (provider id) and a
     /// generous ceiling for real API keys / JWT-style tokens, so a
     /// pasted document cannot become a multi-MB Keychain item.
     static let maxProviderIdChars = 200

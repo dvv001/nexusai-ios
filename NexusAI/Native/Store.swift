@@ -60,10 +60,10 @@ private final class BackgroundTaskBox: @unchecked Sendable {
 }
 
 @MainActor
-final class AppStore: ObservableObject {
-    static let shared = AppStore()
+final class EngineStore: ObservableObject {
+    static let shared = EngineStore()
 
-    @Published var sessions: [ChatSession] = []
+    @Published var sessions: [EngineSession] = []
     @Published var providers: [ProviderConfig] = []
     @Published var activeProviderId: String = ""
     @Published var soul: String = ""
@@ -152,7 +152,7 @@ final class AppStore: ObservableObject {
 
     nonisolated struct PersistedState: Codable, Equatable, Sendable {
         var version: Int = 1
-        var sessions: [ChatSession] = []
+        var sessions: [EngineSession] = []
         var providers: [ProviderConfig] = []
         var activeProviderId: String = ""
         var soul: String = ""
@@ -172,7 +172,7 @@ final class AppStore: ObservableObject {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-            sessions = try c.decodeIfPresent([ChatSession].self, forKey: .sessions) ?? []
+            sessions = try c.decodeIfPresent([EngineSession].self, forKey: .sessions) ?? []
             providers = try c.decodeIfPresent([ProviderConfig].self, forKey: .providers) ?? []
             activeProviderId = try c.decodeIfPresent(String.self, forKey: .activeProviderId) ?? ""
             soul = try c.decodeIfPresent(String.self, forKey: .soul) ?? ""
@@ -254,14 +254,14 @@ final class AppStore: ObservableObject {
     }
 
     private func loadFromDisk(preserveMemoryOnFailure: Bool) {
-        let url = AppStore.storeFileURL
+        let url = EngineStore.storeFileURL
         let fm = FileManager.default
 
         // First launch: genuinely no file. Writable defaults.
         guard fm.fileExists(atPath: url.path) else {
             isReadOnlyProtected = false
             storeLoadNotice = nil
-            apply(AppStore.normalized(PersistedState()))
+            apply(EngineStore.normalized(PersistedState()))
             return
         }
 
@@ -282,30 +282,30 @@ final class AppStore: ObservableObject {
         do {
             let decoded = try JSONDecoder().decode(PersistedState.self, from: data)
             guard decoded.version >= 0,
-                  decoded.version <= AppStore.supportedStoreVersion else {
+                  decoded.version <= EngineStore.supportedStoreVersion else {
                 enterReadOnlyProtection(
                     reason: "store.json 是更新版本（v\(decoded.version)）的数据，"
                         + "当前版本不敢覆盖它。已进入只读保护，请升级 App。",
                     preserveMemory: preserveMemoryOnFailure)
                 return
             }
-            let (state, report) = AppStore.normalizedWithReport(decoded)
+            let (state, report) = EngineStore.normalizedWithReport(decoded)
             // Sessions/messages the caps dropped at load are gone
             // from live data too; their inbox files would otherwise
             // orphan forever (only manual storage cleanup found them).
-            AppStore.gcDroppedInboxFiles(from: decoded.sessions,
+            EngineStore.gcDroppedInboxFiles(from: decoded.sessions,
                                          keeping: state.sessions)
             isReadOnlyProtected = false
             storeLoadNotice = nil
             truncationNotice = report.summary
             apply(state)
-            AppStore.excludeFromBackup(AppStore.storeDirectoryURL)
-            AppStore.excludeFromBackup(url)
+            EngineStore.excludeFromBackup(EngineStore.storeDirectoryURL)
+            EngineStore.excludeFromBackup(url)
         } catch {
             // Corrupt: park it under a UUID-unique name and only start
             // fresh (and write) if the move actually succeeded.
             let stamp = Int(Date().timeIntervalSince1970)
-            let parked = AppStore.storeDirectoryURL.appendingPathComponent(
+            let parked = EngineStore.storeDirectoryURL.appendingPathComponent(
                 "store.corrupt-\(stamp)-\(UUID().uuidString).json")
             do {
                 try fm.moveItem(at: url, to: parked)
@@ -319,7 +319,7 @@ final class AppStore: ObservableObject {
             isReadOnlyProtected = false
             storeLoadNotice = "store.json 解析失败，原文件已停放为 \(parked.lastPathComponent)，"
                 + "当前是全新数据。如需恢复，请处理停放文件。"
-            apply(AppStore.normalized(PersistedState()))
+            apply(EngineStore.normalized(PersistedState()))
             appendLog("store.json 解析失败，已停放为 \(parked.lastPathComponent) 并重置",
                       persist: false)
             save(force: true)
@@ -331,7 +331,7 @@ final class AppStore: ObservableObject {
         storeLoadNotice = reason
         lastSaveError = reason
         if !preserveMemory {
-            apply(AppStore.normalized(PersistedState()))
+            apply(EngineStore.normalized(PersistedState()))
         }
         appendLog("只读保护：\(reason)", persist: false)
     }
@@ -343,7 +343,7 @@ final class AppStore: ObservableObject {
     /// AttachProcessor. Pending staged chips use fresh unique
     /// names, so they never share a guestPath with a session ref.
     nonisolated private static func gcDroppedInboxFiles(
-        from old: [ChatSession], keeping: [ChatSession]
+        from old: [EngineSession], keeping: [EngineSession]
     ) {
         let keptPaths = Set(keeping.flatMap { $0.messages }
             .flatMap { $0.attachments }.map { $0.guestPath })
@@ -388,7 +388,7 @@ final class AppStore: ObservableObject {
         }
         pendingSave = work
         DispatchQueue.main.asyncAfter(
-            deadline: .now() + AppStore.debounceSeconds, execute: work)
+            deadline: .now() + EngineStore.debounceSeconds, execute: work)
         return true
     }
 
@@ -427,10 +427,10 @@ final class AppStore: ObservableObject {
         // Keep the write alive across resign/backgrounding.
         let bgTask = BackgroundTaskBox(name: "NexusAIStoreSave")
         writerQueue.async { [weak self] in
-            let (persisted, report) = AppStore.normalizedWithReport(state)
+            let (persisted, report) = EngineStore.normalizedWithReport(state)
             let result: Result<TruncationReport, Error>
             do {
-                try AppStore.write(persisted)
+                try EngineStore.write(persisted)
                 result = .success(report)
             } catch {
                 result = .failure(error)
@@ -541,8 +541,8 @@ final class AppStore: ObservableObject {
                 s.sessions[i].id = String(s.sessions[i].id.prefix(200))
                 report.fieldsTruncated += 1
             }
-            s.sessions[i].createdAt = ChatSession.clampMs(s.sessions[i].createdAt)
-            s.sessions[i].updatedAt = ChatSession.clampMs(s.sessions[i].updatedAt)
+            s.sessions[i].createdAt = EngineSession.clampMs(s.sessions[i].createdAt)
+            s.sessions[i].updatedAt = EngineSession.clampMs(s.sessions[i].updatedAt)
         }
         var seenSessionIds = Set<String>()
         let sessionCountBefore = s.sessions.count
@@ -591,8 +591,8 @@ final class AppStore: ObservableObject {
         return (s, report)
     }
 
-    nonisolated private static func cappedMessages(_ messages: [ChatMessage])
-        -> (messages: [ChatMessage], dropped: Int, fieldsTruncated: Int, stubbed: Int) {
+    nonisolated private static func cappedMessages(_ messages: [EngineMessage])
+        -> (messages: [EngineMessage], dropped: Int, fieldsTruncated: Int, stubbed: Int) {
         var out = messages
         var dropped = 0
         var fieldsTruncated = 0
@@ -623,12 +623,12 @@ final class AppStore: ObservableObject {
         for i in out.indices {
             // Role whitelist (direct mutation bypasses Models):
             // a persisted "system" role must never survive to disk.
-            let role = ChatMessage.normalizedRole(out[i].role)
+            let role = EngineMessage.normalizedRole(out[i].role)
             if role != out[i].role {
                 out[i].role = role
                 fieldsTruncated += 1
             }
-            out[i].createdAt = ChatSession.clampMs(out[i].createdAt)
+            out[i].createdAt = EngineSession.clampMs(out[i].createdAt)
             if let callId = out[i].toolCallId, callId.count > 200 {
                 out[i].toolCallId = String(callId.prefix(200))
                 fieldsTruncated += 1
@@ -846,11 +846,11 @@ final class AppStore: ObservableObject {
 
     // MARK: - Sessions
 
-    func session(id: String) -> ChatSession? {
+    func session(id: String) -> EngineSession? {
         return sessions.first { $0.id == id }
     }
 
-    func upsertSession(_ s: ChatSession) {
+    func upsertSession(_ s: EngineSession) {
         // Live data is not capped here; caps apply to the persisted
         // copy and are reported via truncationNotice (build 26).
         if let idx = sessions.firstIndex(where: { $0.id == s.id }) {
@@ -924,7 +924,7 @@ final class AppStore: ObservableObject {
             .filter { !remainingIds.contains($0.id) }
             .flatMap { $0.attachments }
         sessions[si].messages = messages
-        sessions[si].updatedAt = ChatSession.nowMs()
+        sessions[si].updatedAt = EngineSession.nowMs()
         save(force: true)
         return removedRefs
     }
@@ -967,7 +967,7 @@ final class AppStore: ObservableObject {
             }
             return false
         }
-        switch KeychainStore.deleteResult(providerId: id) {
+        switch EngineKeychain.deleteResult(providerId: id) {
         case .success:
             return true
         case .failure(let error):
@@ -989,7 +989,7 @@ final class AppStore: ObservableObject {
         guard p + c > 0 else { return }
         let trimmed = model.trimmingCharacters(in: .whitespaces)
         let name = trimmed.isEmpty ? "未知模型" : String(trimmed.prefix(500))
-        let day = AppStore.todayKey()
+        let day = EngineStore.todayKey()
         if let idx = usage.firstIndex(where: { $0.day == day }) {
             usage[idx].promptTokens = UsageDay.saturatingAdd(usage[idx].promptTokens, p)
             usage[idx].completionTokens =
@@ -1042,12 +1042,12 @@ final class AppStore: ObservableObject {
     }()
 
     private func appendLog(_ s: String, persist: Bool) {
-        let line = AppStore.logFormatter.string(from: Date()) + " " + s
-        logs.append(String(line.prefix(AppStore.maxLogLineChars)))
+        let line = EngineStore.logFormatter.string(from: Date()) + " " + s
+        logs.append(String(line.prefix(EngineStore.maxLogLineChars)))
         // Live ring has a hard memory bound; the tighter persisted
         // cap (200) is applied to the copy and reported.
-        if logs.count > AppStore.maxLiveLogs {
-            logs = Array(logs.suffix(AppStore.maxLiveLogs))
+        if logs.count > EngineStore.maxLiveLogs {
+            logs = Array(logs.suffix(EngineStore.maxLiveLogs))
         }
         if persist { save() }
     }
@@ -1057,7 +1057,7 @@ final class AppStore: ObservableObject {
     /// "export K='v' K2='v2'; " prefix for shell execution, or "".
     /// Values are single-quote escaped; names were validated on save.
     func envPrefix() -> String {
-        let env = AppStore.validEnv(envVars)
+        let env = EngineStore.validEnv(envVars)
         guard !env.isEmpty else { return "" }
         let parts = env.keys.sorted().map { key -> String in
             let value = env[key] ?? ""
@@ -1070,7 +1070,7 @@ final class AppStore: ObservableObject {
 
 // MARK: - Backup export / import (native + legacy WebApp)
 
-extension AppStore {
+extension EngineStore {
     nonisolated enum BackupError: Error, LocalizedError {
         case tooLarge
         case notJSON
@@ -1169,7 +1169,7 @@ extension AppStore {
         var note: String = "不含 API Key，不含附件文件本身；"
             + "环境变量与对话为明文，请妥善保管此文件。"
         var providers: ProviderList
-        var sessions: [ChatSession]
+        var sessions: [EngineSession]
         var memory: [String]
         var soul: String
         var env: [String: String]
@@ -1181,17 +1181,17 @@ extension AppStore {
     /// Synchronous export. Throws on encode failure instead of
     /// returning empty data that looks like success (build 26).
     func exportBackupData() throws -> Data {
-        let (state, report) = AppStore.normalizedWithReport(snapshot())
+        let (state, report) = EngineStore.normalizedWithReport(snapshot())
         truncationNotice = report.summary
-        return try AppStore.encodeBackup(state)
+        return try EngineStore.encodeBackup(state)
     }
 
     /// Export with normalization+encoding off the main thread.
     func exportBackupDataAsync() async throws -> Data {
         let current = snapshot()
         let (data, report) = try await Task.detached(priority: .userInitiated) {
-            let (state, report) = AppStore.normalizedWithReport(current)
-            return (try AppStore.encodeBackup(state), report)
+            let (state, report) = EngineStore.normalizedWithReport(current)
+            return (try EngineStore.encodeBackup(state), report)
         }.value
         truncationNotice = report.summary
         return data
@@ -1230,10 +1230,10 @@ extension AppStore {
     /// The caller shows `preview` and only then calls
     /// `applyPreparedImport`.
     func previewImport(data: Data) async throws -> PreparedImport {
-        guard data.count <= AppStore.maxImportBytes else { throw BackupError.tooLarge }
+        guard data.count <= EngineStore.maxImportBytes else { throw BackupError.tooLarge }
         let current = snapshot()
         return try await Task.detached(priority: .userInitiated) {
-            try AppStore.parseBackup(data: data, current: current)
+            try EngineStore.parseBackup(data: data, current: current)
         }.value
     }
 
@@ -1278,7 +1278,7 @@ extension AppStore {
         var priorKeys: [String: String?] = [:]
         var priorReadFailures: [String] = []
         for id in affectedIds {
-            switch KeychainStore.getResult(providerId: id) {
+            switch EngineKeychain.getResult(providerId: id) {
             case .success(let key): priorKeys[id] = .some(key)
             case .failure(let error):
                 priorReadFailures.append("\(id)：\(error.localizedDescription)")
@@ -1304,18 +1304,18 @@ extension AppStore {
         var failures: [String] = []
         var changedIds: [String] = []
         for removedId in removedProviderIds.sorted() {
-            switch KeychainStore.deleteResult(providerId: removedId) {
+            switch EngineKeychain.deleteResult(providerId: removedId) {
             case .success: changedIds.append(removedId)
             case .failure(let error):
                 failures.append("删除被移除服务商的 Key 失败：\(error.localizedDescription)")
             }
         }
         for action in prepared.keyActions {
-            let result: Result<Void, KeychainStore.KeychainError>
+            let result: Result<Void, EngineKeychain.KeychainError>
             if let key = action.key {
-                result = KeychainStore.setResult(key: key, providerId: action.providerId)
+                result = EngineKeychain.setResult(key: key, providerId: action.providerId)
             } else {
-                result = KeychainStore.deleteResult(providerId: action.providerId)
+                result = EngineKeychain.deleteResult(providerId: action.providerId)
             }
             switch result {
             case .success: changedIds.append(action.providerId)
@@ -1341,11 +1341,11 @@ extension AppStore {
                     notes.append("无法恢复 \(id) 的原 Key（导入前读取失败）")
                     continue
                 }
-                let restore: Result<Void, KeychainStore.KeychainError>
+                let restore: Result<Void, EngineKeychain.KeychainError>
                 if let priorKey = prior {
-                    restore = KeychainStore.setResult(key: priorKey, providerId: id)
+                    restore = EngineKeychain.setResult(key: priorKey, providerId: id)
                 } else {
-                    restore = KeychainStore.deleteResult(providerId: id)
+                    restore = EngineKeychain.deleteResult(providerId: id)
                 }
                 if case .failure(let error) = restore {
                     notes.append("恢复原 Key 失败：\(error.localizedDescription)")
@@ -1356,7 +1356,7 @@ extension AppStore {
 
         // Sessions the import replaced may have owned inbox files;
         // GC those no imported session references.
-        AppStore.gcDroppedInboxFiles(from: previous.sessions,
+        EngineStore.gcDroppedInboxFiles(from: previous.sessions,
                                      keeping: next.sessions)
         appendLog("导入备份（服务商 \(providers.count) 个，会话 \(sessions.count) 个）",
                   persist: false)
@@ -1776,13 +1776,13 @@ extension AppStore {
     }
 
     nonisolated private static func convertSession(_ raw: Any, path: String) throws
-        -> ChatSession {
+        -> EngineSession {
         guard let s = raw as? [String: Any] else {
             throw BackupError.invalidField("\(path) 应为对象")
         }
-        let created = msValue(s["createdAt"]) ?? ChatSession.nowMs()
+        let created = msValue(s["createdAt"]) ?? EngineSession.nowMs()
         let updated = msValue(s["updatedAt"]) ?? created
-        var messages: [ChatMessage] = []
+        var messages: [EngineMessage] = []
         if let rawMessages = s["messages"], !(rawMessages is NSNull) {
             guard let array = rawMessages as? [Any] else {
                 throw BackupError.invalidField("\(path).messages 应为数组")
@@ -1802,18 +1802,18 @@ extension AppStore {
                     throw BackupError.invalidField("\(path).turns[\(index)] 应为对象")
                 }
                 if let task = stringValue(t["task"]), !task.isEmpty {
-                    messages.append(ChatMessage(role: "user", text: task,
+                    messages.append(EngineMessage(role: "user", text: task,
                                                 createdAt: created))
                 }
                 let text = stringValue(t["finalText"]) ?? stringValue(t["output"])
                     ?? stringValue(t["summary"])
                 if let text = text, !text.isEmpty {
-                    messages.append(ChatMessage(role: "assistant", text: text,
+                    messages.append(EngineMessage(role: "assistant", text: text,
                                                 createdAt: created))
                 }
             }
         }
-        return ChatSession(
+        return EngineSession(
             id: try optionalString(s, "id", path: path) ?? UUID().uuidString,
             title: try optionalString(s, "title", path: path) ?? "新对话",
             createdAt: created,
@@ -1825,8 +1825,8 @@ extension AppStore {
     /// legacy OpenAI-shaped ones ({content, tool_calls, tool_call_id}).
     nonisolated private static func convertMessages(
         _ raw: [Any], sessionCreatedAt: Double, path: String
-    ) throws -> [ChatMessage] {
-        var out: [ChatMessage] = []
+    ) throws -> [EngineMessage] {
+        var out: [EngineMessage] = []
         // toolCallId -> (message index, record index, tool name), so a
         // following tool result can fill resultPreview/status/toolName.
         var recordLocations: [String: (Int, Int, String)] = [:]
@@ -1945,7 +1945,7 @@ extension AppStore {
                 }
             }
 
-            let message = ChatMessage(
+            let message = EngineMessage(
                 id: try optionalString(m, "id", path: messagePath) ?? UUID().uuidString,
                 role: normalizedRole,
                 text: text,
