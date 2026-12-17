@@ -15,6 +15,103 @@ import UniformTypeIdentifiers
 
 // MARK: - Legacy data shapes (decode-only, for migration)
 
+
+/// Tolerant legacy decoding helpers: per-element list decode,
+/// string-or-number ids, ms/seconds/ISO timestamps. Old
+/// store.json shapes varied across builds; migration must
+/// salvage sessions instead of zeroing them on one mismatch.
+enum LegacyDecode {
+    static func list<T: Decodable, K: CodingKey>(
+        _ type: T.Type, in container: KeyedDecodingContainer<K>,
+        forKey key: K
+    ) -> [T] {
+        guard container.contains(key),
+              var unkeyed = try? container.nestedUnkeyedContainer(
+                  forKey: key) else { return [] }
+        var out: [T] = []
+        while !unkeyed.isAtEnd {
+            if let value = try? unkeyed.decode(T.self) {
+                out.append(value)
+            } else {
+                _ = try? unkeyed.decode(LegacySkip.self)
+            }
+        }
+        return out
+    }
+
+    static func string<K: CodingKey>(
+        in container: KeyedDecodingContainer<K>, forKey key: K
+    ) -> String? {
+        if let s = (try? container.decodeIfPresent(
+            String.self, forKey: key)) ?? nil { return s }
+        if let n = (try? container.decodeIfPresent(
+            Double.self, forKey: key)) ?? nil {
+            return n == n.rounded() ? String(Int64(n)) : String(n)
+        }
+        return nil
+    }
+
+    /// Milliseconds since 1970 from a number (ms or seconds)
+    /// or an ISO8601 string.
+    static func timestampMs<K: CodingKey>(
+        in container: KeyedDecodingContainer<K>, forKey key: K
+    ) -> Double? {
+        if let n = (try? container.decodeIfPresent(
+            Double.self, forKey: key)) ?? nil {
+            // Seconds-scale values (< year 2100 in seconds)
+            // get scaled to ms; ms values pass through.
+            return n > 0 && n < 4_102_444_800 ? n * 1000 : n
+        }
+        if let s = (try? container.decodeIfPresent(
+            String.self, forKey: key)) ?? nil {
+            if let n = Double(s) {
+                return n > 0 && n < 4_102_444_800 ? n * 1000 : n
+            }
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime,
+                                 .withFractionalSeconds]
+            if let d = fmt.date(from: s) {
+                return d.timeIntervalSince1970 * 1000
+            }
+            fmt.formatOptions = [.withInternetDateTime]
+            if let d = fmt.date(from: s) {
+                return d.timeIntervalSince1970 * 1000
+            }
+        }
+        return nil
+    }
+
+    private struct LegacySkip: Decodable {
+        init(from decoder: Decoder) throws {
+            if var unkeyed = try? decoder.unkeyedContainer() {
+                while !unkeyed.isAtEnd {
+                    _ = try unkeyed.decode(LegacySkip.self)
+                }
+                return
+            }
+            if let keyed = try? decoder.container(
+                keyedBy: LegacyAnyKey.self) {
+                for key in keyed.allKeys {
+                    _ = try keyed.decode(LegacySkip.self, forKey: key)
+                }
+                return
+            }
+            let single = try decoder.singleValueContainer()
+            if single.decodeNil() { return }
+            if (try? single.decode(Bool.self)) != nil { return }
+            if (try? single.decode(Double.self)) != nil { return }
+            _ = try? single.decode(String.self)
+        }
+    }
+
+    private struct LegacyAnyKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+}
+
 struct LegacyPersistedState: Decodable {
     var version: Int = 1
     var sessions: [LegacySession] = []
@@ -35,23 +132,23 @@ struct LegacyPersistedState: Decodable {
     init() {}
 
     init(from decoder: Decoder) throws {
+        // Per-field tolerant: one malformed field (or one bad
+        // session element) must never zero out the sessions.
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        sessions = try c.decodeIfPresent([LegacySession].self,
-                                         forKey: .sessions) ?? []
-        providers = try c.decodeIfPresent([LegacyProvider].self,
-                                          forKey: .providers) ?? []
-        activeProviderId = try c.decodeIfPresent(
-            String.self, forKey: .activeProviderId) ?? ""
-        soul = try c.decodeIfPresent(String.self, forKey: .soul) ?? ""
-        memories = try c.decodeIfPresent([String].self,
-                                         forKey: .memories) ?? []
-        envVars = try c.decodeIfPresent([String: String].self,
-                                        forKey: .envVars) ?? [:]
-        appearance = try c.decodeIfPresent(String.self,
-                                           forKey: .appearance) ?? "system"
-        usage = try c.decodeIfPresent([UsageDay].self, forKey: .usage) ?? []
-        logs = try c.decodeIfPresent([String].self, forKey: .logs) ?? []
+        version = (try? c.decodeIfPresent(Int.self, forKey: .version)) ?? nil ?? 1
+        sessions = LegacyDecode.list(LegacySession.self, in: c, forKey: .sessions)
+        providers = LegacyDecode.list(LegacyProvider.self, in: c, forKey: .providers)
+        activeProviderId = (try? c.decodeIfPresent(
+            String.self, forKey: .activeProviderId)) ?? nil ?? ""
+        soul = (try? c.decodeIfPresent(String.self, forKey: .soul)) ?? nil ?? ""
+        memories = (try? c.decodeIfPresent([String].self,
+                                         forKey: .memories)) ?? nil ?? []
+        envVars = (try? c.decodeIfPresent([String: String].self,
+                                        forKey: .envVars)) ?? nil ?? [:]
+        appearance = (try? c.decodeIfPresent(String.self,
+                                           forKey: .appearance)) ?? nil ?? "system"
+        usage = (try? c.decodeIfPresent([UsageDay].self, forKey: .usage)) ?? nil ?? []
+        logs = (try? c.decodeIfPresent([String].self, forKey: .logs)) ?? nil ?? []
     }
 }
 
@@ -68,16 +165,14 @@ struct LegacySession: Decodable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id)
-            ?? UUID().uuidString
-        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新对话"
+        id = LegacyDecode.string(in: c, forKey: .id) ?? UUID().uuidString
+        title = LegacyDecode.string(in: c, forKey: .title) ?? "新对话"
         createdAt = Self.clampMs(
-            try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0)
+            LegacyDecode.timestampMs(in: c, forKey: .createdAt) ?? 0)
         updatedAt = Self.clampMs(
-            try c.decodeIfPresent(Double.self, forKey: .updatedAt)
+            LegacyDecode.timestampMs(in: c, forKey: .updatedAt)
                 ?? createdAt)
-        messages = try c.decodeIfPresent([LegacyMessage].self,
-                                         forKey: .messages) ?? []
+        messages = LegacyDecode.list(LegacyMessage.self, in: c, forKey: .messages)
     }
 
     static func clampMs(_ value: Double) -> Double {
@@ -102,28 +197,25 @@ struct LegacyMessage: Decodable {
     var quoteRole: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, role, text, toolCalls, toolCallId, toolName,
+        case id, role, text, content, toolCalls, toolCallId, toolName,
              createdAt, attachments, reaction, quoteText, quoteRole
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id)
-            ?? UUID().uuidString
-        role = try c.decodeIfPresent(String.self, forKey: .role)
-            ?? "assistant"
-        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
-        toolCalls = try c.decodeIfPresent([ToolCallRecord].self,
-                                          forKey: .toolCalls) ?? []
-        toolCallId = try c.decodeIfPresent(String.self, forKey: .toolCallId)
-        toolName = try c.decodeIfPresent(String.self, forKey: .toolName)
+        id = LegacyDecode.string(in: c, forKey: .id) ?? UUID().uuidString
+        role = LegacyDecode.string(in: c, forKey: .role) ?? "assistant"
+        text = LegacyDecode.string(in: c, forKey: .text)
+            ?? LegacyDecode.string(in: c, forKey: .content) ?? ""
+        toolCalls = LegacyDecode.list(ToolCallRecord.self, in: c, forKey: .toolCalls)
+        toolCallId = LegacyDecode.string(in: c, forKey: .toolCallId)
+        toolName = LegacyDecode.string(in: c, forKey: .toolName)
         createdAt = LegacySession.clampMs(
-            try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0)
-        attachments = try c.decodeIfPresent([LegacyAttachment].self,
-                                            forKey: .attachments) ?? []
-        reaction = try c.decodeIfPresent(String.self, forKey: .reaction)
-        quoteText = try c.decodeIfPresent(String.self, forKey: .quoteText)
-        quoteRole = try c.decodeIfPresent(String.self, forKey: .quoteRole)
+            LegacyDecode.timestampMs(in: c, forKey: .createdAt) ?? 0)
+        attachments = LegacyDecode.list(LegacyAttachment.self, in: c, forKey: .attachments)
+        reaction = LegacyDecode.string(in: c, forKey: .reaction)
+        quoteText = LegacyDecode.string(in: c, forKey: .quoteText)
+        quoteRole = LegacyDecode.string(in: c, forKey: .quoteRole)
     }
 }
 

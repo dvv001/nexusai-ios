@@ -125,7 +125,7 @@ final class AppStore {
             // SQLite unavailable: fall back to legacy store.json
             // in memory so the user still sees their data.
             log("error", "SQLite 打开失败：\(error.localizedDescription)")
-            if let legacy = loadLegacyStoreFile() {
+            if let legacy = loadLegacyStoreFile()?.state {
                 applyLegacySettings(legacy)
                 sessions = legacy.sessions
                     .map(PureV2Migration.convert)
@@ -260,13 +260,19 @@ final class AppStore {
         log("info", "旧会话迁移检查：store.json 存在=\(legacyExists)，大小=\(legacySize) 字节")
         var legacyFileHandled = !legacyExists
         var legacyDecodedSessions = -1
-        if let legacy = loadLegacyStoreFile() {
+        var legacyRawSessions = -1
+        if let loaded = loadLegacyStoreFile() {
+            let legacy = loaded.state
             legacyDecodedSessions = legacy.sessions.count
-            log("info", "旧 store.json 解出 \(legacy.sessions.count) 个会话")
-            // Zero decoded sessions from an existing file is not
-            // "done": leave the flag unset so the next launch
-            // retries instead of silently losing old sessions.
+            legacyRawSessions = loaded.rawSessionCount
+            log("info", "旧 store.json 解出 \(legacy.sessions.count) 个会话（原始条目 \(loaded.rawSessionCount)，根字段 \(loaded.rootKeys.joined(separator: ","))）")
+            // Done when sessions decoded, or when the file
+            // genuinely holds no session entries (raw count 0:
+            // nothing to migrate, stop retrying every launch).
+            // Raw entries present but zero decoded stays
+            // unhandled so a fixed decoder can retry.
             legacyFileHandled = !legacy.sessions.isEmpty
+                || loaded.rawSessionCount == 0
             if !alreadyMigrated {
                 applyLegacySettings(legacy)
             }
@@ -294,7 +300,7 @@ final class AppStore {
             try? await sqlite.setSetting("pureV2MigratedV2", value: true)
             try? await sqlite.setSetting("pureV2MigratedV3", value: true)
         } else if legacyDecodedSessions == 0 {
-            log("error", "旧 store.json 存在但解出 0 个会话，未置迁移完成标志，下次启动重试")
+            log("error", "旧 store.json 有 \(legacyRawSessions) 条原始会话但解出 0 个，未置迁移完成标志，下次启动重试")
         } else {
             log("error", "旧 store.json 存在但解析失败，旧会话未迁移，下次启动重试")
         }
@@ -336,26 +342,61 @@ final class AppStore {
             atPath: legacyStoreFileURL().path)
     }
 
-    private func loadLegacyStoreFile() -> LegacyPersistedState? {
+    private struct LegacyLoad {
+        var state: LegacyPersistedState
+        var rawSessionCount: Int
+        var rootKeys: [String]
+    }
+
+    private func loadLegacyStoreFile() -> LegacyLoad? {
         guard let data = try? Data(contentsOf: legacyStoreFileURL())
         else { return nil }
-        if let state = try? JSONDecoder().decode(
-            LegacyPersistedState.self, from: data) {
-            return state
-        }
-        // Tolerant fallback: one malformed field (usage, logs,
-        // a single session/message) must not lose every old
-        // session. Decode sessions one by one, keep what parses.
-        guard let root = (try? JSONSerialization.jsonObject(
-            with: data)) as? [String: Any] else { return nil }
-        var state = LegacyPersistedState()
-        if let rawSessions = root["sessions"] as? [Any] {
-            state.sessions = rawSessions.compactMap { item in
-                guard let itemData = try? JSONSerialization.data(
-                    withJSONObject: item) else { return nil }
-                return try? JSONDecoder().decode(
-                    LegacySession.self, from: itemData)
+        guard var root = (try? JSONSerialization.jsonObject(
+            with: data)) as? [String: Any] else {
+            // Not a JSON object at all: primary decode gets a
+            // chance, diagnostics stay empty.
+            if let state = try? JSONDecoder().decode(
+                LegacyPersistedState.self, from: data) {
+                return LegacyLoad(state: state,
+                                  rawSessionCount: state.sessions.count,
+                                  rootKeys: [])
             }
+            return nil
+        }
+        // Unwrap one nesting level ({"state": {...}} etc.) when
+        // sessions do not live at the root.
+        if root["sessions"] == nil {
+            for key in ["state", "data", "persisted", "store"] {
+                if let inner = root[key] as? [String: Any],
+                   inner["sessions"] != nil {
+                    root = inner
+                    break
+                }
+            }
+        }
+        let rootKeys = root.keys.sorted()
+        // Sessions may be an array or an id-keyed dictionary.
+        var rawSessions: [Any] = []
+        if let arr = root["sessions"] as? [Any] {
+            rawSessions = arr
+        } else if let dict = root["sessions"] as? [String: Any] {
+            rawSessions = Array(dict.values)
+        }
+        if let state = try? JSONDecoder().decode(
+            LegacyPersistedState.self, from: data),
+           !state.sessions.isEmpty || rawSessions.isEmpty {
+            return LegacyLoad(state: state,
+                              rawSessionCount: rawSessions.count,
+                              rootKeys: rootKeys)
+        }
+        // Tolerant fallback: decode sessions one by one from
+        // the (possibly unwrapped) root, keep what parses.
+        var state = LegacyPersistedState()
+        state.sessions = rawSessions.compactMap { item in
+            guard let itemData = try? JSONSerialization.data(
+                withJSONObject: item) else { return nil }
+            return try? JSONDecoder().decode(
+                LegacySession.self, from: itemData)
         }
         if let rawProviders = root["providers"] as? [Any] {
             state.providers = rawProviders.compactMap { item in
@@ -371,7 +412,9 @@ final class AppStore {
         state.envVars = root["envVars"] as? [String: String] ?? [:]
         state.appearance = root["appearance"] as? String ?? "system"
         state.logs = root["logs"] as? [String] ?? []
-        return state
+        return LegacyLoad(state: state,
+                          rawSessionCount: rawSessions.count,
+                          rootKeys: rootKeys)
     }
 
     // MARK: - Persistence
