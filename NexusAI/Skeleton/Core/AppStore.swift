@@ -125,12 +125,6 @@ final class AppStore {
             // SQLite unavailable: fall back to legacy store.json
             // in memory so the user still sees their data.
             log("error", "SQLite 打开失败：\(error.localizedDescription)")
-            if let legacy = loadLegacyStoreFile()?.state {
-                applyLegacySettings(legacy)
-                sessions = legacy.sessions
-                    .map(PureV2Migration.convert)
-                    .sorted { $0.updatedAt > $1.updatedAt }
-            }
         }
         sessions.sort { $0.updatedAt > $1.updatedAt }
         if providers.isEmpty { providers = ProviderPreset.defaults }
@@ -202,111 +196,24 @@ final class AppStore {
         }
     }
 
-    /// One-time migration: legacy store.json (primary) merged
-    /// with legacy SQLite payloads (newer updatedAt wins per
-    /// session), written into v2 SQLite. store.json is kept.
+    /// Migration close-out (user decision 2026-12-18: old
+    /// sessions are not wanted): load current SQLite data,
+    /// delete the legacy store.json file, mark migration
+    /// done. No legacy import, no retry spam.
     private func migrateLegacyData() async {
-        var byID: [UUID: ChatSession] = [:]
-        var changedIDs: Set<UUID> = []
-
-        // Sessions already in SQLite (created on build 32/33, or
-        // migrated earlier) are the base; legacy data only adds
-        // or updates, never replaces a newer row. Settings are
-        // loaded first so a re-run does not clobber changes the
-        // user made after the first migration.
-        let alreadyMigrated = ((try? await sqlite.getSetting(
-            "pureV2Migrated", as: Bool.self)) ?? nil) == true
         await loadFromSQLite()
-        for session in sessions { byID[session.id] = session }
-
-        // Legacy SQLite payloads (pre-v2 rows).
-        if let raws = try? await sqlite.fetchRawSessionPayloads() {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            for raw in raws {
-                if var session = try? decoder.decode(
-                    ChatSession.self, from: Data(raw.sessionJSON.utf8)) {
-                    session.messages = raw.messageJSONs.compactMap {
-                        try? decoder.decode(ChatMessage.self,
-                                            from: Data($0.utf8))
-                    }
-                    if byID[session.id] == nil {
-                        byID[session.id] = session
-                    }
-                } else if var legacy = try? JSONDecoder().decode(
-                    LegacySession.self, from: Data(raw.sessionJSON.utf8)) {
-                    legacy.messages = raw.messageJSONs.compactMap {
-                        try? JSONDecoder().decode(
-                            LegacyMessage.self, from: Data($0.utf8))
-                    }
-                    let converted = PureV2Migration.convert(legacy)
-                    if let existing = byID[converted.id],
-                       existing.updatedAt >= converted.updatedAt {
-                        continue
-                    }
-                    byID[converted.id] = converted
-                    changedIDs.insert(converted.id)
-                }
+        let url = legacyStoreFileURL()
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+                log("info", "已删除旧 store.json（旧会话不迁移，用户决定清理）")
+            } catch {
+                log("error", "删除旧 store.json 失败：\(error.localizedDescription)")
             }
         }
-
-        // Legacy store.json settings + sessions. Settings only
-        // on the very first migration; sessions merge on every
-        // re-run (deterministic UUIDs dedupe, newer row wins).
-        let legacyExists = legacyStoreFileExists()
-        let legacySize = (try? FileManager.default.attributesOfItem(
-            atPath: legacyStoreFileURL().path)[.size] as? NSNumber)?
-            .intValue ?? 0
-        log("info", "旧会话迁移检查：store.json 存在=\(legacyExists)，大小=\(legacySize) 字节")
-        var legacyFileHandled = !legacyExists
-        var legacyDecodedSessions = -1
-        var legacyRawSessions = -1
-        if let loaded = loadLegacyStoreFile() {
-            let legacy = loaded.state
-            legacyDecodedSessions = legacy.sessions.count
-            legacyRawSessions = loaded.rawSessionCount
-            log("info", "旧 store.json 解出 \(legacy.sessions.count) 个会话（原始条目 \(loaded.rawSessionCount)，根字段 \(loaded.rootKeys.joined(separator: ","))）")
-            // Done when sessions decoded, or when the file
-            // genuinely holds no session entries (raw count 0:
-            // nothing to migrate, stop retrying every launch).
-            // Raw entries present but zero decoded stays
-            // unhandled so a fixed decoder can retry.
-            legacyFileHandled = !legacy.sessions.isEmpty
-                || loaded.rawSessionCount == 0
-            if !alreadyMigrated {
-                applyLegacySettings(legacy)
-            }
-            for legacySession in legacy.sessions {
-                let converted = PureV2Migration.convert(legacySession)
-                if let existing = byID[converted.id],
-                   existing.updatedAt >= converted.updatedAt {
-                    continue
-                }
-                byID[converted.id] = converted
-                changedIDs.insert(converted.id)
-            }
-        }
-
-        sessions = byID.values.sorted { $0.updatedAt > $1.updatedAt }
-        for session in sessions where changedIDs.contains(session.id) {
-            try? await sqlite.upsertSession(session)
-        }
-        await persistSettings()
-        // Only mark done when the legacy file was actually read
-        // (or genuinely absent); a decode failure retries next
-        // launch instead of silently losing the old sessions.
-        if legacyFileHandled {
-            try? await sqlite.setSetting("pureV2Migrated", value: true)
-            try? await sqlite.setSetting("pureV2MigratedV2", value: true)
-            try? await sqlite.setSetting("pureV2MigratedV3", value: true)
-        } else if legacyDecodedSessions == 0 {
-            log("error", "旧 store.json 有 \(legacyRawSessions) 条原始会话但解出 0 个，未置迁移完成标志，下次启动重试")
-        } else {
-            log("error", "旧 store.json 存在但解析失败，旧会话未迁移，下次启动重试")
-        }
-        if !changedIDs.isEmpty {
-            log("info", "已迁移 \(changedIDs.count) 个旧会话到 SQLite（旧 store.json 保留作备份）")
-        }
+        try? await sqlite.setSetting("pureV2Migrated", value: true)
+        try? await sqlite.setSetting("pureV2MigratedV2", value: true)
+        try? await sqlite.setSetting("pureV2MigratedV3", value: true)
     }
 
     private func applyLegacySettings(_ legacy: LegacyPersistedState) {
