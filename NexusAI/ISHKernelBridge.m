@@ -183,6 +183,7 @@ NEXUS_OFFLOAD_HANDLER(nexus_ffmpeg_handler, ISHFFmpegCommand)
 NEXUS_OFFLOAD_HANDLER(nexus_drive_handler, ISHDriveCommand)
 NEXUS_OFFLOAD_HANDLER(nexus_proxy_handler, ISHProxyCommand)
 NEXUS_OFFLOAD_HANDLER(nexus_browser_handler, ISHBrowserCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_notes_handler, ISHNotesCommand)
 
 typedef int (*nexus_offload_handler_fn)(int, char **, int, int, int);
 struct nexus_offload_entry {
@@ -222,6 +223,7 @@ static void nexus_register_offload_commands(void) {
         {"apple-drive", nexus_drive_handler},
         {"nexus-proxy", nexus_proxy_handler},
         {"minis-browser-use", nexus_browser_handler},
+        {"apple-notes", nexus_notes_handler},
     };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
         int err = native_offload_add_handler(entries[i].name,

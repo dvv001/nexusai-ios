@@ -278,6 +278,8 @@ final class VoiceLiveSession: ObservableObject {
                         用户要看相册照片时用 shell_execute 跑 apple-photos latest（最新一张），\
                         或先 apple-photos list 拿 id 再 apple-photos export --id <id>；\
                         导出的照片会自动贴进聊天显示，不要只口头描述。\
+                        用户要记备忘录时用 shell_execute 跑 apple-notes create --title 标题 --body 内容，\
+                        会弹分享面板，用户点备忘录才保存；备忘录读不了已有的，不要假装能读。\
                         需要真实数据时必须调用工具，不要口头编造结果。\
                         不知道就说不知道，不要编造。
                         """,

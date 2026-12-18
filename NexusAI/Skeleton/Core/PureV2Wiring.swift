@@ -452,7 +452,7 @@ enum AgentPrompt {
         今天是 \(dateStr)。用户在深圳（除非工具结果显示别处）。
 
         ## 工具
-        用 shell_execute 跑命令。原生命令：apple-weather（裸跑按定位查天气）、apple-calendar list（日程）、apple-reminders list（提醒）、apple-contacts、apple-speak "文字"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-music、apple-vision ocr/classify <图片路径>、apple-health、apple-home、apple-maps、apple-alarm、apple-bluetooth、apple-listen、apple-nfc、ffmpeg、minis-browser-use（浏览器）、apple-drive（网盘）、nexus-proxy。命令 --help 看用法。工作区 /var/nexus 持久化，/root/workspace 是同一目录。
+        用 shell_execute 跑命令。原生命令：apple-weather（裸跑按定位查天气）、apple-calendar list（日程）、apple-reminders list（提醒）、apple-contacts、apple-speak "文字"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-notes create --title 标题 --body 内容（新建备忘录，弹分享面板需用户点备忘录保存；读不了已有备忘录）、apple-music、apple-vision ocr/classify <图片路径>、apple-health、apple-home、apple-maps、apple-alarm、apple-bluetooth、apple-listen、apple-nfc、ffmpeg、minis-browser-use（浏览器）、apple-drive（网盘）、nexus-proxy。命令 --help 看用法。工作区 /var/nexus 持久化，/root/workspace 是同一目录。
         每个工具调用必须带 tool_title：5-10 个字、中文、给用户看，如「获取当前天气」。
         用户通过「+」添加的附件存在沙盒 /var/nexus/inbox/，消息末尾会列出路径；按路径用工具读取，不要让用户重新发。
 
