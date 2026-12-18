@@ -119,7 +119,7 @@ actor ToolEngine {
     static let registry: [AgentToolDefinition] = [
         AgentToolDefinition(
             name: "shell_execute",
-            description: "在 Alpine Linux 沙盒里执行 shell 命令。原生能力都是命令：apple-weather（天气，裸跑按定位）、apple-calendar list、apple-reminders list、apple-contacts、apple-speak \"文字\"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-notes create（新建备忘录，分享面板确认）、apple-music、apple-vision ocr/classify <图片路径>、apple-health、apple-home、apple-maps、apple-alarm、apple-bluetooth、apple-listen、apple-nfc、ffmpeg、minis-browser-use navigate <url> / screenshot / snapshot、apple-drive（网盘）、nexus-proxy。每个命令加 --help 看用法。工作区 /var/nexus 持久化。",
+            description: "在 Alpine Linux 沙盒里执行 shell 命令。原生能力都是命令：apple-weather（天气，裸跑按定位）、apple-calendar list、apple-reminders list、apple-contacts、apple-speak \"文字\"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-notes create（新建备忘录，分享面板确认）、apple-mail send（发邮件，系统面板确认）、apple-message send（发短信，面板确认）、apple-call 号码（拨号确认）、apple-torch on/off（手电筒）、apple-battery（电量）、apple-brightness get/set（亮度）、apple-wifi（网络状态，读不到 SSID）、apple-files import/export（选文件进出沙盒）、apple-camera（拍照贴聊天）、apple-qr generate/scan（二维码）、apple-translate --to en 文字（离线翻译，语言包需已下载）、apple-shortcuts run --name 名字（启动快捷指令，拿不到结果）、apple-music、apple-vision ocr/classify <图片路径>、apple-maps、apple-alarm、apple-bluetooth、apple-listen、ffmpeg、minis-browser-use navigate <url> / screenshot / snapshot、apple-drive（网盘）、nexus-proxy。每个命令加 --help 看用法。工作区 /var/nexus 持久化。",
             parametersSchemaJSON: """
             {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题，5-10 个字，如「获取当前天气」"},\

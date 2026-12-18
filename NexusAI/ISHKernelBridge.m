@@ -184,6 +184,18 @@ NEXUS_OFFLOAD_HANDLER(nexus_drive_handler, ISHDriveCommand)
 NEXUS_OFFLOAD_HANDLER(nexus_proxy_handler, ISHProxyCommand)
 NEXUS_OFFLOAD_HANDLER(nexus_browser_handler, ISHBrowserCommand)
 NEXUS_OFFLOAD_HANDLER(nexus_notes_handler, ISHNotesCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_mail_handler, ISHMailCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_message_handler, ISHMessageCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_call_handler, ISHCallCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_torch_handler, ISHTorchCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_battery_handler, ISHBatteryCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_brightness_handler, ISHBrightnessCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_wifi_handler, ISHWifiCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_files_handler, ISHFilesCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_camera_handler, ISHCameraCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_qr_handler, ISHQRCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_translate_handler, ISHTranslateCommand)
+NEXUS_OFFLOAD_HANDLER(nexus_shortcuts_handler, ISHShortcutsCommand)
 
 typedef int (*nexus_offload_handler_fn)(int, char **, int, int, int);
 struct nexus_offload_entry {
@@ -194,7 +206,8 @@ struct nexus_offload_entry {
 static void nexus_register_offload_commands(void) {
     // Batch A: 17 canonical + 5 aliases = 22. Batch B adds ffmpeg,
     // apple-drive, nexus-proxy = 25. Batch C adds minis-browser-use
-    // = 26 of 32 registry slots. Later batches (scheduled, sessions,
+    // Minis aliases dropped 2026-12-18 to fit apple-notes + system
+    // commands within 32 registry slots (29 used).
     // config, ...) share the rest.
     static const struct nexus_offload_entry entries[] = {
         {"apple-weather", nexus_weather_handler},
@@ -203,27 +216,31 @@ static void nexus_register_offload_commands(void) {
         {"apple-contacts", nexus_contacts_handler},
         {"apple-speak", nexus_speak_handler},
         {"apple-listen", nexus_listen_handler},
-        {"apple-speech", nexus_listen_handler},     // Minis alias
         {"apple-vision", nexus_vision_handler},
         {"apple-clipboard", nexus_clipboard_handler},
         {"apple-photos", nexus_photos_handler},
         {"apple-location", nexus_location_handler},
         {"apple-maps", nexus_maps_handler},
         {"apple-music", nexus_music_handler},
-        {"apple-player", nexus_music_handler},      // Minis alias
-        {"apple-media", nexus_music_handler},       // Minis alias
         {"apple-alarm", nexus_alarm_handler},
         {"apple-bluetooth", nexus_bluetooth_handler},
-        {"apple-health", nexus_health_handler},
-        {"apple-healthkit", nexus_health_handler},  // Minis alias
-        {"apple-home", nexus_home_handler},
-        {"apple-homekit", nexus_home_handler},      // Minis alias
-        {"apple-nfc", nexus_nfc_handler},
         {"ffmpeg", nexus_ffmpeg_handler},
         {"apple-drive", nexus_drive_handler},
         {"nexus-proxy", nexus_proxy_handler},
         {"minis-browser-use", nexus_browser_handler},
         {"apple-notes", nexus_notes_handler},
+        {"apple-mail", nexus_mail_handler},
+        {"apple-message", nexus_message_handler},
+        {"apple-call", nexus_call_handler},
+        {"apple-torch", nexus_torch_handler},
+        {"apple-battery", nexus_battery_handler},
+        {"apple-brightness", nexus_brightness_handler},
+        {"apple-wifi", nexus_wifi_handler},
+        {"apple-files", nexus_files_handler},
+        {"apple-camera", nexus_camera_handler},
+        {"apple-qr", nexus_qr_handler},
+        {"apple-translate", nexus_translate_handler},
+        {"apple-shortcuts", nexus_shortcuts_handler},
     };
     for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
         int err = native_offload_add_handler(entries[i].name,
