@@ -608,7 +608,7 @@ private func succeed(_ tool: String, _ action: String,
             var imported: [String] = []
             for url in urls {
                 let name = ISHOffload.uniqueFileName(
-                    prefix: "", ext: url.pathExtension.isEmpty
+                    prefix: "", extension: url.pathExtension.isEmpty
                         ? "bin" : url.pathExtension)
                 let destName = url.lastPathComponent.isEmpty
                     ? name : url.lastPathComponent
