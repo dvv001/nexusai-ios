@@ -306,6 +306,10 @@ actor SQLiteStore {
             try? execute("ROLLBACK;")
             throw error
         }
+        // DELETE only frees pages internally; VACUUM rebuilds
+        // the file so its size on disk actually shrinks.
+        // Must run outside a transaction.
+        try execute("VACUUM;")
     }
 
     func databaseFileSizeBytes() -> Int64 {
