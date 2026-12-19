@@ -256,7 +256,8 @@ struct ChatView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
-                if KeychainStore.loadAPIKey(for: store.activeProvider.id).isEmpty {
+                if store.activeProvider.apiProtocol != .localNexFunc,
+                   KeychainStore.loadAPIKey(for: store.activeProvider.id).isEmpty {
                     Text("未填 API Key")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)

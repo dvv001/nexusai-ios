@@ -29,8 +29,15 @@ enum NexFuncLoop {
     }
 
     /// Full turn. Returns the assistant text for the chat.
+    /// Default city when the task names none (user lives in
+    /// Shenzhen; build 38 invented "London" without this).
+    static let defaultCity = "深圳"
+
     static func run(userText: String) async -> String {
-        let prompt = functionList + "\n\nTask: " + userText
+        let prompt = functionList
+            + "\n\nDefault city: Shenzhen (深圳). "
+            + "If the task does not name a city, use Shenzhen."
+            + "\n\nTask: " + userText
         let raw: String
         do {
             raw = try await NexFuncEngine.shared.generate(
@@ -42,25 +49,93 @@ enum NexFuncLoop {
         guard let calls = parseCalls(raw), !calls.isEmpty else {
             return "NexFunc-1B 没有给出可执行的函数调用，原始输出：\n\(raw)"
         }
-        var results: [[String: Any]] = []
-        for call in calls {
-            results.append(await execute(call))
+        // No second inference pass: template-format the result
+        // directly. One pass instead of two halves the wait and
+        // the answer can only contain executor facts.
+        var lines: [String] = []
+        for var call in calls {
+            if call.function.hasPrefix("weather_"),
+               !taskNamesCity(userText) {
+                call.arguments["city"] = defaultCity
+            }
+            lines.append(formatResult(await execute(call),
+                                      call: call))
         }
-        let resultJSON = jsonString(results)
-        // Second pass: let the model phrase the answer. If it
-        // parrots JSON or fails, fall back to the raw result —
-        // never invent an answer the executor did not produce.
-        let phrasePrompt = """
-        以下是函数执行结果（JSON）。请用简体中文简短回答用户的问题，只说结果里有的事实，不要输出 JSON。
-        用户问题：\(userText)
-        执行结果：\(resultJSON)
-        """
-        if let answer = try? await NexFuncEngine.shared.generate(
-            userText: phrasePrompt, maxTokens: 256),
-           !answer.isEmpty, !answer.hasPrefix("{") {
-            return answer
+        return lines.joined(separator: "\n\n")
+    }
+
+    // MARK: - Human formatting (no raw JSON to the user)
+
+    /// True when the task itself names a city we recognise, so
+    /// the default-city override must not replace it.
+    static func taskNamesCity(_ text: String) -> Bool {
+        let known = ["深圳", "广州", "香港", "北京", "上海",
+                     "伦敦", "纽约", "东京", "巴黎", "Shenzhen",
+                     "Guangzhou", "Hong Kong", "Beijing",
+                     "Shanghai", "London", "New York", "Tokyo",
+                     "Paris"]
+        return known.contains {
+            text.localizedCaseInsensitiveContains($0)
         }
-        return "执行结果：\n\(resultJSON)"
+    }
+
+    static func formatResult(_ outcome: [String: Any],
+                             call: Call) -> String {
+        let payload = outcome["result"] as? [String: Any] ?? [:]
+        let ok = outcome["ok"] as? Bool ?? false
+        if !ok {
+            if let reason = payload["reason"] as? String {
+                return reason
+            }
+            return payload["error"] as? String
+                ?? "执行失败（\(call.function)）。"
+        }
+        switch call.function {
+        case "weather_get":
+            let city = payload["city"] as? String ?? defaultCity
+            let weather = payload["weather"] as? String ?? ""
+            let temp = num(payload["temperature_c"])
+            let feels = num(payload["apparent_temperature_c"])
+            let humidity = num(payload["humidity_percent"])
+            let wind = num(payload["wind_speed_kmh"])
+            return "\(city)现在\(weather)，\(temp)°C"
+                + "（体感 \(feels)°C），湿度 \(humidity)%"
+                + "，风速 \(wind) km/h。"
+        case "weather_forecast":
+            let city = payload["city"] as? String ?? defaultCity
+            let rows = payload["forecast"] as? [[String: Any]]
+                ?? []
+            var lines = ["\(city)天气预报："]
+            for row in rows {
+                lines.append(
+                    "\(row["date"] as? String ?? "") "
+                    + "\(row["weather"] as? String ?? "")，"
+                    + "\(num(row["low_c"]))–\(num(row["high_c"]))°C"
+                    + "，降雨概率 "
+                    + "\(num(row["rain_probability_percent"]))%")
+            }
+            return lines.joined(separator: "\n")
+        case "file_read":
+            return payload["output"] as? String ?? "（文件为空）"
+        case "file_write":
+            return "已写入文件。"
+        case "shell_execute":
+            let output = (payload["output"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return output.isEmpty ? "命令已执行，无输出。" : output
+        default:
+            return "已执行 \(call.function)。"
+        }
+    }
+
+    private static func num(_ value: Any?) -> String {
+        if let d = value as? Double {
+            return d == d.rounded()
+                ? String(Int(d)) : String(format: "%.1f", d)
+        }
+        if let i = value as? Int { return String(i) }
+        if let s = value as? String { return s }
+        return "?"
     }
 
     // MARK: - Parsing
@@ -174,21 +249,44 @@ enum NexFuncLoop {
             return result(call, ok: false,
                           payload: ["error": "缺少 city 参数"])
         }
+        // Primary: Open-Meteo (short timeout, one retry so a
+        // dead route fails fast instead of hanging the turn).
+        // Fallback: wttr.in (free, no key, format=j2) — a
+        // different domain, for networks that cannot reach
+        // Open-Meteo (seen on device 2026-12-20: connection
+        // interrupted on 4G while other apps worked).
+        var failures: [String] = []
+        for attempt in 0..<2 {
+            do {
+                let place = try await geocode(city: city)
+                var payload = try await forecast(
+                    latitude: place.latitude,
+                    longitude: place.longitude,
+                    days: forecastDays)
+                payload["city"] = place.name
+                payload["region"] = place.region
+                payload["country"] = place.country
+                payload["source"] = "Open-Meteo"
+                return result(call, ok: true, payload: payload)
+            } catch {
+                failures.append(
+                    "Open-Meteo 第\(attempt + 1)次："
+                    + error.localizedDescription)
+            }
+        }
         do {
-            let place = try await geocode(city: city)
-            var payload = try await forecast(
-                latitude: place.latitude,
-                longitude: place.longitude,
-                days: forecastDays)
-            payload["city"] = place.name
-            payload["region"] = place.region
-            payload["country"] = place.country
-            payload["source"] = "Open-Meteo (free, no API key)"
+            var payload = try await wttrWeather(
+                city: city, days: forecastDays)
+            payload["city"] = city
+            payload["source"] = "wttr.in"
             return result(call, ok: true, payload: payload)
         } catch {
-            return result(call, ok: false, payload: [
-                "error": "天气查询失败：\(error.localizedDescription)"])
+            failures.append(
+                "wttr.in：" + error.localizedDescription)
         }
+        return result(call, ok: false, payload: [
+            "error": "天气查询失败（"
+                + failures.joined(separator: "；") + "）"])
     }
 
     private struct Place {
@@ -301,10 +399,78 @@ enum NexFuncLoop {
         ]
     }
 
-    private static func getJSON(_ url: URL) async throws
-        -> [String: Any] {
+    /// wttr.in fallback. format=j2: current_condition +
+    /// weather[] daily rows, all values are strings.
+    /// Docs: https://wttr.in/:help (free, no API key).
+    private static func wttrWeather(city: String, days: Int?)
+        async throws -> [String: Any] {
+        let encoded = city.addingPercentEncoding(
+            withAllowedCharacters: .urlPathAllowed) ?? city
+        let url = URL(string:
+            "https://wttr.in/\(encoded)?format=j2")!
+        let json = try await getJSON(url, timeout: 8)
+        if let days {
+            let rows = (json["weather"] as? [[String: Any]] ?? [])
+                .prefix(days).map { day -> [String: Any] in
+                    ["date": day["date"] as? String ?? "",
+                     "weather": "见温度",
+                     "high_c": Double(
+                        day["maxtempC"] as? String ?? "") ?? 0,
+                     "low_c": Double(
+                        day["mintempC"] as? String ?? "") ?? 0,
+                     "rain_probability_percent": 0]
+                }
+            guard !rows.isEmpty else {
+                throw NSError(domain: "NexFunc", code: 502,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                            "wttr.in 预报为空"])
+            }
+            return ["forecast": Array(rows)]
+        }
+        guard let current = (json["current_condition"]
+            as? [[String: Any]])?.first else {
+            throw NSError(domain: "NexFunc", code: 502,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "wttr.in 当前天气为空"])
+        }
+        return [
+            "temperature_c": Double(
+                current["temp_C"] as? String ?? "") ?? 0,
+            "apparent_temperature_c": Double(
+                current["FeelsLikeC"] as? String ?? "") ?? 0,
+            "humidity_percent": Int(
+                current["humidity"] as? String ?? "") ?? 0,
+            "weather": wwoText(
+                Int(current["weatherCode"] as? String ?? "")
+                    ?? -1),
+            "wind_speed_kmh": Double(
+                current["windspeedKmph"] as? String ?? "") ?? 0,
+        ]
+    }
+
+    /// WorldWeatherOnline codes (wttr.in backend) -> Chinese.
+    static func wwoText(_ code: Int) -> String {
+        switch code {
+        case 113: return "晴天"
+        case 116: return "局部多云"
+        case 119: return "多云"
+        case 122: return "阴天"
+        case 143, 248, 260: return "雾"
+        case 176, 263, 266, 293, 296: return "小雨"
+        case 299, 302, 353: return "中雨"
+        case 305, 308, 356, 359: return "大雨"
+        case 200, 386, 389: return "雷暴"
+        case 179, 227, 230, 323, 326, 368: return "小雪"
+        case 329, 332, 335, 338, 371: return "大雪"
+        default: return "未知（代码 \(code)）"
+        }
+    }
+
+    private static func getJSON(_ url: URL,
+                                timeout: TimeInterval = 6)
+        async throws -> [String: Any] {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = timeout
         request.setValue("NexFunc-Executor/0.1",
                          forHTTPHeaderField: "User-Agent")
         let (data, _) = try await URLSession.shared.data(

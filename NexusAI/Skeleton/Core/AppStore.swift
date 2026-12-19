@@ -822,6 +822,12 @@ extension AppStore {
         // NexFunc-1B local loop: no API key, no cloud transport.
         // Everything below this branch is the untouched cloud path.
         if provider.apiProtocol == .localNexFunc {
+            // Visible status while the local model loads/runs
+            // (inference itself is off the main thread, in the
+            // NexFuncEngine actor).
+            resetStreaming(sessionID: sessionID)
+            appendStreamingDelta("NexFunc-1B 本地思考中…")
+            publishStreaming(sessionID: sessionID)
             let answer = await NexFuncLoop.run(userText: text)
             finishWithAssistant(sessionID: sessionID, text: answer)
             return
@@ -1567,6 +1573,11 @@ extension AppStore {
 
     func testActiveProvider() async -> String {
         let provider = activeProvider
+        if provider.apiProtocol == .localNexFunc {
+            return NexFuncModelStore.isImported
+                ? "NexFunc-1B 本地模型已导入，不需要 API Key。"
+                : "NexFunc-1B 模型还没有导入，请在模型供应商里导入 GGUF。"
+        }
         let key = KeychainStore.loadAPIKey(for: provider.id)
         guard !key.isEmpty else {
             return "未配置 API Key，先在模型供应商里填入。"
