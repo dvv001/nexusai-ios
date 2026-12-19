@@ -128,6 +128,13 @@ final class AppStore {
         }
         sessions.sort { $0.updatedAt > $1.updatedAt }
         if providers.isEmpty { providers = ProviderPreset.defaults }
+        // NexFunc-1B local provider must exist for existing
+        // installs whose provider list was persisted before it.
+        if !providers.contains(where: { $0.id == "nexfunc-local" }),
+           let local = ProviderPreset.defaults.first(
+            where: { $0.id == "nexfunc-local" }) {
+            providers.insert(local, at: 0)
+        }
         if !providers.contains(where: { $0.id == activeProviderID }) {
             activeProviderID = providers[0].id
         }
@@ -812,6 +819,13 @@ extension AppStore {
         persistSession(id: sessionID)
 
         let provider = activeProvider
+        // NexFunc-1B local loop: no API key, no cloud transport.
+        // Everything below this branch is the untouched cloud path.
+        if provider.apiProtocol == .localNexFunc {
+            let answer = await NexFuncLoop.run(userText: text)
+            finishWithAssistant(sessionID: sessionID, text: answer)
+            return
+        }
         let apiKey = KeychainStore.loadAPIKey(for: provider.id)
         guard !apiKey.trimmingCharacters(in: .whitespaces).isEmpty else {
             finishWithAssistant(

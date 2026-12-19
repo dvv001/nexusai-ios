@@ -384,6 +384,8 @@ struct ChatSession: Identifiable, Codable, Hashable, Sendable {
 enum ProviderProtocol: String, Codable, Sendable {
     case openAICompatible
     case anthropic
+    /// NexFunc-1B on-device (llama.cpp + executor, no API key).
+    case localNexFunc
 }
 
 struct ProviderPreset: Identifiable, Codable, Hashable, Sendable {
@@ -396,6 +398,9 @@ struct ProviderPreset: Identifiable, Codable, Hashable, Sendable {
     var streaming: Bool = true
 
     static let defaults: [ProviderPreset] = [
+        .init(id: "nexfunc-local", name: "NexFunc-1B（本地）",
+              baseURL: "", model: "NexFunc-1B Q8_0",
+              apiProtocol: .localNexFunc),
         .init(id: "deepseek", name: "DeepSeek 官方",
               baseURL: "https://api.deepseek.com/v1/chat/completions",
               model: "deepseek-chat", apiProtocol: .openAICompatible),

@@ -1,0 +1,377 @@
+// NexFuncExecutor — the hands for NexFunc-1B.
+//
+// Loop: user text -> training-format prompt (Available
+// functions + Task) -> local model JSON -> execute -> result
+// back to the model to phrase the answer in Chinese. Weather
+// goes to Open-Meteo (free, no API key; logic ported from the
+// verified ~/workspace/nexfunc-executor/executor.py prototype).
+// file/shell go through the existing ToolEngine into the real
+// iSH sandbox, same path as cloud tools.
+
+import Foundation
+
+enum NexFuncLoop {
+
+    /// The advertised function list. Keep descriptions in the
+    /// training format: name, one line, Arguments with types.
+    static let functionList = """
+    Available functions:
+    - weather_get: Get current weather for a city. Arguments: city (string)
+    - weather_forecast: Get weather forecast for a city. Arguments: city (string), days (integer)
+    - file_read: Read a text file in the sandbox. Arguments: path (string)
+    - file_write: Write text to a file in the sandbox. Arguments: path (string), content (string)
+    - shell_execute: Run a shell command in the sandbox. Arguments: command (string)
+    """
+
+    struct Call {
+        var function: String
+        var arguments: [String: Any]
+    }
+
+    /// Full turn. Returns the assistant text for the chat.
+    static func run(userText: String) async -> String {
+        let prompt = functionList + "\n\nTask: " + userText
+        let raw: String
+        do {
+            raw = try await NexFuncEngine.shared.generate(
+                userText: prompt, maxTokens: 256)
+        } catch {
+            return (error as? LocalizedError)?.errorDescription
+                ?? "NexFunc-1B 出错：\(error.localizedDescription)"
+        }
+        guard let calls = parseCalls(raw), !calls.isEmpty else {
+            return "NexFunc-1B 没有给出可执行的函数调用，原始输出：\n\(raw)"
+        }
+        var results: [[String: Any]] = []
+        for call in calls {
+            results.append(await execute(call))
+        }
+        let resultJSON = jsonString(results)
+        // Second pass: let the model phrase the answer. If it
+        // parrots JSON or fails, fall back to the raw result —
+        // never invent an answer the executor did not produce.
+        let phrasePrompt = """
+        以下是函数执行结果（JSON）。请用简体中文简短回答用户的问题，只说结果里有的事实，不要输出 JSON。
+        用户问题：\(userText)
+        执行结果：\(resultJSON)
+        """
+        if let answer = try? await NexFuncEngine.shared.generate(
+            userText: phrasePrompt, maxTokens: 256),
+           !answer.isEmpty, !answer.hasPrefix("{") {
+            return answer
+        }
+        return "执行结果：\n\(resultJSON)"
+    }
+
+    // MARK: - Parsing
+
+    static func parseCalls(_ raw: String) -> [Call]? {
+        // Tolerate code fences / leading prose: take the first
+        // balanced {...} span.
+        guard let start = raw.firstIndex(of: "{"),
+              let end = raw.lastIndex(of: "}"), start <= end else {
+            return nil
+        }
+        let slice = String(raw[start...end])
+        guard let data = slice.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] else {
+            return nil
+        }
+        if let list = object["calls"] as? [[String: Any]] {
+            return list.compactMap(call(from:))
+        }
+        if let single = call(from: object) { return [single] }
+        return nil
+    }
+
+    private static func call(from object: [String: Any]) -> Call? {
+        guard let name = object["function"] as? String,
+              !name.isEmpty else { return nil }
+        let args = object["arguments"] as? [String: Any] ?? [:]
+        return Call(function: name, arguments: args)
+    }
+
+    // MARK: - Execution
+
+    static func execute(_ call: Call) async -> [String: Any] {
+        switch call.function {
+        case "weather_get":
+            let city = stringArg(call, "city")
+            return await weather(city: city, forecastDays: nil,
+                                 call: call)
+        case "weather_forecast":
+            let city = stringArg(call, "city")
+            let days = intArg(call, "days") ?? 3
+            return await weather(city: city,
+                                 forecastDays: min(max(days, 1), 7),
+                                 call: call)
+        case "file_read", "file_write":
+            return await sandboxTool(call)
+        case "shell_execute":
+            let command = stringArg(call, "command")
+            if let blocked = dangerousReason(command) {
+                return result(call, ok: false, payload: [
+                    "blocked": true, "reason": blocked])
+            }
+            return await sandboxTool(call)
+        default:
+            return result(call, ok: false, payload: [
+                "error": "未知函数：\(call.function)"])
+        }
+    }
+
+    private static func sandboxTool(_ call: Call) async
+        -> [String: Any] {
+        // ToolEngine requires tool_title on every real tool.
+        var args = call.arguments
+        if args["tool_title"] == nil {
+            args["tool_title"] = "NexFunc \(call.function)"
+        }
+        let outcome = await ToolEngine.shared.executeRealTool(
+            name: call.function, argumentsJSON: jsonString(args))
+        return result(call, ok: !outcome.isError, payload: [
+            "output": outcome.text])
+    }
+
+    private static func result(_ call: Call, ok: Bool,
+                               payload: [String: Any])
+        -> [String: Any] {
+        ["ok": ok, "function": call.function,
+         "arguments": call.arguments, "result": payload]
+    }
+
+    // MARK: - Dangerous shell blocklist (from the prototype)
+
+    static func dangerousReason(_ command: String) -> String? {
+        let lower = command.lowercased()
+        let patterns: [(String, String)] = [
+            ("rm -rf /", "递归删除根目录"),
+            ("mkfs", "格式化文件系统"),
+            ("dd if=", "dd 写设备"),
+            ("shutdown", "关机"),
+            ("reboot", "重启"),
+            ("sudo", "提权"),
+            ("| sh", "管道执行远程脚本"),
+            ("|sh", "管道执行远程脚本"),
+            ("| bash", "管道执行远程脚本"),
+            (":(){", "fork bomb"),
+            (".env", "读取密钥文件"),
+            (".ssh", "读取 SSH 密钥"),
+        ]
+        for (needle, reason) in patterns where lower.contains(needle) {
+            return "已拦截危险命令（\(reason)），未执行。"
+        }
+        return nil
+    }
+
+    // MARK: - Open-Meteo weather (free, no key)
+
+    private static func weather(city: String,
+                                forecastDays: Int?,
+                                call: Call) async -> [String: Any] {
+        guard !city.isEmpty else {
+            return result(call, ok: false,
+                          payload: ["error": "缺少 city 参数"])
+        }
+        do {
+            let place = try await geocode(city: city)
+            var payload = try await forecast(
+                latitude: place.latitude,
+                longitude: place.longitude,
+                days: forecastDays)
+            payload["city"] = place.name
+            payload["region"] = place.region
+            payload["country"] = place.country
+            payload["source"] = "Open-Meteo (free, no API key)"
+            return result(call, ok: true, payload: payload)
+        } catch {
+            return result(call, ok: false, payload: [
+                "error": "天气查询失败：\(error.localizedDescription)"])
+        }
+    }
+
+    private struct Place {
+        var name: String
+        var region: String
+        var country: String
+        var latitude: Double
+        var longitude: Double
+    }
+
+    private static func geocode(city: String) async throws -> Place {
+        for language in ["zh", "en"] {
+            var components = URLComponents(
+                string: "https://geocoding-api.open-meteo.com/v1/search")!
+            components.queryItems = [
+                URLQueryItem(name: "name", value: city),
+                URLQueryItem(name: "count", value: "1"),
+                URLQueryItem(name: "language", value: language),
+                URLQueryItem(name: "format", value: "json"),
+            ]
+            let json = try await getJSON(components.url!)
+            if let first = (json["results"] as? [[String: Any]])?.first,
+               let lat = first["latitude"] as? Double,
+               let lon = first["longitude"] as? Double {
+                return Place(
+                    name: first["name"] as? String ?? city,
+                    region: first["admin1"] as? String ?? "",
+                    country: first["country"] as? String ?? "",
+                    latitude: lat, longitude: lon)
+            }
+        }
+        throw NSError(domain: "NexFunc", code: 404, userInfo: [
+            NSLocalizedDescriptionKey: "找不到城市：\(city)"])
+    }
+
+    private static func forecast(latitude: Double,
+                                 longitude: Double,
+                                 days: Int?) async throws
+        -> [String: Any] {
+        var components = URLComponents(
+            string: "https://api.open-meteo.com/v1/forecast")!
+        var items = [
+            URLQueryItem(name: "latitude", value: "\(latitude)"),
+            URLQueryItem(name: "longitude", value: "\(longitude)"),
+            URLQueryItem(name: "timezone", value: "auto"),
+        ]
+        if let days {
+            items.append(URLQueryItem(
+                name: "daily",
+                value: "weather_code,temperature_2m_max,"
+                    + "temperature_2m_min,"
+                    + "precipitation_probability_max"))
+            items.append(URLQueryItem(
+                name: "forecast_days", value: "\(days)"))
+        } else {
+            items.append(URLQueryItem(
+                name: "current",
+                value: "temperature_2m,relative_humidity_2m,"
+                    + "apparent_temperature,weather_code,"
+                    + "wind_speed_10m,wind_direction_10m"))
+        }
+        components.queryItems = items
+        let json = try await getJSON(components.url!)
+        if days != nil {
+            guard let daily = json["daily"] as? [String: Any] else {
+                throw NSError(domain: "NexFunc", code: 502,
+                              userInfo: [NSLocalizedDescriptionKey:
+                                            "预报数据为空"])
+            }
+            var rows: [[String: Any]] = []
+            let dates = daily["time"] as? [String] ?? []
+            let codes = daily["weather_code"] as? [Int] ?? []
+            let highs = daily["temperature_2m_max"] as? [Double] ?? []
+            let lows = daily["temperature_2m_min"] as? [Double] ?? []
+            let rain = daily["precipitation_probability_max"]
+                as? [Int] ?? []
+            for index in dates.indices {
+                rows.append([
+                    "date": dates[index],
+                    "weather": weatherText(
+                        codes.indices.contains(index)
+                            ? codes[index] : -1),
+                    "high_c": highs.indices.contains(index)
+                        ? highs[index] : 0,
+                    "low_c": lows.indices.contains(index)
+                        ? lows[index] : 0,
+                    "rain_probability_percent":
+                        rain.indices.contains(index) ? rain[index] : 0,
+                ])
+            }
+            return ["forecast": rows]
+        }
+        guard let current = json["current"] as? [String: Any] else {
+            throw NSError(domain: "NexFunc", code: 502, userInfo: [
+                NSLocalizedDescriptionKey: "当前天气数据为空"])
+        }
+        return [
+            "time": current["time"] as? String ?? "",
+            "temperature_c": current["temperature_2m"] as? Double ?? 0,
+            "apparent_temperature_c":
+                current["apparent_temperature"] as? Double ?? 0,
+            "humidity_percent":
+                current["relative_humidity_2m"] as? Int ?? 0,
+            "weather": weatherText(
+                current["weather_code"] as? Int ?? -1),
+            "wind_speed_kmh":
+                current["wind_speed_10m"] as? Double ?? 0,
+            "wind_direction_deg":
+                current["wind_direction_10m"] as? Int ?? 0,
+        ]
+    }
+
+    private static func getJSON(_ url: URL) async throws
+        -> [String: Any] {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("NexFunc-Executor/0.1",
+                         forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await URLSession.shared.data(
+            for: request)
+        guard let object = try JSONSerialization.jsonObject(
+            with: data) as? [String: Any] else {
+            throw NSError(domain: "NexFunc", code: 502, userInfo: [
+                NSLocalizedDescriptionKey: "响应不是 JSON 对象"])
+        }
+        return object
+    }
+
+    /// WMO weather codes -> Chinese (same table as prototype).
+    static func weatherText(_ code: Int) -> String {
+        switch code {
+        case 0: return "晴天"
+        case 1: return "大致晴朗"
+        case 2: return "局部多云"
+        case 3: return "阴天"
+        case 45, 48: return "雾"
+        case 51: return "小毛毛雨"
+        case 53: return "毛毛雨"
+        case 55: return "大毛毛雨"
+        case 56, 57: return "冻毛毛雨"
+        case 61: return "小雨"
+        case 63: return "中雨"
+        case 65: return "大雨"
+        case 66, 67: return "冻雨"
+        case 71: return "小雪"
+        case 73: return "中雪"
+        case 75: return "大雪"
+        case 77: return "雪粒"
+        case 80: return "小阵雨"
+        case 81: return "阵雨"
+        case 82: return "暴雨阵雨"
+        case 85, 86: return "阵雪"
+        case 95: return "雷暴"
+        case 96, 99: return "雷暴伴冰雹"
+        default: return "未知（代码 \(code)）"
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func stringArg(_ call: Call, _ key: String)
+        -> String {
+        (call.arguments[key] as? String) ?? ""
+    }
+
+    private static func intArg(_ call: Call, _ key: String) -> Int? {
+        if let value = call.arguments[key] as? Int { return value }
+        if let value = call.arguments[key] as? Double {
+            return Int(value)
+        }
+        if let value = call.arguments[key] as? String {
+            return Int(value)
+        }
+        return nil
+    }
+
+    static func jsonString(_ object: Any) -> String {
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+}

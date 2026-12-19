@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ProvidersSettingsView: View {
     @Environment(AppStore.self) private var store
@@ -73,6 +74,15 @@ struct ProviderEditorView: View {
     @State private var model = ""
     @State private var baseURL = ""
     @State private var savedHint = false
+    @State private var showModelImporter = false
+    @State private var modelStatus = ""
+    @State private var importing = false
+
+    private var isLocalNexFunc: Bool {
+        presetIndex.map {
+            store.providers[$0].apiProtocol == .localNexFunc
+        } ?? false
+    }
 
     private var presetIndex: Int? {
         store.providers.firstIndex { $0.id == providerID }
@@ -80,10 +90,38 @@ struct ProviderEditorView: View {
 
     var body: some View {
         Form {
+            if isLocalNexFunc {
+                Section("NexFunc-1B 本地模型") {
+                    Text(NexFuncModelStore.isImported
+                         ? "已导入模型（\(NexFuncModelStore.importedSizeBytes / 1_000_000) MB），本地推理，不需要 API Key。"
+                         : "还没有导入模型。请选择 NexFunc-1B 的 .gguf 文件（约 1.07 GB）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button(importing ? "导入中…" : "导入 GGUF 模型") {
+                        showModelImporter = true
+                    }
+                    .disabled(importing)
+                    if NexFuncModelStore.isImported {
+                        Button("删除已导入模型", role: .destructive) {
+                            Task {
+                                await NexFuncEngine.shared.unload()
+                                NexFuncModelStore.removeModel()
+                                modelStatus = "模型已删除。"
+                            }
+                        }
+                    }
+                    if !modelStatus.isEmpty {
+                        Text(modelStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
             Section("连接配置") {
                 TextField("模型名称", text: $model)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
+                if !isLocalNexFunc {
                 TextField("接口地址 (URL)", text: $baseURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
@@ -91,6 +129,7 @@ struct ProviderEditorView: View {
                 SecureField("API Key（加密存储于 Keychain）", text: $apiKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled(true)
+                }
             }
 
             Section {
@@ -112,6 +151,30 @@ struct ProviderEditorView: View {
             }
         }
         .navigationTitle(presetIndex.map { store.providers[$0].name } ?? "编辑供应商")
+        .fileImporter(isPresented: $showModelImporter,
+                      allowedContentTypes: [.data]) { result in
+            switch result {
+            case .success(let url):
+                importing = true
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let bytes = try NexFuncModelStore
+                            .importModel(from: url)
+                        await MainActor.run {
+                            importing = false
+                            modelStatus = "导入完成（\(bytes / 1_000_000) MB）。设为当前使用模型后即可在聊天里直接问天气。"
+                        }
+                    } catch {
+                        await MainActor.run {
+                            importing = false
+                            modelStatus = "导入失败：\(error.localizedDescription)"
+                        }
+                    }
+                }
+            case .failure(let error):
+                modelStatus = "选择文件失败：\(error.localizedDescription)"
+            }
+        }
         .onAppear {
             if let idx = presetIndex {
                 model = store.providers[idx].model
