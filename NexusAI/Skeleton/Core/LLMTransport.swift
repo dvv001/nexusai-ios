@@ -296,6 +296,8 @@ struct LLMTransport: Sendable {
                         try await parseOpenAISSE(bytes: bytes, coalescer: coalescer, continuation: continuation)
                     case .anthropic:
                         try await parseAnthropicSSE(bytes: bytes, coalescer: coalescer, continuation: continuation)
+                    case .localNexFunc:
+                        throw LLMError.network("本地 NexFunc provider 不走云端 transport")
                     }
 
                     await coalescer.flush()
@@ -394,6 +396,8 @@ struct LLMTransport: Sendable {
                 body["tools"] = tools.map { $0.anthropicSchema() }
             }
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        case .localNexFunc:
+            throw LLMError.network("本地 NexFunc provider 不走云端 transport")
         }
 
         return req
