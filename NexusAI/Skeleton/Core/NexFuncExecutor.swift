@@ -12,10 +12,8 @@ import Foundation
 
 enum NexFuncLoop {
 
-    /// The advertised function list. Keep descriptions in the
-    /// training format: name, one line, Arguments with types.
-    static let functionList = """
-    Available functions:
+    /// Local extras kept on top of the shared registry.
+    static let localFunctionList = """
     - greeting: Greet the user back. Arguments: text (string)
     - chat: Reply conversationally when no other function fits. Arguments: reply (string)
     - math_add: Add two numbers. Arguments: a (number), b (number)
@@ -25,10 +23,69 @@ enum NexFuncLoop {
     - weather_forecast: Get weather forecast for a city. Arguments: city (string), days (integer)
     - web_search: Search the web for information. Arguments: query (string)
     - web_fetch: Fetch and summarize a web page. Arguments: url (string)
-    - file_read: Read a text file in the sandbox. Arguments: path (string)
-    - file_write: Write text to a file in the sandbox. Arguments: path (string), content (string)
-    - shell_execute: Run a shell command in the sandbox. Arguments: command (string)
     """
+
+    /// apple-* native commands advertised inside the shared
+    /// registry's shell_execute description, parsed out so
+    /// NexFunc shares exactly what cloud models get — no
+    /// second hand-written list to drift.
+    static let appleCommands: [String] = {
+        guard let shell = ToolEngine.registry.first(
+            where: { $0.name == "shell_execute" }) else {
+            return []
+        }
+        var seen: [String] = []
+        let pattern = "apple-[a-z]+"
+        if let regex = try? NSRegularExpression(
+            pattern: pattern) {
+            let text = shell.description
+            let range = NSRange(text.startIndex..., in: text)
+            for match in regex.matches(in: text, range: range) {
+                if let r = Range(match.range, in: text) {
+                    let cmd = String(text[r])
+                    if !seen.contains(cmd) { seen.append(cmd) }
+                }
+            }
+        }
+        return seen
+    }()
+
+    /// Function name for an apple-* command (underscores,
+    /// matching the model's training format).
+    static func appleFunctionName(_ command: String) -> String {
+        command.replacingOccurrences(of: "-", with: "_")
+    }
+
+    /// The advertised function list, generated from the
+    /// shared ToolEngine registry (same 8 tools cloud models
+    /// use) plus its apple-* commands, plus local extras.
+    static var functionList: String {
+        var lines = ["Available functions:", localFunctionList]
+        for tool in ToolEngine.registry {
+            let schema = tool.parametersSchema
+            let props = (schema["properties"]
+                as? [String: Any] ?? [:]).keys
+                .filter { $0 != "tool_title" }.sorted()
+            let args = props.isEmpty
+                ? "none"
+                : props.map { "\($0) (string)" }
+                    .joined(separator: ", ")
+            // shell_execute's full description carries the
+            // apple-* catalogue, listed separately below.
+            let desc = tool.name == "shell_execute"
+                ? "Run a shell command in the sandbox."
+                : String(tool.description.prefix(90))
+            lines.append(
+                "- \(tool.name): \(desc) Arguments: \(args)")
+        }
+        for command in appleCommands {
+            lines.append(
+                "- \(appleFunctionName(command)): "
+                + "Native iOS command \(command). "
+                + "Arguments: args (string, optional)")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     struct Call {
         var function: String
@@ -40,12 +97,16 @@ enum NexFuncLoop {
     /// Shenzhen; build 38 invented "London" without this).
     static let defaultCity = "深圳"
 
-    static let knownFunctions: Set<String> = [
-        "greeting", "chat", "math_add", "math_calc",
-        "time_now", "weather_get", "weather_forecast",
-        "web_search", "web_fetch", "file_read",
-        "file_write", "shell_execute",
-    ]
+    static var knownFunctions: Set<String> {
+        var names: Set<String> = [
+            "greeting", "chat", "math_add", "math_calc",
+            "time_now", "weather_get", "weather_forecast",
+            "web_search", "web_fetch",
+        ]
+        names.formUnion(ToolEngine.registry.map(\.name))
+        names.formUnion(appleCommands.map(appleFunctionName))
+        return names
+    }
 
     /// Map names the model invents to real tools.
     static func normalize(_ name: String) -> String {
@@ -62,8 +123,23 @@ enum NexFuncLoop {
             return "web_search"
         case "fetch_url", "fetch", "open_url":
             return "web_fetch"
+        case "location_get", "get_location", "where_am_i",
+             "location", "gps":
+            return "apple_location"
+        case "calendar", "calendar_list", "events":
+            return "apple_calendar"
+        case "reminders", "reminder_list":
+            return "apple_reminders"
+        case "contacts", "contact_list":
+            return "apple_contacts"
+        case "battery", "battery_level":
+            return "apple_battery"
+        case "notes", "note_create":
+            return "apple_notes"
         default:
-            return name
+            // apple-location -> apple_location etc.
+            return name.lowercased()
+                .replacingOccurrences(of: "-", with: "_")
         }
     }
 
@@ -211,7 +287,10 @@ enum NexFuncLoop {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return output.isEmpty ? "命令已执行，无输出。" : output
         default:
-            return "已执行 \(call.function)。"
+            let output = (payload["output"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return output.isEmpty
+                ? "已执行 \(call.function)。" : output
         }
     }
 
@@ -304,7 +383,11 @@ enum NexFuncLoop {
             return await weather(city: city,
                                  forecastDays: min(max(days, 1), 7),
                                  call: call)
-        case "file_read", "file_write":
+        case "file_read", "file_write", "browser_use",
+             "memory_write", "memory_get", "schedule_task",
+             "ask_user":
+            // Shared registry tools, same ToolEngine path
+            // cloud models use. No reimplementation.
             return await sandboxTool(call)
         case "shell_execute":
             let command = stringArg(call, "command")
@@ -314,6 +397,27 @@ enum NexFuncLoop {
             }
             return await sandboxTool(call)
         default:
+            if appleCommands.contains(where: {
+                appleFunctionName($0) == call.function
+            }) {
+                let command = call.function
+                    .replacingOccurrences(of: "_", with: "-")
+                let extra = stringArg(call, "args")
+                var shellCall = call
+                shellCall.function = "shell_execute"
+                shellCall.arguments = [
+                    "command": extra.isEmpty
+                        ? command : command + " " + extra,
+                    "tool_title": "NexFunc \(command)",
+                ]
+                if let blocked = dangerousReason(
+                    shellCall.arguments["command"]
+                        as? String ?? "") {
+                    return result(call, ok: false, payload: [
+                        "blocked": true, "reason": blocked])
+                }
+                return await sandboxTool(shellCall)
+            }
             return result(call, ok: false, payload: [
                 "error": "这个功能我暂时不会，"
                     + "可以试试查天气、算数或上网查资料。"])
@@ -330,7 +434,7 @@ enum NexFuncLoop {
         let outcome = await ToolEngine.shared.executeRealTool(
             name: call.function, argumentsJSON: jsonString(args))
         return result(call, ok: !outcome.isError, payload: [
-            "output": outcome.text])
+            "output": outcome.askQuestion ?? outcome.text])
     }
 
     private static func result(_ call: Call, ok: Bool,
