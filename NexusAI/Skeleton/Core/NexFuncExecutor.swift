@@ -12,17 +12,21 @@ import Foundation
 
 enum NexFuncLoop {
 
-    /// Local extras kept on top of the shared registry.
+    /// Compact local extras: name(args) only. Build 41 put
+    /// long descriptions for all 45 functions in every prompt;
+    /// the prompt outgrew the 512-token decode batch and every
+    /// turn failed llama_decode=-1 on device. Keep lines short
+    /// and only advertise relevant tools (below).
     static let localFunctionList = """
-    - greeting: Greet the user back. Arguments: text (string)
-    - chat: Reply conversationally when no other function fits. Arguments: reply (string)
-    - math_add: Add two numbers. Arguments: a (number), b (number)
-    - math_calc: Calculate an arithmetic expression. Arguments: expression (string)
-    - time_now: Get the current date and time. Arguments: none
-    - weather_get: Get current weather for a city. Arguments: city (string)
-    - weather_forecast: Get weather forecast for a city. Arguments: city (string), days (integer)
-    - web_search: Search the web for information. Arguments: query (string)
-    - web_fetch: Fetch and summarize a web page. Arguments: url (string)
+    - greeting(text)
+    - chat(reply)
+    - math_add(a,b)
+    - math_calc(expression)
+    - time_now()
+    - weather_get(city)
+    - weather_forecast(city,days)
+    - web_search(query)
+    - web_fetch(url)
     """
 
     /// apple-* native commands advertised inside the shared
@@ -56,33 +60,73 @@ enum NexFuncLoop {
         command.replacingOccurrences(of: "-", with: "_")
     }
 
-    /// The advertised function list, generated from the
-    /// shared ToolEngine registry (same 8 tools cloud models
-    /// use) plus its apple-* commands, plus local extras.
-    static var functionList: String {
+    /// Keyword hints (Chinese + English) per shared/apple
+    /// function. Only matching tools join the prompt; the
+    /// executor still knows every shared tool, so a model
+    /// naming one unadvertised still executes.
+    static let toolKeywords: [String: [String]] = [
+        "shell_execute": ["shell", "命令", "终端", "脚本", "运行"],
+        "file_read": ["读文件", "打开文件", "查看文件", "read file"],
+        "file_write": ["写文件", "保存文件", "写入", "write file"],
+        "browser_use": ["浏览器", "打开网页", "browser"],
+        "memory_write": ["记住", "记下", "memory"],
+        "memory_get": ["记得", "回忆", "memory"],
+        "schedule_task": ["定时", "计划任务", "schedule"],
+        "apple_weather": ["天气", "气温", "下雨", "weather"],
+        "apple_calendar": ["日历", "日程", "行程", "calendar", "会议"],
+        "apple_reminders": ["提醒", "待办", "reminder"],
+        "apple_contacts": ["联系人", "通讯录", "电话号码", "contact"],
+        "apple_speak": ["朗读", "读出来", "speak"],
+        "apple_clipboard": ["剪贴板", "粘贴", "clipboard"],
+        "apple_location": ["位置", "在哪", "哪里", "定位", "location", "where"],
+        "apple_photos": ["照片", "相册", "图片", "photo"],
+        "apple_notes": ["备忘", "笔记", "note"],
+        "apple_mail": ["邮件", "邮箱", "mail", "email"],
+        "apple_message": ["短信", "发消息", "message"],
+        "apple_call": ["打电话", "拨打", "call"],
+        "apple_torch": ["电筒", "手电", "torch", "flashlight"],
+        "apple_battery": ["电池", "电量", "battery"],
+        "apple_brightness": ["亮度", "brightness"],
+        "apple_wifi": ["wifi", "无线网", "网络状态"],
+        "apple_files": ["文件列表", "files"],
+        "apple_camera": ["相机", "拍照", "camera"],
+        "apple_qr": ["二维码", "扫码", "qr"],
+        "apple_translate": ["翻译", "translate"],
+        "apple_shortcuts": ["快捷指令", "shortcut"],
+        "apple_music": ["音乐", "播放", "music", "歌曲"],
+        "apple_vision": ["识别图片", "vision", "ocr"],
+        "apple_maps": ["地图", "导航", "路线", "map"],
+        "apple_alarm": ["闹钟", "alarm"],
+        "apple_bluetooth": ["蓝牙", "bluetooth"],
+        "apple_listen": ["听写", "语音转文字", "listen"],
+        "apple_drive": ["云盘", "drive", "网盘"],
+    ]
+
+    /// Compact advertised list for one task: local core
+    /// always, shared/apple tools only when keywords match.
+    /// name(args) only, no descriptions.
+    static func functionList(for userText: String) -> String {
+        let lower = userText.lowercased()
+        func relevant(_ name: String) -> Bool {
+            (toolKeywords[name] ?? []).contains {
+                lower.contains($0.lowercased())
+            }
+        }
         var lines = ["Available functions:", localFunctionList]
-        for tool in ToolEngine.registry {
+        for tool in ToolEngine.registry
+        where relevant(tool.name) {
             let schema = tool.parametersSchema
             let props = (schema["properties"]
                 as? [String: Any] ?? [:]).keys
                 .filter { $0 != "tool_title" }.sorted()
-            let args = props.isEmpty
-                ? "none"
-                : props.map { "\($0) (string)" }
-                    .joined(separator: ", ")
-            // shell_execute's full description carries the
-            // apple-* catalogue, listed separately below.
-            let desc = tool.name == "shell_execute"
-                ? "Run a shell command in the sandbox."
-                : String(tool.description.prefix(90))
             lines.append(
-                "- \(tool.name): \(desc) Arguments: \(args)")
+                "- \(tool.name)(\(props.joined(separator: ",")))")
         }
         for command in appleCommands {
-            lines.append(
-                "- \(appleFunctionName(command)): "
-                + "Native iOS command \(command). "
-                + "Arguments: args (string, optional)")
+            let name = appleFunctionName(command)
+            if relevant(name) {
+                lines.append("- \(name)(args?)")
+            }
         }
         return lines.joined(separator: "\n")
     }
@@ -162,7 +206,7 @@ enum NexFuncLoop {
     }
 
     static func run(userText: String) async -> String {
-        let prompt = functionList
+        let prompt = functionList(for: userText)
             + "\n\nDefault city: Shenzhen (深圳). "
             + "If the task does not name a city, use Shenzhen."
             + "\n\nTask: " + userText

@@ -111,10 +111,14 @@ actor NexFuncEngine {
             throw NexFuncEngineError.modelLoadFailed(path)
         }
         var cparams = llama_context_default_params()
-        // 4096 is plenty for the function list + task + answer
-        // and keeps KV memory small on a 4GB iPhone 12.
+        // 4096 keeps KV memory small on a 4GB iPhone 12.
+        // n_batch caps ONE llama_decode call: build 41 fed a
+        // >512-token prompt in a single batch and every turn
+        // failed llama_decode=-1. generate() now prefills in
+        // <=n_batch chunks and guards total tokens vs n_ctx.
         cparams.n_ctx = 4096
         cparams.n_batch = 512
+        cparams.n_ubatch = 512
         cparams.n_threads = 4
         cparams.n_threads_batch = 4
         guard let ctx = llama_init_from_model(loaded, cparams) else {
@@ -154,6 +158,15 @@ actor NexFuncEngine {
         guard !tokens.isEmpty else {
             throw NexFuncEngineError.tokenizeFailed
         }
+        // Token guard: prompt + generation must fit n_ctx.
+        // Over-long prompts keep the head (function list) and
+        // the tail (the task), dropping the middle.
+        let maxPromptTokens = 4096 - maxTokens - 16
+        if tokens.count > maxPromptTokens {
+            let tailCount = min(512, maxPromptTokens / 2)
+            tokens = Array(tokens.prefix(maxPromptTokens - tailCount))
+                + Array(tokens.suffix(tailCount))
+        }
 
         let sampler = llama_sampler_chain_init(
             llama_sampler_chain_default_params())
@@ -170,20 +183,32 @@ actor NexFuncEngine {
         for (index, token) in tokens.enumerated() {
             buffer[index] = token
         }
-        var batch = llama_batch_get_one(buffer, Int32(tokens.count))
-        var output = ""
-        var generated = 0
-        while generated < maxTokens {
+        // Chunked prefill: never hand llama_decode more than
+        // n_batch (512) tokens at once (build 41 bug).
+        var offset = 0
+        while offset < tokens.count {
+            let chunk = min(512, tokens.count - offset)
+            let batch = llama_batch_get_one(
+                buffer + offset, Int32(chunk))
             let rc = llama_decode(context, batch)
             guard rc == 0 else {
                 throw NexFuncEngineError.decodeFailed(rc)
             }
+            offset += chunk
+        }
+        var output = ""
+        var generated = 0
+        while generated < maxTokens {
             let next = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocab, next) { break }
             output += piece(vocab: vocab, token: next)
             generated += 1
             buffer[0] = next
-            batch = llama_batch_get_one(buffer, 1)
+            let batch = llama_batch_get_one(buffer, 1)
+            let rc = llama_decode(context, batch)
+            guard rc == 0 else {
+                throw NexFuncEngineError.decodeFailed(rc)
+            }
         }
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
