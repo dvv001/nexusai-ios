@@ -16,8 +16,15 @@ enum NexFuncLoop {
     /// training format: name, one line, Arguments with types.
     static let functionList = """
     Available functions:
+    - greeting: Greet the user back. Arguments: text (string)
+    - chat: Reply conversationally when no other function fits. Arguments: reply (string)
+    - math_add: Add two numbers. Arguments: a (number), b (number)
+    - math_calc: Calculate an arithmetic expression. Arguments: expression (string)
+    - time_now: Get the current date and time. Arguments: none
     - weather_get: Get current weather for a city. Arguments: city (string)
     - weather_forecast: Get weather forecast for a city. Arguments: city (string), days (integer)
+    - web_search: Search the web for information. Arguments: query (string)
+    - web_fetch: Fetch and summarize a web page. Arguments: url (string)
     - file_read: Read a text file in the sandbox. Arguments: path (string)
     - file_write: Write text to a file in the sandbox. Arguments: path (string), content (string)
     - shell_execute: Run a shell command in the sandbox. Arguments: command (string)
@@ -33,6 +40,51 @@ enum NexFuncLoop {
     /// Shenzhen; build 38 invented "London" without this).
     static let defaultCity = "深圳"
 
+    static let knownFunctions: Set<String> = [
+        "greeting", "chat", "math_add", "math_calc",
+        "time_now", "weather_get", "weather_forecast",
+        "web_search", "web_fetch", "file_read",
+        "file_write", "shell_execute",
+    ]
+
+    /// Map names the model invents to real tools.
+    static func normalize(_ name: String) -> String {
+        switch name.lowercased() {
+        case "addition", "add", "sum", "plus":
+            return "math_add"
+        case "calculate", "calculator", "math", "compute":
+            return "math_calc"
+        case "hello", "hi", "greet":
+            return "greeting"
+        case "current_time", "date_now", "now", "time":
+            return "time_now"
+        case "search", "search_web", "websearch":
+            return "web_search"
+        case "fetch_url", "fetch", "open_url":
+            return "web_fetch"
+        default:
+            return name
+        }
+    }
+
+    /// Direct conversational reply (Chinese or English,
+    /// matching the user). Only used when no tool fits.
+    static func chatReply(userText: String) async -> String {
+        let prompt = "Reply naturally and briefly in the same "
+            + "language as the user. Do not output JSON.\n\n"
+            + "User: " + userText
+        if let raw = try? await NexFuncEngine.shared.generate(
+            userText: prompt, maxTokens: 256) {
+            let text = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !text.isEmpty, !text.hasPrefix("{") {
+                return text
+            }
+        }
+        return "你好！我可以查天气、算数、看时间、"
+            + "上网查资料，你想试哪样？"
+    }
+
     static func run(userText: String) async -> String {
         let prompt = functionList
             + "\n\nDefault city: Shenzhen (深圳). "
@@ -47,16 +99,30 @@ enum NexFuncLoop {
                 ?? "NexFunc-1B 出错：\(error.localizedDescription)"
         }
         guard let calls = parseCalls(raw), !calls.isEmpty else {
-            return "NexFunc-1B 没有给出可执行的函数调用，原始输出：\n\(raw)"
+            // Chat outlet: plain prose from the model is a
+            // conversational reply, not an error.
+            let prose = raw.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if !prose.isEmpty, !prose.hasPrefix("{") {
+                return prose
+            }
+            return await chatReply(userText: userText)
         }
         // No second inference pass: template-format the result
         // directly. One pass instead of two halves the wait and
         // the answer can only contain executor facts.
         var lines: [String] = []
         for var call in calls {
+            call.function = normalize(call.function)
             if call.function.hasPrefix("weather_"),
                !taskNamesCity(userText) {
                 call.arguments["city"] = defaultCity
+            }
+            if !knownFunctions.contains(call.function) {
+                // Unknown/invented function: answer as chat
+                // instead of showing an error to the user.
+                lines.append(await chatReply(userText: userText))
+                continue
             }
             lines.append(formatResult(await execute(call),
                                       call: call))
@@ -91,6 +157,27 @@ enum NexFuncLoop {
                 ?? "执行失败（\(call.function)）。"
         }
         switch call.function {
+        case "greeting", "chat", "time_now":
+            return payload["text"] as? String ?? "你好！"
+        case "math_add", "math_calc":
+            return payload["text"] as? String ?? "算不出来。"
+        case "web_search":
+            let rows = payload["results"] as? [[String: Any]]
+                ?? []
+            if rows.isEmpty { return "没有搜到结果。" }
+            var lines = ["搜到这些："]
+            for (index, row) in rows.enumerated() {
+                lines.append(
+                    "\(index + 1). "
+                    + "\(row["title"] as? String ?? "")\n"
+                    + "\(row["snippet"] as? String ?? "")\n"
+                    + "\(row["url"] as? String ?? "")")
+            }
+            return lines.joined(separator: "\n\n")
+        case "web_fetch":
+            let title = payload["title"] as? String ?? ""
+            let text = payload["text"] as? String ?? ""
+            return title.isEmpty ? text : "\(title)\n\n\(text)"
         case "weather_get":
             let city = payload["city"] as? String ?? defaultCity
             let weather = payload["weather"] as? String ?? ""
@@ -171,6 +258,42 @@ enum NexFuncLoop {
 
     static func execute(_ call: Call) async -> [String: Any] {
         switch call.function {
+        case "greeting":
+            return result(call, ok: true, payload: [
+                "text": greetingText(
+                    stringArg(call, "text"))])
+        case "chat":
+            let reply = stringArg(call, "reply")
+            return result(call, ok: true, payload: [
+                "text": reply.isEmpty
+                    ? "你好！有什么可以帮你？" : reply])
+        case "math_add":
+            guard let a = doubleArg(call, "a"),
+                  let b = doubleArg(call, "b") else {
+                return result(call, ok: false, payload: [
+                    "error": "缺少要相加的数字。"])
+            }
+            return result(call, ok: true, payload: [
+                "text": "\(trimNum(a)) + \(trimNum(b)) = "
+                    + trimNum(a + b)])
+        case "math_calc":
+            let expression = stringArg(call, "expression")
+            guard let value = evaluate(expression) else {
+                return result(call, ok: false, payload: [
+                    "error": "这个算式我算不出来："
+                        + expression])
+            }
+            return result(call, ok: true, payload: [
+                "text": "\(expression) = \(trimNum(value))"])
+        case "time_now":
+            return result(call, ok: true, payload: [
+                "text": timeNowText()])
+        case "web_search":
+            return await webSearch(
+                query: stringArg(call, "query"), call: call)
+        case "web_fetch":
+            return await webFetch(
+                urlText: stringArg(call, "url"), call: call)
         case "weather_get":
             let city = stringArg(call, "city")
             return await weather(city: city, forecastDays: nil,
@@ -192,7 +315,8 @@ enum NexFuncLoop {
             return await sandboxTool(call)
         default:
             return result(call, ok: false, payload: [
-                "error": "未知函数：\(call.function)"])
+                "error": "这个功能我暂时不会，"
+                    + "可以试试查天气、算数或上网查资料。"])
         }
     }
 
@@ -513,11 +637,330 @@ enum NexFuncLoop {
         }
     }
 
+    // MARK: - Greeting / time / math
+
+    static func greetingText(_ text: String) -> String {
+        let hour = Calendar.current.component(
+            .hour, from: Date())
+        let chinese = text.isEmpty || text.unicodeScalars
+            .contains { (0x4E00...0x9FFF).contains($0.value) }
+        if chinese {
+            switch hour {
+            case 5..<12: return "早上好！有什么可以帮你？"
+            case 12..<18: return "下午好！有什么可以帮你？"
+            case 18..<23: return "晚上好！有什么可以帮你？"
+            default: return "夜深了，还没睡呀？有什么可以帮你？"
+            }
+        }
+        switch hour {
+        case 5..<12: return "Good morning! How can I help?"
+        case 12..<18: return "Good afternoon! How can I help?"
+        case 18..<23: return "Good evening! How can I help?"
+        default: return "Hi! Still up? How can I help?"
+        }
+    }
+
+    static func timeNowText() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日 EEEE HH:mm"
+        return "现在是" + formatter.string(from: Date()) + "。"
+    }
+
+    static func trimNum(_ value: Double) -> String {
+        if value == value.rounded(),
+           abs(value) < 1e15 {
+            return String(Int(value))
+        }
+        return String(format: "%.6g", value)
+    }
+
+    /// Safe arithmetic: + - * / % parentheses decimals.
+    /// No eval, recursive descent only.
+    static func evaluate(_ expression: String) -> Double? {
+        var parser = MathParser(
+            text: expression
+                .replacingOccurrences(of: "×", with: "*")
+                .replacingOccurrences(of: "÷", with: "/")
+                .replacingOccurrences(of: "＋", with: "+")
+                .replacingOccurrences(of: "－", with: "-")
+                .replacingOccurrences(of: "=", with: "")
+                .replacingOccurrences(of: "？", with: "")
+                .replacingOccurrences(of: "?", with: ""))
+        guard let value = parser.parseExpression(),
+              parser.atEnd, value.isFinite else { return nil }
+        return value
+    }
+
+    private struct MathParser {
+        let chars: [Character]
+        var index = 0
+        init(text: String) { chars = Array(text) }
+        var atEnd: Bool {
+            mutating get {
+                skipSpaces()
+                return index >= chars.count
+            }
+        }
+        mutating func skipSpaces() {
+            while index < chars.count, chars[index] == " " {
+                index += 1
+            }
+        }
+        mutating func peek() -> Character? {
+            skipSpaces()
+            return index < chars.count ? chars[index] : nil
+        }
+        mutating func parseExpression() -> Double? {
+            guard var value = parseTerm() else { return nil }
+            while let op = peek(), op == "+" || op == "-" {
+                index += 1
+                guard let rhs = parseTerm() else { return nil }
+                value = op == "+" ? value + rhs : value - rhs
+            }
+            return value
+        }
+        mutating func parseTerm() -> Double? {
+            guard var value = parseFactor() else { return nil }
+            while let op = peek(),
+                  op == "*" || op == "/" || op == "%" {
+                index += 1
+                guard let rhs = parseFactor(), rhs != 0
+                else { return nil }
+                switch op {
+                case "*": value *= rhs
+                case "/": value /= rhs
+                default: value.formTruncatingRemainder(
+                    dividingBy: rhs)
+                }
+            }
+            return value
+        }
+        mutating func parseFactor() -> Double? {
+            if peek() == "-" {
+                index += 1
+                return parseFactor().map { -$0 }
+            }
+            if peek() == "(" {
+                index += 1
+                guard let value = parseExpression(),
+                      peek() == ")" else { return nil }
+                index += 1
+                return value
+            }
+            skipSpaces()
+            var number = ""
+            while index < chars.count,
+                  chars[index].isNumber || chars[index] == "." {
+                number.append(chars[index])
+                index += 1
+            }
+            return Double(number)
+        }
+    }
+
+    // MARK: - Web search / fetch (free, no key)
+    //
+    // Primary: Bing China (cn.bing.com, reachable from
+    // mainland networks), then Bing global, then
+    // DuckDuckGo HTML. Short timeouts, failures listed.
+
+    private static func webSearch(query: String,
+                                  call: Call) async
+        -> [String: Any] {
+        guard !query.isEmpty else {
+            return result(call, ok: false, payload: [
+                "error": "缺少搜索关键词。"])
+        }
+        let encoded = query.addingPercentEncoding(
+            withAllowedCharacters: .urlQueryAllowed) ?? query
+        let sources: [(String, String)] = [
+            ("Bing 中国",
+             "https://cn.bing.com/search?q=\(encoded)"
+                + "&mkt=zh-CN&cc=cn"),
+            ("Bing",
+             "https://www.bing.com/search?q=\(encoded)"
+                + "&mkt=zh-CN"),
+            ("DuckDuckGo",
+             "https://html.duckduckgo.com/html/?q=\(encoded)"),
+        ]
+        var failures: [String] = []
+        for (name, urlText) in sources {
+            do {
+                let html = try await getHTML(urlText)
+                let rows = parseSearchResults(html)
+                if !rows.isEmpty {
+                    return result(call, ok: true, payload: [
+                        "results": Array(rows.prefix(5)),
+                        "source": name])
+                }
+                failures.append("\(name)：没有结果")
+            } catch {
+                failures.append(
+                    "\(name)：\(error.localizedDescription)")
+            }
+        }
+        return result(call, ok: false, payload: [
+            "error": "上网搜索失败（"
+                + failures.joined(separator: "；") + "）"])
+    }
+
+    private static func webFetch(urlText: String,
+                                 call: Call) async
+        -> [String: Any] {
+        var text = urlText.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !text.hasPrefix("http") { text = "https://" + text }
+        guard URL(string: text) != nil else {
+            return result(call, ok: false, payload: [
+                "error": "网址不对：\(urlText)"])
+        }
+        do {
+            let html = try await getHTML(text, timeout: 10)
+            let title = firstMatch(
+                "<title[^>]*>(.*?)</title>", in: html)
+                .map(stripTags) ?? ""
+            var body = stripTags(html)
+            if body.count > 1500 {
+                body = String(body.prefix(1500)) + "…"
+            }
+            guard !body.isEmpty else {
+                return result(call, ok: false, payload: [
+                    "error": "这个网页没有可读文字。"])
+            }
+            return result(call, ok: true, payload: [
+                "title": title, "text": body])
+        } catch {
+            return result(call, ok: false, payload: [
+                "error": "打开网页失败："
+                    + error.localizedDescription])
+        }
+    }
+
+    private static func getHTML(_ urlText: String,
+                                timeout: TimeInterval = 8)
+        async throws -> String {
+        var request = URLRequest(url: URL(string: urlText)!)
+        request.timeoutInterval = timeout
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 "
+                + "like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8",
+                         forHTTPHeaderField: "Accept-Language")
+        let (data, _) = try await URLSession.shared.data(
+            for: request)
+        return String(data: data, encoding: .utf8)
+            ?? String(decoding: data, as: UTF8.self)
+    }
+
+    private static func parseSearchResults(_ html: String)
+        -> [[String: Any]] {
+        var rows: [[String: Any]] = []
+        // Bing: <li class="b_algo"> ... <h2><a href>title
+        // DuckDuckGo: <a class="result__a" href>title
+        let patterns = [
+            "<h2[^>]*>\\s*<a[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>",
+            "class=\"result__a\"[^>]+href=\"([^\"]+)\"[^>]*>(.*?)</a>",
+            "<a[^>]+href=\"([^\"]+)\"[^>]*class=\"result__a\"[^>]*>(.*?)</a>",
+        ]
+        for pattern in patterns where rows.isEmpty {
+            for match in allMatches(pattern, in: html) {
+                guard match.count >= 3 else { continue }
+                var url = decodeEntities(match[1])
+                if url.contains("uddg="),
+                   let range = url.range(of: "uddg=") {
+                    let tail = String(url[range.upperBound...])
+                        .components(separatedBy: "&").first ?? ""
+                    url = tail.removingPercentEncoding ?? tail
+                }
+                let title = stripTags(match[2])
+                guard title.count > 2,
+                      url.hasPrefix("http") else { continue }
+                rows.append(["title": title, "url": url,
+                             "snippet": ""])
+                if rows.count >= 5 { break }
+            }
+        }
+        return rows
+    }
+
+    private static func allMatches(_ pattern: String,
+                                   in text: String)
+        -> [[String]] {
+        guard let regex = try? NSRegularExpression(
+            pattern: pattern,
+            options: [.caseInsensitive, .dotMatchesLineSeparators])
+        else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.matches(in: text, range: range).map {
+            match in
+            (0..<match.numberOfRanges).map { index in
+                guard let r = Range(match.range(at: index),
+                                    in: text) else { return "" }
+                return String(text[r])
+            }
+        }
+    }
+
+    private static func firstMatch(_ pattern: String,
+                                   in text: String) -> String? {
+        allMatches(pattern, in: text).first?.dropFirst().first
+    }
+
+    static func stripTags(_ html: String) -> String {
+        var text = html
+        for pattern in [
+            "<script[\\s\\S]*?</script>",
+            "<style[\\s\\S]*?</style>",
+            "<noscript[\\s\\S]*?</noscript>",
+        ] {
+            text = text.replacingOccurrences(
+                of: pattern, with: " ",
+                options: [.regularExpression, .caseInsensitive])
+        }
+        text = text.replacingOccurrences(
+            of: "<[^>]+>", with: " ",
+            options: .regularExpression)
+        text = decodeEntities(text)
+        return text
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    static func decodeEntities(_ text: String) -> String {
+        var result = text
+        for (entity, replacement) in [
+            ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+            ("&quot;", "\""), ("&#39;", "'"),
+            ("&apos;", "'"), ("&nbsp;", " "),
+        ] {
+            result = result.replacingOccurrences(
+                of: entity, with: replacement)
+        }
+        return result
+    }
+
     // MARK: - Helpers
 
     private static func stringArg(_ call: Call, _ key: String)
         -> String {
         (call.arguments[key] as? String) ?? ""
+    }
+
+    private static func doubleArg(_ call: Call,
+                                  _ key: String) -> Double? {
+        if let value = call.arguments[key] as? Double {
+            return value
+        }
+        if let value = call.arguments[key] as? Int {
+            return Double(value)
+        }
+        if let value = call.arguments[key] as? String {
+            return Double(value)
+        }
+        return nil
     }
 
     private static func intArg(_ call: Call, _ key: String) -> Int? {
