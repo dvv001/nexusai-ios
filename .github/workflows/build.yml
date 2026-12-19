@@ -56,7 +56,7 @@ jobs:
       - name: Checkout nexusai-ios (self)
         uses: actions/checkout@v4
 
-- name: Stage llama.cpp xcframework (NexFunc-1B)
+      - name: Stage llama.cpp xcframework (NexFunc-1B)
         run: |
           set -euo pipefail
           LLAMA_TAG=b13489
