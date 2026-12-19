@@ -56,6 +56,19 @@ jobs:
       - name: Checkout nexusai-ios (self)
         uses: actions/checkout@v4
 
+- name: Stage llama.cpp xcframework (NexFunc-1B)
+        run: |
+          set -euo pipefail
+          LLAMA_TAG=b13489
+          LLAMA_SHA256=2490ce1bce04a1aa72d8ed9987741fd4cf879728c2dfeb43ef5f8318f48a468f
+          curl -fsSL -o /tmp/llama-xcframework.zip \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          echo "${LLAMA_SHA256}  /tmp/llama-xcframework.zip" | shasum -a 256 -c -
+          mkdir -p vendor/llama
+          unzip -q /tmp/llama-xcframework.zip -d /tmp/llama-xc
+          cp -R /tmp/llama-xc/build-apple/llama.xcframework vendor/llama/
+          ls vendor/llama/llama.xcframework
+
       - name: Checkout OpenMinis (pinned, with submodules)
         uses: actions/checkout@v4
         with:
