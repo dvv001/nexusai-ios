@@ -778,7 +778,15 @@ extension AppStore {
             resetStreaming(sessionID: sessionID)
             appendStreamingDelta("NexFunc-1B 本地思考中…")
             publishStreaming(sessionID: sessionID)
-            let answer = await NexFuncLoop.run(userText: text)
+            let recentHistory = (sessionIndex(sessionID)
+                .map { sessions[$0].messages } ?? [])
+                .dropLast().suffix(4)
+                .filter { $0.role == .user
+                    || $0.role == .assistant }
+                .map { ($0.role == .user ? "User: " : "Assistant: ")
+                    + String($0.content.prefix(200)) }
+            let answer = await NexFuncLoop.run(
+                userText: text, history: Array(recentHistory))
             finishWithAssistant(sessionID: sessionID, text: answer)
             return
         }

@@ -93,28 +93,59 @@ enum NexFuncLoop {
     /// name(args) only, no descriptions.
     static func functionList(for userText: String) -> String {
         let lower = userText.lowercased()
+        func has(_ words: [String]) -> Bool {
+            words.contains { lower.contains($0) }
+        }
         func relevant(_ name: String) -> Bool {
             (toolKeywords[name] ?? []).contains {
                 lower.contains($0.lowercased())
             }
         }
-        var lines = ["Available functions:", localFunctionList]
-        for tool in ToolEngine.registry
-        where relevant(tool.name) {
-            let schema = tool.parametersSchema
-            let props = (schema["properties"]
+        // At most 5 tools per prompt (1B tuning): pick the
+        // relevant core tools first, then matched shared/native.
+        var lines: [String] = []
+        func add(_ line: String) {
+            if lines.count < 5, !lines.contains(line) {
+                lines.append(line)
+            }
+        }
+        if has(["天气", "气温", "下雨", "weather", "预报"]) {
+            add("- weather_get(city)")
+            add("- weather_forecast(city,days)")
+        }
+        if has(["+", "-", "*", "/", "×", "÷", "等于", "算"]) {
+            add("- math_calc(expression)")
+            add("- math_add(a,b)")
+        }
+        if has(["几点", "时间", "日期", "time", "date"]) {
+            add("- time_now()")
+        }
+        if has(["查", "搜", "search", "新闻", "哪年",
+                "什么时候", "是什么", "为什么"]) {
+            add("- web_search(query)")
+        }
+        if has(["http", "网页", "打开链接"]) {
+            add("- web_fetch(url)")
+        }
+        for tool in ToolEngine.registry where relevant(tool.name) {
+            let props = ((tool.parametersSchema["properties"]
                 as? [String: Any] ?? [:]).keys
-                .filter { $0 != "tool_title" }.sorted()
-            lines.append(
-                "- \(tool.name)(\(props.joined(separator: ",")))")
+                .filter { $0 != "tool_title" }.sorted())
+            add("- \(tool.name)(\(props.joined(separator: ",")))")
         }
         for command in appleCommands {
             let name = appleFunctionName(command)
-            if relevant(name) {
-                lines.append("- \(name)(args?)")
-            }
+            if relevant(name) { add("- \(name)(args?)") }
         }
-        return lines.joined(separator: "\n")
+        if lines.isEmpty {
+            add("- chat(reply)")
+            add("- greeting(text)")
+            add("- web_search(query)")
+        } else {
+            add("- chat(reply)")
+        }
+        return (["Available functions:"] + lines)
+            .joined(separator: "\n")
     }
 
     struct Call {
@@ -196,7 +227,7 @@ enum NexFuncLoop {
     static func isChattyFollowUp(_ text: String) -> Bool {
         let t = text.lowercased()
         let chatty = ["笑话", "讲个", "说给我听", "讲给我听",
-                      "你说", "继续说", "然后呢", "joke",
+                      "你说", "继续说", "然后呢", "joke", "笑話", "講個", "說給我聽",
                       "tell me", "go on"]
         let searching = ["查", "搜", "search", "哪年", "什么时候",
                          "新闻", "天气"]
@@ -204,18 +235,21 @@ enum NexFuncLoop {
             && !searching.contains { t.contains($0) }
     }
 
-    static func run(userText: String) async -> String {
+    static func run(userText: String,
+                    history: [String] = []) async -> String {
         if isChattyFollowUp(userText) {
             return await chatReply(userText: userText)
         }
+        let recent = history.suffix(4).joined(separator: "\n")
         let prompt = functionList(for: userText)
+            + (recent.isEmpty ? "" : "\n\nRecent:\n" + recent)
             + "\n\nDefault city: Shenzhen (深圳). "
             + "If the task does not name a city, use Shenzhen."
             + "\n\nTask: " + userText
         let raw: String
         do {
             raw = try await NexFuncEngine.shared.generate(
-                userText: prompt, maxTokens: 256)
+                userText: prompt, maxTokens: 160, jsonGrammar: true)
         } catch {
             return (error as? LocalizedError)?.errorDescription
                 ?? "NexFunc-1B 出错：\(error.localizedDescription)"
@@ -291,16 +325,25 @@ enum NexFuncLoop {
             let rows = payload["results"] as? [[String: Any]]
                 ?? []
             if rows.isEmpty { return "没有搜到结果。" }
-            var lines = ["搜到这些："]
-            for (index, row) in rows.enumerated() {
+            // Answer first: lead with the best snippet as the
+            // result summary, sources after (no link dump).
+            let snippets = rows.compactMap {
+                $0["snippet"] as? String
+            }.filter { !$0.isEmpty }
+            var lines: [String] = []
+            if let best = snippets.first {
+                lines.append(best)
+            } else if let title = rows.first?["title"] as? String {
+                lines.append(title)
+            }
+            lines.append("来源：")
+            for (index, row) in rows.prefix(3).enumerated() {
                 let domain = URL(string: row["url"] as? String ?? "")?
                     .host ?? ""
-                let snippet = row["snippet"] as? String ?? ""
                 lines.append(
                     "\(index + 1). "
                     + "\(row["title"] as? String ?? "")"
-                    + (domain.isEmpty ? "" : "（\(domain)）")
-                    + (snippet.isEmpty ? "" : "\n\(snippet)"))
+                    + (domain.isEmpty ? "" : "（\(domain)）"))
             }
             return lines.joined(separator: "\n\n")
         case "web_fetch":
@@ -1053,6 +1096,23 @@ enum NexFuncLoop {
                 rows.append(["title": title, "url": url,
                              "snippet": ""])
                 if rows.count >= 5 { break }
+            }
+        }
+        if !rows.isEmpty {
+            let snippetPatterns = [
+                "class=\\"b_caption\\"[\\s\\S]*?<p[^>]*>(.*?)</p>",
+                "class=\\"result__snippet\\"[^>]*>(.*?)</a>",
+            ]
+            var snippets: [String] = []
+            for pattern in snippetPatterns where snippets.isEmpty {
+                snippets = allMatches(pattern, in: html)
+                    .compactMap { $0.count >= 2
+                        ? stripTags($0[1]) : nil }
+                    .filter { $0.count > 10 }
+            }
+            for index in rows.indices
+            where snippets.indices.contains(index) {
+                rows[index]["snippet"] = snippets[index]
             }
         }
         return rows

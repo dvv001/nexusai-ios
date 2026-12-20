@@ -138,7 +138,8 @@ actor NexFuncEngine {
 
     /// One greedy generation. `userText` is wrapped with the
     /// model's own chat template (Gemma) when present.
-    func generate(userText: String, maxTokens: Int = 256) throws
+    func generate(userText: String, maxTokens: Int = 256,
+                  jsonGrammar: Bool = false) throws
         -> String {
         try loadIfNeeded()
         guard let model, let context else {
@@ -161,7 +162,8 @@ actor NexFuncEngine {
         // Token guard: prompt + generation must fit n_ctx.
         // Over-long prompts keep the head (function list) and
         // the tail (the task), dropping the middle.
-        let maxPromptTokens = 4096 - maxTokens - 16
+        let cappedMaxTokens = min(max(maxTokens, 128), 256)
+        let maxPromptTokens = 4096 - cappedMaxTokens - 16
         if tokens.count > maxPromptTokens {
             let tailCount = min(512, maxPromptTokens / 2)
             tokens = Array(tokens.prefix(maxPromptTokens - tailCount))
@@ -170,6 +172,25 @@ actor NexFuncEngine {
 
         let sampler = llama_sampler_chain_init(
             llama_sampler_chain_default_params())
+        // Temperature 0 (greedy) + repeat penalty 1.1.
+        llama_sampler_chain_add(
+            sampler,
+            llama_sampler_init_penalties(64, 1.1, 0, 0))
+        if jsonGrammar {
+            // Lock tool selection to one JSON object.
+            let grammar = "root ::= call\n"
+                + "call ::= \"{\" ws \"\\\"function\\\"\" ws \":\" ws string ws \",\" ws \"\\\"arguments\\\"\" ws \":\" ws value ws \"}\"\n"
+                + "object ::= \"{\" ws (member (ws \",\" ws member)*)? ws \"}\"\n"
+                + "member ::= string ws \":\" ws value\n"
+                + "value ::= object | array | string | number | \"true\" | \"false\" | \"null\"\n"
+                + "array ::= \"[\" ws (value (ws \",\" ws value)*)? ws \"]\"\n"
+                + "string ::= \"\\\"\" ([^\"\\\\] | \"\\\\\" [.])* \"\\\"\"\n"
+                + "number ::= \"-\"? [0-9]+ (\".\" [0-9]+)?\n"
+                + "ws ::= [ \\t\\n]*\n"
+            llama_sampler_chain_add(
+                sampler,
+                llama_sampler_init_grammar(vocab, grammar, "root"))
+        }
         llama_sampler_chain_add(sampler, llama_sampler_init_greedy())
         defer { llama_sampler_free(sampler) }
 
@@ -198,7 +219,7 @@ actor NexFuncEngine {
         }
         var output = ""
         var generated = 0
-        while generated < maxTokens {
+        while generated < cappedMaxTokens {
             let next = llama_sampler_sample(sampler, context, -1)
             if llama_vocab_is_eog(vocab, next) { break }
             output += piece(vocab: vocab, token: next)
