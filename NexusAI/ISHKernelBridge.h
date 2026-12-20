@@ -1,5 +1,5 @@
 // ISHKernelBridge.h
-// NexusAI — host glue for the embedded ish-arm64 Linux sandbox (phase 1).
+// Desire — host glue for the embedded ish-arm64 Linux sandbox (phase 1).
 //
 // This is the ONLY interface Swift sees. All engine internals (kernel/task.h,
 // fakefs, adhoc fds, exit_hook) stay inside ISHKernelBridge.m so the Swift

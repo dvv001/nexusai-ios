@@ -1,11 +1,11 @@
 // ISHBrowserCommand.swift
-// NexusAI — `minis-browser-use` native offload command (Batch C).
+// Desire — `minis-browser-use` native offload command (Batch C).
 //
 // Drives the local multi-tab WKWebView browser (ISHBrowserManager)
 // from the shell. CLI surface mirrors Open Minis' minis-browser-use:
 // `<action> --flag value` or `--json '<obj>'`, JSON envelope
 // {ok,tool,action,data,timestamp} on stdout, help on stderr exit 0,
-// --compact / -q, exit codes 0/1/2/3/4. NexusAI additions: `show` /
+// --compact / -q, exit codes 0/1/2/3/4. Desire additions: `show` /
 // `hide` (present/dismiss the takeover UI), `snapshot` with element
 // refs (e1, e2, ...) usable via --ref, `extract`, `wait`.
 // Original implementation; no Minis source is reproduced.

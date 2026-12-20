@@ -1,5 +1,5 @@
 // ISHProxyCommand.swift
-// NexusAI — `nexus-proxy` native offload command: upstream proxies,
+// Desire — `nexus-proxy` native offload command: upstream proxies,
 // per-tag routing (shell / backup / default), and the embedded
 // Tailscale node, all backed by the Go nethub entry (ISHProxySupport).
 //

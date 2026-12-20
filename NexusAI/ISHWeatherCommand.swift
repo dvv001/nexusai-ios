@@ -1,5 +1,5 @@
 // ISHWeatherCommand.swift
-// NexusAI — `apple-weather` native offload command (phase 2, first item).
+// Desire — `apple-weather` native offload command (phase 2, first item).
 //
 // CLI surface mirrors Open Minis' apple-weather (subcommands
 // current/hourly/minute/daily/alerts/report, --lat/--lng/--hours/--days/
@@ -283,7 +283,7 @@ import Foundation
         private static func deniedError() -> CommandError {
             CommandError(
                 code: "authorization_denied", exit: 3,
-                message: "定位权限未开启。请在 设置 > 隐私与安全性 > 定位服务 中允许 NexusAI 使用定位，或改用 --place <地名> 查天气。")
+                message: "定位权限未开启。请在 设置 > 隐私与安全性 > 定位服务 中允许 Desire 使用定位，或改用 --place <地名> 查天气。")
         }
     }
 
@@ -417,7 +417,7 @@ import Foundation
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = min(12, remaining)
-        request.setValue("NexusAI/1.3 (apple-weather offload)",
+        request.setValue("Desire/1.3 (apple-weather offload)",
                          forHTTPHeaderField: "User-Agent")
         let semaphore = DispatchSemaphore(value: 0)
         var outcome: Result<[String: Any], CommandError> = .failure(

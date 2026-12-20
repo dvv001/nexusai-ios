@@ -1,5 +1,5 @@
 // ISHListenCommand.swift
-// NexusAI — `apple-listen` native offload command (Batch A; coordinator
+// Desire — `apple-listen` native offload command (Batch A; coordinator
 // also registers Minis' name `apple-speech` to this class).
 //
 // CLI/JSON conventions mirror Open Minis' apple-speech (transcribe via mic,
@@ -125,7 +125,7 @@ import Speech
         }
         guard speechAuth == .authorized else {
             return fail(.permissionDenied(
-                "语音识别权限未开启。请在 设置 > 隐私与安全性 > 语音识别 中允许 NexusAI，然后重试。"))
+                "语音识别权限未开启。请在 设置 > 隐私与安全性 > 语音识别 中允许 Desire，然后重试。"))
         }
 
         // 2) Microphone authorization.
@@ -137,7 +137,7 @@ import Speech
         }
         guard micGranted else {
             return fail(.permissionDenied(
-                "麦克风权限未开启。请在 设置 > 隐私与安全性 > 麦克风 中允许 NexusAI，然后重试。"))
+                "麦克风权限未开启。请在 设置 > 隐私与安全性 > 麦克风 中允许 Desire，然后重试。"))
         }
 
         // 3) Recognizer for the requested locale.

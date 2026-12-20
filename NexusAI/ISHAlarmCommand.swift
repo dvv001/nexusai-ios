@@ -1,5 +1,5 @@
 // ISHAlarmCommand.swift
-// NexusAI — `apple-alarm` native offload command (Batch A).
+// Desire — `apple-alarm` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-alarm (subcommands
 // set/list/cancel, --time/--label/--id/--compact/-q, JSON envelope on
@@ -130,7 +130,7 @@ import UserNotifications
 
     private static func deniedError() -> CommandError {
         .permissionDenied(
-            "通知权限未开启，提醒无法送达。请在 设置 > 通知 > NexusAI 中允许通知。")
+            "通知权限未开启，提醒无法送达。请在 设置 > 通知 > Desire 中允许通知。")
     }
 
     // MARK: - Metadata store (UserDefaults)

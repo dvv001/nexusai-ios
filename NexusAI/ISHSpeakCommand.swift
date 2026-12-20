@@ -1,5 +1,5 @@
 // ISHSpeakCommand.swift
-// NexusAI — `apple-speak` native offload command (Batch A).
+// Desire — `apple-speak` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-speak (speak/stop/status,
 // --lang/--rate, JSON envelope, --help on stderr, exit codes 0/1/2/3/4);

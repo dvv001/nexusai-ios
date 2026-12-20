@@ -1,5 +1,5 @@
 // ISHContactsCommand.swift
-// NexusAI — `apple-contacts` native offload command (Batch A). Read-only.
+// Desire — `apple-contacts` native offload command (Batch A). Read-only.
 //
 // CLI/JSON conventions follow the other apple-* commands (subcommands,
 // --limit/--id/--compact/-q, JSON envelope on stdout, help on stderr,
@@ -94,7 +94,7 @@ import Foundation
             if granted { return store }
         }
         throw CommandError.permissionDenied(
-            "通讯录权限未开启。请在 设置 > 隐私与安全性 > 通讯录 中允许 NexusAI 访问。")
+            "通讯录权限未开启。请在 设置 > 隐私与安全性 > 通讯录 中允许 Desire 访问。")
     }
 
     private static var keysToFetch: [CNKeyDescriptor] {

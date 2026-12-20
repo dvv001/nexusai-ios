@@ -1,6 +1,6 @@
 //
 //  ISHPiPTerminal.swift
-//  NexusAI
+//  Desire
 //
 //  Picture-in-Picture terminal preview for the embedded iSH sandbox.
 //
@@ -232,7 +232,7 @@ final class ISHPiPTerminal: NSObject {
         anchor.layer.masksToBounds = true
         anchor.layer.borderWidth = 1
         anchor.layer.borderColor = UIColor(red: 0.18, green: 0.28, blue: 0.36, alpha: 1).cgColor
-        anchor.accessibilityLabel = "NexusAI 沙盒终端预览"
+        anchor.accessibilityLabel = "Desire 沙盒终端预览"
 
         displayLayer.frame = anchor.bounds
         anchor.layer.addSublayer(displayLayer)
@@ -281,7 +281,7 @@ final class ISHPiPTerminal: NSObject {
     /// session to survive backgrounding (paired with the "audio"
     /// background mode the coordinator adds to Info.plist).
     /// `.mixWithOthers` so we never duck or interrupt other audio.
-    /// The session is deliberately not deactivated on stop: NexusAI's
+    /// The session is deliberately not deactivated on stop: Desire's
     /// own speech playback shares it, and deactivating could cut that
     /// off mid-sentence.
     private func activateAudioSession() {
@@ -426,7 +426,7 @@ final class ISHPiPTerminal: NSObject {
 
             // Title row: name on the left, run state on the right.
             Self.drawText(
-                "NexusAI 沙盒",
+                "Desire 沙盒",
                 in: CGRect(x: padding, y: 12, width: contentWidth - 90, height: 24),
                 font: .systemFont(ofSize: 18, weight: .semibold),
                 color: Self.greenColor)

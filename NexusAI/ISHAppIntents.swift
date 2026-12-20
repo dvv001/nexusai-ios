@@ -1,5 +1,5 @@
 // ISHAppIntents.swift
-// NexusAI — App Intents / App Shortcuts (Batch D, system integration).
+// Desire — App Intents / App Shortcuts (Batch D, system integration).
 //
 // Exposes three actions to Siri, Spotlight and the Shortcuts app:
 //   * RunPromptIntent   — hand a task to the agent (opens the app).
@@ -51,21 +51,21 @@ enum NexusIntentError: Error, CustomLocalizedStringResourceConvertible {
     }
 }
 
-// MARK: - 让 NexusAI 执行任务
+// MARK: - 让 Desire 执行任务
 
 struct RunPromptIntent: AppIntent {
 
-    static var title: LocalizedStringResource = "让 NexusAI 执行任务"
+    static var title: LocalizedStringResource = "让 Desire 执行任务"
     static var description = IntentDescription(
-        "打开 NexusAI，把任务交给智能体执行。")
+        "打开 Desire，把任务交给智能体执行。")
     static var openAppWhenRun: Bool = true
 
     @Parameter(title: "任务",
-               requestValueDialog: IntentDialog("想让 NexusAI 做什么？"))
+               requestValueDialog: IntentDialog("想让 Desire 做什么？"))
     var prompt: String
 
     static var parameterSummary: some ParameterSummary {
-        Summary("让 NexusAI 执行：\(\.$prompt)")
+        Summary("让 Desire 执行：\(\.$prompt)")
     }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -79,17 +79,17 @@ struct RunPromptIntent: AppIntent {
                                       source: "shortcut",
                                       autoRun: true,
                                       attachmentGuestPaths: [])
-        return .result(dialog: "已交给 NexusAI 执行")
+        return .result(dialog: "已交给 Desire 执行")
     }
 }
 
-// MARK: - 在 NexusAI 沙盒运行命令
+// MARK: - 在 Desire 沙盒运行命令
 
 struct RunShellIntent: AppIntent {
 
-    static var title: LocalizedStringResource = "在 NexusAI 沙盒运行命令"
+    static var title: LocalizedStringResource = "在 Desire 沙盒运行命令"
     static var description = IntentDescription(
-        "不打开 App，直接在 NexusAI 的 Linux 沙盒里运行一条命令，并把标准输出作为结果返回，可供快捷指令的后续步骤使用。")
+        "不打开 App，直接在 Desire 的 Linux 沙盒里运行一条命令，并把标准输出作为结果返回，可供快捷指令的后续步骤使用。")
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "命令",
@@ -104,7 +104,7 @@ struct RunShellIntent: AppIntent {
     var timeoutSeconds: Int?
 
     static var parameterSummary: some ParameterSummary {
-        Summary("在 NexusAI 沙盒运行：\(\.$command)") {
+        Summary("在 Desire 沙盒运行：\(\.$command)") {
             \.$timeoutSeconds
         }
     }
@@ -166,13 +166,13 @@ struct RunShellIntent: AppIntent {
     }
 }
 
-// MARK: - 带文件问 NexusAI
+// MARK: - 带文件问 Desire
 
 struct AskWithFileIntent: AppIntent {
 
-    static var title: LocalizedStringResource = "带文件问 NexusAI"
+    static var title: LocalizedStringResource = "带文件问 Desire"
     static var description = IntentDescription(
-        "把文件存入 NexusAI 的共享工作区，并打开 App 让智能体查看处理。")
+        "把文件存入 Desire 的共享工作区，并打开 App 让智能体查看处理。")
     static var openAppWhenRun: Bool = true
 
     @Parameter(title: "文件")
@@ -185,7 +185,7 @@ struct AskWithFileIntent: AppIntent {
     var prompt: String?
 
     static var parameterSummary: some ParameterSummary {
-        Summary("带文件问 NexusAI") {
+        Summary("带文件问 Desire") {
             \.$file
             \.$prompt
         }
@@ -228,7 +228,7 @@ struct AskWithFileIntent: AppIntent {
             source: "shortcut-file",
             autoRun: true,
             attachmentGuestPaths: ["/var/nexus/inbox/\(fileName)"])
-        return .result(dialog: "文件已交给 NexusAI 处理")
+        return .result(dialog: "文件已交给 Desire 处理")
     }
 
     /// Reduce an incoming filename to a single safe path component:

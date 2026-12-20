@@ -1,5 +1,5 @@
 // ISHNFCCommand.swift
-// NexusAI — `apple-nfc` native offload command (Batch A, group 3).
+// Desire — `apple-nfc` native offload command (Batch A, group 3).
 //
 // ENTITLEMENT VERDICT (free-profile sideload): CoreNFC reader sessions
 // require the com.apple.developer.nfc.readersession.formats entitlement

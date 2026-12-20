@@ -1,6 +1,6 @@
 //
 //  ISHSandbox.swift
-//  NexusAI
+//  Desire
 //
 //  Swift facade over the ish-arm64 kernel bridge (ISHKernelBridge, ObjC,
 //  exposed through the bridging header). Gives the rest of the app one
@@ -261,7 +261,7 @@ final class ISHSandbox {
             // Boot is irreversible and a half-mounted guest is unsafe
             // to retry; the only recovery offered is an app restart.
             let message = (failure.errorDescription ?? "沙盒启动失败")
-                + "。沙盒在本进程内无法重试，请完全退出并重新打开 NexusAI 后再试。"
+                + "。沙盒在本进程内无法重试，请完全退出并重新打开 Desire 后再试。"
             bootState = .failed(message)
             bootCondition.broadcast()
             bootCondition.unlock()

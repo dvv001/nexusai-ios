@@ -1,6 +1,6 @@
 //
 //  ShareViewController.swift
-//  NexusAI Share Extension (Batch D, system integration)
+//  Desire Share Extension (Batch D, system integration)
 //
 //  Custom minimal share UI (deliberately NOT SLComposeServiceViewController):
 //  on appear it extracts the shared content, hands it to the main app via
@@ -14,7 +14,7 @@
 //  trick: it is an App Store review risk (extensions are not supposed to
 //  launch their containing app this way) and must not ship in a store build.
 //  For this personal AltStore sideload it is acceptable and is the only way
-//  to jump straight into NexusAI after sharing.
+//  to jump straight into Desire after sharing.
 //
 //  Memory: share extensions are killed around ~120 MB. Attachments are
 //  capped at 50 MB (checked before reading file data where possible, and
@@ -75,7 +75,7 @@ final class ShareViewController: UIViewController {
     private func buildUI() {
         view.backgroundColor = .systemBackground
 
-        statusLabel.text = "正在发送到 NexusAI…"
+        statusLabel.text = "正在发送到 Desire…"
         statusLabel.font = .preferredFont(forTextStyle: .body)
         statusLabel.textColor = .label
         statusLabel.textAlignment = .center

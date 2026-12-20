@@ -1,5 +1,5 @@
 // ISHBrowserManager.swift
-// NexusAI — local multi-tab WKWebView browser (Batch C).
+// Desire — local multi-tab WKWebView browser (Batch C).
 //
 // This is the on-device browser behind `minis-browser-use`: real
 // WKWebView tabs the agent drives from the shell and the user can take

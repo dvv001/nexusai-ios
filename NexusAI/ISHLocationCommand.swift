@@ -1,5 +1,5 @@
 // ISHLocationCommand.swift
-// NexusAI — `apple-location` native offload command (Batch A).
+// Desire — `apple-location` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-location (current by
 // default, --accuracy/--compact/-q, JSON envelope on stdout, help on
@@ -200,7 +200,7 @@ import Foundation
 
         private static func deniedError() -> CommandError {
             .permissionDenied(
-                "定位权限未开启。请在 设置 > 隐私与安全性 > 定位服务 中允许 NexusAI 使用定位。")
+                "定位权限未开启。请在 设置 > 隐私与安全性 > 定位服务 中允许 Desire 使用定位。")
         }
     }
 

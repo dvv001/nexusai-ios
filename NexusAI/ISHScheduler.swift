@@ -11,7 +11,7 @@ import UserNotifications
 ///    可能提前、延后数小时，甚至整天不给。earliestBeginDate 只是下限。
 /// 2. prompt 类任务需要前台 Web UI 才能真正跑模型。后台到时的 prompt
 ///    不会假装执行：它进 ISHInbox 持久化队列 + 发本地通知，
-///    用户打开 NexusAI 后由收件箱消费执行。
+///    用户打开 Desire 后由收件箱消费执行。
 /// 3. shell 类任务可以在 BGAppRefresh 的窗口里真跑，但窗口很短
 ///    （系统通常只给约 30 秒），所以这里给后台收尾设了 25 秒上限；
 ///    超时未跑完的 shell 在进程被挂起后大概率中断，不保证跑完。
@@ -343,9 +343,9 @@ final class ISHScheduler {
                              result: "已投递执行\(catchUpTag)")
             } else {
                 recordResult(id: current.id,
-                             result: "已排队，打开 NexusAI 后执行\(catchUpTag)")
+                             result: "已排队，打开 Desire 后执行\(catchUpTag)")
                 notify(title: displayTitle(current),
-                       body: "定时任务已到时，打开 NexusAI 执行")
+                       body: "定时任务已到时，打开 Desire 执行")
             }
             completion()
         }
@@ -360,7 +360,7 @@ final class ISHScheduler {
     }
 
     private func displayTitle(_ task: ScheduledTask) -> String {
-        task.title.isEmpty ? "NexusAI 定时任务" : task.title
+        task.title.isEmpty ? "Desire 定时任务" : task.title
     }
 
     /// 通知正文：结果摘要压成一行、截到 120 字。

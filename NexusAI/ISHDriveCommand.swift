@@ -1,5 +1,5 @@
 // ISHDriveCommand.swift
-// NexusAI — `apple-drive` native offload command: network drives
+// Desire — `apple-drive` native offload command: network drives
 // (WebDAV / SFTP / SMB / FTP / S3) via the embedded rclone library.
 //
 // Original code; CLI/JSON conventions follow Batch A (envelope on stdout,

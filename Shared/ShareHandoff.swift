@@ -1,5 +1,5 @@
 // ShareHandoff.swift
-// NexusAI — share-sheet handoff shared by the app and the share extension.
+// Desire — share-sheet handoff shared by the app and the share extension.
 //
 // This file is compiled into BOTH targets, so it must not reference any
 // app-only type. Foundation + UIKit only.
@@ -140,7 +140,7 @@ enum ShareHandoff {
         }
         return .failed("无法保存分享内容：App Group 不可用，"
                        + "且该文件无法放入剪贴板。"
-                       + "请改用文字或链接分享，或先打开 NexusAI 后重试。")
+                       + "请改用文字或链接分享，或先打开 Desire 后重试。")
     }
 
     private static func writeToContainer(_ container: URL,

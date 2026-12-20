@@ -1,5 +1,5 @@
 // ISHBrowserView.swift
-// NexusAI — takeover UI for the local browser (Batch C).
+// Desire — takeover UI for the local browser (Batch C).
 //
 // Full-screen sheet over the chat: address bar, back/forward/reload,
 // tab list + new tab, and a close button that hands control back to

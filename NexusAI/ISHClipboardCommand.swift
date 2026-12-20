@@ -1,5 +1,5 @@
 // ISHClipboardCommand.swift
-// NexusAI — `apple-clipboard` native offload command (Batch A).
+// Desire — `apple-clipboard` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-clipboard (subcommands
 // get/set/clear, --text/--compact/-q, JSON envelope on stdout, help on

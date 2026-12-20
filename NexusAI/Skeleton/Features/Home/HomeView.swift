@@ -59,7 +59,7 @@ struct HomeView: View {
                 .listStyle(.insetGrouped)
             }
         }
-        .navigationTitle("NexusAI")
+        .navigationTitle("Desire")
         .searchable(text: $store.searchQuery, prompt: "搜索对话")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {

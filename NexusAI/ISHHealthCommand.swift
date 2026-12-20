@@ -1,5 +1,5 @@
 // ISHHealthCommand.swift
-// NexusAI — `apple-health` native offload command (Batch A, group 3).
+// Desire — `apple-health` native offload command (Batch A, group 3).
 // Coordinator registers this handler as "apple-health" and also under the
 // Minis-compatible alias "apple-healthkit"; the envelope tool name stays
 // "apple-health" either way.

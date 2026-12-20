@@ -1,4 +1,4 @@
-// VoiceLive.swift — NexusAI「真·边听边干」语音模式（Freefall 路线）
+// VoiceLive.swift — Desire「真·边听边干」语音模式（Freefall 路线）
 //
 // Gemini Live API over raw WebSocket (official docs, checked
 // 2026-12-16: aistudio.google.com/docs/live-api/get-started-websocket):
@@ -225,7 +225,7 @@ final class VoiceLiveSession: ObservableObject {
             }
         }
         guard granted else {
-            phase = .failed("麦克风权限未开启。到系统设置 → NexusAI → 麦克风打开后再试。")
+            phase = .failed("麦克风权限未开启。到系统设置 → Desire → 麦克风打开后再试。")
             return
         }
         guard !stopped else { return }
@@ -266,7 +266,7 @@ final class VoiceLiveSession: ObservableObject {
                 "systemInstruction": [
                     "parts": [[
                         "text": """
-                        你是 NexusAI，用户手机里的智能体。用简体中文口语回答，短句，先说结论。\
+                        你是 Desire，用户手机里的智能体。用简体中文口语回答，短句，先说结论。\
                         你能调用工具在手机的 Alpine Linux 沙盒里干活：用户话还没说完、意思已经完整时，\
                         就立刻调用工具开始干，不要等他把话说完，也不要先复述一遍。\
                         干活时简短告诉用户正在做什么；工具结果回来后用一两句话汇报。\
@@ -940,7 +940,7 @@ struct VoiceLiveBar: View {
         case .idle: return "准备中…"
         case .connecting: return "连接中…"
         case .listening: return "在听，说吧"
-        case .speaking: return "NexusAI 正在说"
+        case .speaking: return "Desire 正在说"
         case .tool(let title): return "正在干：\(title)"
         case .failed(let message): return message
         case .ended: return "已结束"

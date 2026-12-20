@@ -1,5 +1,5 @@
 // ISHMapsCommand.swift
-// NexusAI — `apple-maps` native offload command (Batch A).
+// Desire — `apple-maps` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-maps (subcommands
 // search/geocode/reverse/directions, --near/--lat/--lng/--from/--to/

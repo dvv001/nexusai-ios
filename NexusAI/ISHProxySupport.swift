@@ -1,5 +1,5 @@
 // ISHProxySupport.swift
-// NexusAI — upstream-proxy settings + nethub local-entry application.
+// Desire — upstream-proxy settings + nethub local-entry application.
 //
 // Original code. The model: a Go "nethub" entry listens on 127.0.0.1
 // (SOCKS5 front + HTTP-proxy front, authenticated by policy tag as the

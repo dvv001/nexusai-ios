@@ -1,5 +1,5 @@
 // ISHMusicCommand.swift
-// NexusAI — `apple-music` native offload command (Batch A; covers Minis'
+// Desire — `apple-music` native offload command (Batch A; covers Minis'
 // apple-player / apple-media surface for local-library playback).
 //
 // CLI/JSON conventions mirror Open Minis' apple-media (now-playing/play/
@@ -240,7 +240,7 @@ import MediaPlayer
         }
         guard status == .authorized else {
             return .permissionDenied(
-                "媒体库权限未开启。请在 设置 > 隐私与安全性 > 媒体与 Apple Music 中允许 NexusAI，然后重试。")
+                "媒体库权限未开启。请在 设置 > 隐私与安全性 > 媒体与 Apple Music 中允许 Desire，然后重试。")
         }
         return nil
     }

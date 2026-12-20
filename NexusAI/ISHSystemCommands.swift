@@ -1,5 +1,5 @@
 // ISHSystemCommands.swift
-// NexusAI — apple-mail / apple-message / apple-call /
+// Desire — apple-mail / apple-message / apple-call /
 // apple-torch / apple-battery / apple-brightness / apple-wifi /
 // apple-files / apple-camera / apple-qr / apple-translate /
 // apple-shortcuts native offload commands.

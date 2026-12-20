@@ -1,5 +1,5 @@
 // ISHVisionCommand.swift
-// NexusAI — `apple-vision` native offload command (Batch A).
+// Desire — `apple-vision` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-vision (ocr/classify/
 // barcode subcommands, text/lines/classifications/barcodes fields with

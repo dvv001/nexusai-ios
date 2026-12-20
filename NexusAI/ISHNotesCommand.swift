@@ -1,5 +1,5 @@
 // ISHNotesCommand.swift
-// NexusAI — `apple-notes` native offload command.
+// Desire — `apple-notes` native offload command.
 //
 // Capability boundary (honest): Apple Notes has NO public API
 // for third-party apps — no framework, no documented URL

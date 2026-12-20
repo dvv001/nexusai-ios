@@ -448,7 +448,7 @@ enum AgentPrompt {
         let dateStr = formatter.string(from: Date())
 
         var prompt = """
-        你是 NexusAI，运行在用户 iPhone 上的个人智能体，带一个 Alpine Linux 沙盒和原生系统能力。
+        你是 Desire，运行在用户 iPhone 上的个人智能体，带一个 Alpine Linux 沙盒和原生系统能力。
         今天是 \(dateStr)。用户在深圳（除非工具结果显示别处）。
 
         ## 工具

@@ -1,8 +1,8 @@
 // ISHFFmpegCommand.swift
-// NexusAI — `ffmpeg` native offload command.
+// Desire — `ffmpeg` native offload command.
 //
 // Thin Swift wrapper over ISHFFmpegBridge.m: intercept a first argument
-// of exactly "--help" with NexusAI's own help (the passthrough rules
+// of exactly "--help" with Desire's own help (the passthrough rules
 // below are things ffmpeg's native help cannot know about), otherwise
 // hand the arguments to nexus_ffmpeg_run() untouched. argv[0] is
 // "ffmpeg"; arguments exclude it, per the offload handler convention.
@@ -13,7 +13,7 @@
 // No JSON envelope here, unlike the apple-* commands: ffmpeg's native
 // stdout/stderr text and exit code ARE the interface (Minis parity),
 // and wrapping them would break every existing ffmpeg command line and
-// skill. The one piece of NexusAI surface is the --help text, written
+// skill. The one piece of Desire surface is the --help text, written
 // to stderr with exit 0 like the other commands' help.
 //
 // Threading: run(arguments:stdoutFd:stderrFd:) is called synchronously
@@ -86,7 +86,7 @@ import Foundation
 
     USAGE:
       ffmpeg [ffmpeg options] -i <input> [output options] <output>
-      ffmpeg --help        This NexusAI help (first argument only)
+      ffmpeg --help        This Desire help (first argument only)
       ffmpeg -h            FFmpeg's own help, passed through
 
     PASSTHROUGH:

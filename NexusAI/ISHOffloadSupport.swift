@@ -1,5 +1,5 @@
 // ISHOffloadSupport.swift
-// NexusAI — shared plumbing for native offload commands (Batch A).
+// Desire — shared plumbing for native offload commands (Batch A).
 //
 // Every apple-* command follows the apple-weather conventions proven on
 // device in build 13: JSON envelope {ok,tool,action,data,timestamp} on

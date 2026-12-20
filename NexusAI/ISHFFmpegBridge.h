@@ -1,5 +1,5 @@
 // ISHFFmpegBridge.h
-// NexusAI — C interface between the Swift `ffmpeg` offload command
+// Desire — C interface between the Swift `ffmpeg` offload command
 // (ISHFFmpegCommand.swift) and the FFmpeg umbrella framework.
 //
 // The coordinator registers guest command "ffmpeg" in ISHKernelBridge.m

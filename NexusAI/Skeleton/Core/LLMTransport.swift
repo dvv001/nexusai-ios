@@ -1379,7 +1379,7 @@ extension LLMTransport {
             // Never swallow silently: an invalid tool schema once
             // degraded to empty parameters and the voice model
             // stopped calling tools altogether (build 34).
-            NSLog("[NexusAI] jsonObject 解析失败，返回空字典：%@",
+            NSLog("[Desire] jsonObject 解析失败，返回空字典：%@",
                   String(string.prefix(200)))
             return [:]
         }

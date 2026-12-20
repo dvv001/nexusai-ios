@@ -1,5 +1,5 @@
 // ISHGoBridge.h
-// NexusAI — C declarations for the Go archive (Rclone.xcframework:
+// Desire — C declarations for the Go archive (Rclone.xcframework:
 // rclone + tsnet + nethub in one c-archive, static-linked by CI).
 //
 // Declared by hand instead of importing the generated librclone.h so the

@@ -1,5 +1,5 @@
 // ISHFFmpegBridge.m
-// NexusAI — in-process FFmpeg for the guest `ffmpeg` offload command.
+// Desire — in-process FFmpeg for the guest `ffmpeg` offload command.
 //
 // Why in-process: the guest is an Alpine rootfs on an emulated kernel;
 // shipping a guest ffmpeg binary would mean software encoding on the

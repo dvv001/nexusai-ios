@@ -1,5 +1,5 @@
 // ISHPhotosCommand.swift
-// NexusAI — `apple-photos` native offload command (Batch A).
+// Desire — `apple-photos` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-photos (list/export
 // subcommands, assets with id/created/width/height/location, JSON
@@ -69,7 +69,7 @@ import UIKit
         }
         guard status == .authorized || status == .limited else {
             return fail(.permissionDenied(
-                "相册权限未开启。请在 设置 > 隐私与安全性 > 照片 中允许 NexusAI 访问（全部或选中的照片），然后重试。"))
+                "相册权限未开启。请在 设置 > 隐私与安全性 > 照片 中允许 Desire 访问（全部或选中的照片），然后重试。"))
         }
         let access = status == .limited ? "limited" : "full"
 

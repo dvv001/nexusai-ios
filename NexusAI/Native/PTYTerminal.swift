@@ -1,4 +1,4 @@
-// PTYTerminal.swift — NexusAI native (build 25)
+// PTYTerminal.swift — Desire native (build 25)
 // VT100/xterm terminal emulator for the interactive PTY session
 // (ISHKernelBridge terminal API). The guest shell runs on a real PTY
 // slave, so this side must speak escape sequences: SGR colors

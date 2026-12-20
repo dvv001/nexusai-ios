@@ -146,7 +146,7 @@ targets:
     info:
       path: NexusAI/Info.plist
       properties:
-        CFBundleDisplayName: NexusAI
+        CFBundleDisplayName: Desire
         # Build 26: declare zh-Hans so SYSTEM UI (text-selection
         # Copy/Share menu, share sheet, system buttons) renders in
         # Simplified Chinese on a Chinese device. Without any
@@ -160,41 +160,41 @@ targets:
           - zh-Hans
           - en
         UILaunchScreen: {}
-        NSCalendarsUsageDescription: "NexusAI 需要访问日历，以便智能体读取和安排你的日程。"
-        NSRemindersUsageDescription: "NexusAI 需要访问提醒事项，以便智能体查看和创建提醒。"
-        NSCalendarsFullAccessUsageDescription: "NexusAI 需要访问日历，以便智能体读取和安排你的日程。"
-        NSRemindersFullAccessUsageDescription: "NexusAI 需要访问提醒事项，以便智能体查看和创建提醒。"
+        NSCalendarsUsageDescription: "Desire 需要访问日历，以便智能体读取和安排你的日程。"
+        NSRemindersUsageDescription: "Desire 需要访问提醒事项，以便智能体查看和创建提醒。"
+        NSCalendarsFullAccessUsageDescription: "Desire 需要访问日历，以便智能体读取和安排你的日程。"
+        NSRemindersFullAccessUsageDescription: "Desire 需要访问提醒事项，以便智能体查看和创建提醒。"
         # Build 26: write-only calendar access (iOS 17+ EventKit
         # split) so adding an event does not demand full access, and
         # local-network access for LAN services the agent connects to
         # (rclone/LAN file services). No NSBonjourServices: nothing
         # browses Bonjour, and declaring unused service types would
         # only widen the prompt.
-        NSCalendarsWriteOnlyAccessUsageDescription: "NexusAI 需要把日程写入你的日历，以便智能体通过 apple-calendar 添加日程。只写入，不读取已有日程。"
-        NSLocalNetworkUsageDescription: "NexusAI 需要访问本地网络，以便智能体连接你局域网内的设备和服务（例如局域网文件服务）。"
+        NSCalendarsWriteOnlyAccessUsageDescription: "Desire 需要把日程写入你的日历，以便智能体通过 apple-calendar 添加日程。只写入，不读取已有日程。"
+        NSLocalNetworkUsageDescription: "Desire 需要访问本地网络，以便智能体连接你局域网内的设备和服务（例如局域网文件服务）。"
         # Phase 2 apple-weather: CoreLocation when-in-use only. No
         # entitlement needed (unlike WeatherKit, which a free sideload
         # profile cannot carry — see ISHWeatherCommand.swift header).
-        NSLocationWhenInUseUsageDescription: "NexusAI 需要使用你的位置，以便智能体通过 apple-weather 查询你所在地的天气。不授权也可以用地名查天气。"
+        NSLocationWhenInUseUsageDescription: "Desire 需要使用你的位置，以便智能体通过 apple-weather 查询你所在地的天气。不授权也可以用地名查天气。"
         # Batch A native offload commands: one usage string per
         # permission-gated framework. HealthKit/HomeKit/NFC additionally
         # need paid-account capability entitlements a free sideload
         # profile cannot carry — deliberately NO entitlements are added
         # here (they would break free signing); those commands compile
         # and degrade with honest unavailable errors. See README-CHANGES.
-        NSContactsUsageDescription: "NexusAI 需要访问通讯录，以便智能体通过 apple-contacts 查找联系人。"
-        NSMicrophoneUsageDescription: "NexusAI 需要使用麦克风，以便语音模式边听边干（实时把你的语音发给 Gemini Live）和智能体通过 apple-listen 把语音转成文字。"
-        NSSpeechRecognitionUsageDescription: "NexusAI 需要语音识别权限，以便智能体通过 apple-listen 把语音转成文字。"
-        NSPhotoLibraryUsageDescription: "NexusAI 需要访问照片，以便你从相册选择照片和视频发给智能体，以及智能体通过 apple-photos 查看和导出照片。"
+        NSContactsUsageDescription: "Desire 需要访问通讯录，以便智能体通过 apple-contacts 查找联系人。"
+        NSMicrophoneUsageDescription: "Desire 需要使用麦克风，以便语音模式边听边干（实时把你的语音发给 Gemini Live）和智能体通过 apple-listen 把语音转成文字。"
+        NSSpeechRecognitionUsageDescription: "Desire 需要语音识别权限，以便智能体通过 apple-listen 把语音转成文字。"
+        NSPhotoLibraryUsageDescription: "Desire 需要访问照片，以便你从相册选择照片和视频发给智能体，以及智能体通过 apple-photos 查看和导出照片。"
         # Attachment menu (build 22): 拍照 via WKWebView capture input.
         # Without NSCameraUsageDescription iOS kills the app on tap.
-        NSCameraUsageDescription: "NexusAI 需要使用相机，以便你拍照发给智能体查看和分析。"
-        NSPhotoLibraryAddUsageDescription: "NexusAI 需要把智能体生成或处理好的图片保存到你的相册。"
-        NSAppleMusicUsageDescription: "NexusAI 需要访问媒体库，以便智能体通过 apple-music 查看和控制播放。"
-        NSBluetoothAlwaysUsageDescription: "NexusAI 需要蓝牙权限，以便智能体通过 apple-bluetooth 查看蓝牙状态和附近设备。"
-        NSHealthShareUsageDescription: "NexusAI 需要读取健康数据（步数、睡眠、心率），以便智能体通过 apple-health 汇报。需要付费开发者账号的 HealthKit 能力，免费侧载可能不可用。"
-        NSHomeKitUsageDescription: "NexusAI 需要访问家庭配件，以便智能体通过 apple-home 查看和控制智能家居。需要付费开发者账号的 HomeKit 能力，免费侧载可能不可用。"
-        NFCReaderUsageDescription: "NexusAI 需要使用 NFC 读取标签，以便智能体通过 apple-nfc 读取内容。需要付费开发者账号的 NFC 能力，免费侧载可能不可用。"
+        NSCameraUsageDescription: "Desire 需要使用相机，以便你拍照发给智能体查看和分析。"
+        NSPhotoLibraryAddUsageDescription: "Desire 需要把智能体生成或处理好的图片保存到你的相册。"
+        NSAppleMusicUsageDescription: "Desire 需要访问媒体库，以便智能体通过 apple-music 查看和控制播放。"
+        NSBluetoothAlwaysUsageDescription: "Desire 需要蓝牙权限，以便智能体通过 apple-bluetooth 查看蓝牙状态和附近设备。"
+        NSHealthShareUsageDescription: "Desire 需要读取健康数据（步数、睡眠、心率），以便智能体通过 apple-health 汇报。需要付费开发者账号的 HealthKit 能力，免费侧载可能不可用。"
+        NSHomeKitUsageDescription: "Desire 需要访问家庭配件，以便智能体通过 apple-home 查看和控制智能家居。需要付费开发者账号的 HomeKit 能力，免费侧载可能不可用。"
+        NFCReaderUsageDescription: "Desire 需要使用 NFC 读取标签，以便智能体通过 apple-nfc 读取内容。需要付费开发者账号的 NFC 能力，免费侧载可能不可用。"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # Batch D system integration:
@@ -226,7 +226,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "3.0"
-        CURRENT_PROJECT_VERSION: "42"
+        CURRENT_PROJECT_VERSION: "43"
         # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
         # the engine-facing glue in NexusAI/.
         SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
@@ -279,7 +279,7 @@ targets:
     info:
       path: ShareExtension/Info.plist
       properties:
-        CFBundleDisplayName: NexusAI
+        CFBundleDisplayName: Desire
         # Same zh-Hans declaration as the app (build 26) so the
         # extension's system UI is Chinese too.
         CFBundleDevelopmentRegion: zh-Hans
@@ -302,6 +302,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "3.0"
-        CURRENT_PROJECT_VERSION: "42"
+        CURRENT_PROJECT_VERSION: "43"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"

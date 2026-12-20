@@ -1,5 +1,5 @@
 // ISHKernelBridge.m
-// NexusAI — original host glue for the ish-arm64 engine (phase 1).
+// Desire — original host glue for the ish-arm64 engine (phase 1).
 //
 // Written from the engine's public-to-host headers (deps/ish/kernel/*.h,
 // fs/*.h as copied to deps/include/ish/ by build_ish.sh) and the mechanism
@@ -70,7 +70,7 @@
 #include "ish/kernel/native_offload.h" // native_offload_add_handler (phase 2)
 
 // Swift side of the phase-2 offload commands (ISHWeatherCommand.swift).
-// Generated header name follows the module/product name (NexusAI).
+// Generated header name follows the module/product name (NexusAI, internal).
 #import "NexusAI-Swift.h"
 #import "ISHFFmpegBridge.h" // Batch B: nexus_ffmpeg_register_abort
 
@@ -1644,7 +1644,7 @@ static _Atomic int nexus_boot_state = 0;
                 *error = [NSError errorWithDomain:@"ISHKernelBridge"
                     code:-3 userInfo:@{NSLocalizedDescriptionKey:
                         @"沙盒内核此前启动失败且无法在本进程内重试，"
-                         "请完全退出并重新打开 NexusAI"}];
+                         "请完全退出并重新打开 Desire"}];
             }
             return NO;
         }

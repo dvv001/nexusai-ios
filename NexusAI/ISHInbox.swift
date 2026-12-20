@@ -1,5 +1,5 @@
 // ISHInbox.swift
-// NexusAI — queue for externally-originated prompts (Batch D).
+// Desire — queue for externally-originated prompts (Batch D).
 //
 // Everything that wants to hand the agent a task from outside the web core
 // funnels through here: nexusai:// URLs (Shortcuts, share extension),
@@ -466,12 +466,12 @@ final class ISHInbox {
                     if !tail.isEmpty { body += "\n" + tail }
                     Self.postNotification(
                         title: shell.exitCode == 0
-                            ? "NexusAI 沙盒命令完成"
-                            : "NexusAI 沙盒命令失败",
+                            ? "Desire 沙盒命令完成"
+                            : "Desire 沙盒命令失败",
                         body: body)
                 case .failure(let error):
                     Self.postNotification(
-                        title: "NexusAI 沙盒命令失败",
+                        title: "Desire 沙盒命令失败",
                         body: error.localizedDescription)
                 }
             }

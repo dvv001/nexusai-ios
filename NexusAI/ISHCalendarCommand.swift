@@ -1,5 +1,5 @@
 // ISHCalendarCommand.swift
-// NexusAI — `apple-calendar` native offload command (Batch A).
+// Desire — `apple-calendar` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-calendar (subcommands,
 // --title/--start/--end/--location/--notes/--all-day/--days/--compact/-q,
@@ -126,7 +126,7 @@ import Foundation
 
     private static func deniedError() -> CommandError {
         .permissionDenied(
-            "日历权限未开启。请在 设置 > 隐私与安全性 > 日历 中允许 NexusAI 访问日历（读取日程需要「完全访问」）。")
+            "日历权限未开启。请在 设置 > 隐私与安全性 > 日历 中允许 Desire 访问日历（读取日程需要「完全访问」）。")
     }
 
     // MARK: - Subcommands

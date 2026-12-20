@@ -1,7 +1,7 @@
 import Foundation
 
 /// Protocol decoupling the native SwiftUI frontend from the compiled
-/// iSH / Alpine Linux / Tailscale / rclone / apple-* runtime inside NexusAI.
+/// iSH / Alpine Linux / Tailscale / rclone / apple-* runtime inside Desire.
 /// (Skeleton protocol, verbatim; ShellResult renamed BridgeShellResult
 /// because ISHSandbox already owns a ShellResult type.)
 protocol NativeSandboxBridge: Sendable {

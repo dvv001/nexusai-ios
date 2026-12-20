@@ -51,7 +51,7 @@ final class AppStore {
 
     // Full-screen terminal history (command mode)
     var terminalLog: String =
-        "Alpine Linux (NexusAI 真沙盒)\n输入命令开始交互，/var/nexus 为持久工作区。\n"
+        "Alpine Linux (Desire 真沙盒)\n输入命令开始交互，/var/nexus 为持久工作区。\n"
 
     let bridge: any NativeSandboxBridge
     private let runtime: AgentRuntime
@@ -1537,7 +1537,7 @@ extension AppStore {
 
     func exportBackupJSON() async -> String {
         struct Export: Encodable {
-            var app = "NexusAI"
+            var app = "Desire"
             var format = "pure-v2"
             var exportedAt: String
             var attachmentsIncluded = false

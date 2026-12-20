@@ -117,6 +117,7 @@ struct SettingsView: View {
             }
 
             Section("关于") {
+                LabeledContent("应用", value: "Desire")
                 LabeledContent("版本", value: Self.bundleVersion)
             }
         }

@@ -1,5 +1,5 @@
 // ISHHomeCommand.swift
-// NexusAI — `apple-home` native offload command (Batch A, group 3).
+// Desire — `apple-home` native offload command (Batch A, group 3).
 // Coordinator registers this handler as "apple-home" and also under the
 // Minis-compatible alias "apple-homekit"; envelope tool name stays
 // "apple-home".

@@ -1,5 +1,5 @@
 // ISHRcloneSupport.swift
-// NexusAI — shared plumbing for the Go archive: rclone RPC, the network
+// Desire — shared plumbing for the Go archive: rclone RPC, the network
 // -drive remote store, the Keychain helper, and the Go envelope decoder
 // (ISHGo) that ISHProxySupport also uses.
 //

@@ -1,6 +1,6 @@
 //
 //  ISHRootfsManager.swift
-//  NexusAI
+//  Desire
 //
 //  Owns the on-disk Alpine rootfs for the ish-arm64 sandbox: where it
 //  lives, whether the installed copy is current, and how it gets

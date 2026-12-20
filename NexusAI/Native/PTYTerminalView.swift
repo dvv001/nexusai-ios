@@ -1,4 +1,4 @@
-// TerminalView.swift — NexusAI native (build 25, PTY)
+// TerminalView.swift — Desire native (build 25, PTY)
 // Interactive terminal: guest login shell on a real PTY (see
 // ISHKernelBridge terminal API + PTYTerminal.swift emulator).
 // Keystrokes go straight to the PTY line discipline, so vim/top/less,

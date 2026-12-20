@@ -1,5 +1,5 @@
 // ISHRemindersCommand.swift
-// NexusAI — `apple-reminders` native offload command (Batch A).
+// Desire — `apple-reminders` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-reminders (subcommands
 // list/create/complete/delete/lists, --compact/-q, JSON envelope on
@@ -111,7 +111,7 @@ import Foundation
 
     private static func deniedError() -> CommandError {
         .permissionDenied(
-            "提醒事项权限未开启。请在 设置 > 隐私与安全性 > 提醒事项 中允许 NexusAI 访问。")
+            "提醒事项权限未开启。请在 设置 > 隐私与安全性 > 提醒事项 中允许 Desire 访问。")
     }
 
     /// Resolve --list NAME to a reminder calendar, or throw notFound.

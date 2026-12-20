@@ -1,5 +1,5 @@
 // ISHBluetoothCommand.swift
-// NexusAI — `apple-bluetooth` native offload command (Batch A).
+// Desire — `apple-bluetooth` native offload command (Batch A).
 //
 // CLI/JSON conventions mirror Open Minis' apple-bluetooth (state/scan
 // subcommands, peripherals with name/identifier/rssi, JSON envelope,
@@ -162,7 +162,7 @@ import Foundation
         }
         if state == .unauthorized {
             return fail(.permissionDenied(
-                "蓝牙权限未开启。请在 设置 > 隐私与安全性 > 蓝牙 中允许 NexusAI，然后重试。"))
+                "蓝牙权限未开启。请在 设置 > 隐私与安全性 > 蓝牙 中允许 Desire，然后重试。"))
         }
 
         if action == "state" {
