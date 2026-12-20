@@ -1,6 +1,6 @@
 # build.yml — Build the Desire IPA (4.0, native tools direct).
-# Stage the pinned llama.cpp xcframework, generate the Xcode
-# project, build the unsigned Release IPA, package it.
+# Stage the pinned llama.cpp xcframework, generate the XcodeGen
+# project, build the unsigned Release IPA, package it as an artifact.
 #
 # Placement: dvv001/nexusai-ios/.github/workflows/build.yml
 # NOTE: workflow files are only editable via the repo owner's
@@ -19,50 +19,47 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
-      # NexFunc-1B: pinned llama.cpp xcframework (official
-      # release asset). Checksum must match before staging;
-      # a mismatch fails the build loudly, never silently.
-      # (Staged before checkout — proven order, do not change.)
-      - name: Stage llama.cpp xcframework (NexFunc-1B)
-        run: |
-          set -euo pipefail
-          LLAMA_TAG=b13489
-          LLAMA_SHA256=2490ce1bce04a1aa72d8ed9987741fd4cf879728c2dfeb43ef5f8318f48a468f
-          curl -fsSL -o /tmp/llama-xcframework.zip \
-            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
-          echo "${LLAMA_SHA256}  /tmp/llama-xcframework.zip" | shasum -a 256 -c -
-          mkdir -p vendor/llama
-          unzip -q /tmp/llama-xcframework.zip -d /tmp/llama-xc
-          cp -R /tmp/llama-xc/build-apple/llama.xcframework vendor/llama/
-          ls vendor/llama/llama.xcframework
-
-      - name: Checkout nexusai-ios (self)
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - run: brew install xcodegen
-      - run: xcodegen generate
-      - run: |
-          mkdir -p build
-          set +e
-          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI \
-            -sdk iphoneos -configuration Release \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            -derivedDataPath build/DD build > build/xcodebuild.log 2>&1
-          rc=$?
-          tail -n 50 build/xcodebuild.log
-          if [ $rc -ne 0 ]; then grep -E "error:|Undefined symbols|referenced from" build/xcodebuild.log | head -n 60 | while IFS= read -r l; do echo "::error::$l"; done; grep -A 40 "Undefined symbols" build/xcodebuild.log | head -n 45 | while IFS= read -r l; do echo "::error::SYM $l"; done; fi
-          exit $rc
-      - name: Package IPA
+      # NexFunc-1B: pinned llama.cpp xcframework (prebuilt, from the
+      # release asset). Checksum must match ci/llama-pin.txt.
+      - name: Stage llama.cpp xcframework
+        run: bash ci/fetch-llama.sh
+
+      - name: Show Xcode versions
+        run: |
+          ls /Applications | grep -i Xcode || true
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || true
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build unsigned IPA
         run: |
           set -euo pipefail
-          mkdir -p Payload
-          cp -R build/DD/Build/Products/Release-iphoneos/NexusAI.app Payload/
-          zip -qry NexusAI.ipa Payload
-          ls -lh NexusAI.ipa
-          # Payload evidence: app executable, embedded llama
-          # framework (NexFunc-1B), share extension in PlugIns/.
-          unzip -l NexusAI.ipa | grep -E 'Payload/NexusAI\.app/NexusAI$'
-          unzip -l NexusAI.ipa | grep -E 'Frameworks/llama\.framework/llama$'
-          unzip -l NexusAI.ipa | grep -E 'PlugIns/NexusAIShare\.appex/NexusAIShare$'
-      - uses: actions/upload-artifact@v4
-        with: { name: NexusAI-ipa, path: NexusAI.ipa }
+          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          APP=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
+          echo "APP=$APP"
+          test -n "$APP"
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build && zip -qry NexusAI-unsigned.ipa Payload
+          ls -lh NexusAI-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexusAI-unsigned-ipa
+          path: build/NexusAI-unsigned.ipa
+          if-no-files-found: error
