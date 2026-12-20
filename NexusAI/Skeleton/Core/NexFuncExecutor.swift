@@ -427,10 +427,10 @@ enum NexFuncLoop {
             }
             let list = (call.arguments["arguments"] as? [Any])?
                 .compactMap { $0 as? String } ?? []
-            let result = await NativeToolDispatcher.run(
+            let nativeResult = await NativeToolDispatcher.run(
                 tool: tool, arguments: list, timeout: 120)
-            return result(call, ok: !result.isError, payload: [
-                "output": NativeToolDispatcher.humanText(result)])
+            return result(call, ok: !nativeResult.isError, payload: [
+                "output": NativeToolDispatcher.humanText(nativeResult)])
         case "file_read", "file_write", "browser_use",
              "memory_write", "memory_get", "schedule_task",
              "ask_user":
@@ -443,12 +443,12 @@ enum NexFuncLoop {
             }) {
                 let command = call.function
                     .replacingOccurrences(of: "_", with: "-")
-                let result = await NativeToolDispatcher.run(
+                let nativeResult = await NativeToolDispatcher.run(
                     tool: command,
                     arguments: nativeArguments(call),
                     timeout: 120)
-                let text = NativeToolDispatcher.humanText(result)
-                return result(call, ok: !result.isError, payload: [
+                let text = NativeToolDispatcher.humanText(nativeResult)
+                return result(call, ok: !nativeResult.isError, payload: [
                     "output": text])
             }
             return result(call, ok: false, payload: [
