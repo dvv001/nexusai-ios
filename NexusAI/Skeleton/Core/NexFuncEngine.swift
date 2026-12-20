@@ -175,7 +175,8 @@ actor NexFuncEngine {
         // Temperature 0 (greedy) + repeat penalty 1.1.
         llama_sampler_chain_add(
             sampler,
-            llama_sampler_init_penalties(64, 1.1, 0, 0))
+            llama_sampler_init_penalties(
+                llama_vocab_n_tokens(vocab), 64, 1.1, 0, 0))
         if jsonGrammar {
             // Lock tool selection to one JSON object.
             let grammar = "root ::= call\n"
