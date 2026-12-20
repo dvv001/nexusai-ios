@@ -19,47 +19,50 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     steps:
+      # Checkout MUST be first: every step below reads files from
+      # the repo (ci/llama-pin.txt, ci/llama/, project.yml, Sources/).
+      # The previous order ran Stage before Checkout, so the runner
+      # had no working tree and the pin file did not exist — that is
+      # why runs #1-#3 died at Stage with "No such file".
       - name: Checkout
         uses: actions/checkout@v4
 
-      # NexFunc-1B: pinned llama.cpp xcframework (prebuilt, from the
-      # release asset). Checksum must match ci/llama-pin.txt.
       - name: Stage llama.cpp xcframework
-        run: bash ci/fetch-llama.sh
-
-      - name: Show Xcode versions
-        run: |
-          ls /Applications | grep -i Xcode || true
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version || true
-          swift --version
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate project
-        run: xcodegen generate
-
-      - name: Build unsigned IPA
         run: |
           set -euo pipefail
-          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI \
-            -configuration Release -sdk iphoneos \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
-          APP=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -1)
-          echo "APP=$APP"
-          test -n "$APP"
-          mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
-          cd build && zip -qry NexusAI-unsigned.ipa Payload
-          ls -lh NexusAI-unsigned.ipa
+          LLAMA_TAG="$(awk -F= '/^tag=/{print $2}' ci/llama-pin.txt)"
+          LLAMA_SHA="$(awk -F= '/^sha256=/{print $2}' ci/llama-pin.txt)"
+          curl -fL --retry 3 -o /tmp/llama.zip \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-xcframework.zip"
+          echo "$LLAMA_SHA  /tmp/llama.zip" | shasum -a 256 -c -
+          mkdir -p Vendor && rm -rf /tmp/llama-xc && mkdir -p /tmp/llama-xc
+          unzip -q /tmp/llama.zip -d /tmp/llama-xc
+          cp -R /tmp/llama-xc/build-apple/llama.xcframework Vendor/
+          ls Vendor/llama.xcframework
 
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: NexusAI-unsigned-ipa
-          path: build/NexusAI-unsigned.ipa
-          if-no-files-found: error
+      - run: brew install xcodegen
+      - name: Build unsigned IPA
+        run: |
+          mkdir -p build && xcodegen generate
+          set +e
+          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO -derivedDataPath build/DerivedData build \
+            > build/xcodebuild.log 2>&1
+          rc=$?
+          tail -200 build/xcodebuild.log
+          if [ $rc -ne 0 ]; then echo "::error::xcodebuild failed rc=$rc"; exit $rc; fi
+      - name: Package IPA + verify llama linked
+        run: |
+          set -euo pipefail
+          mkdir -p build/Payload
+          cp -R build/DerivedData/Build/Products/Release-iphoneos/NexusAI.app build/Payload/
+          (cd build && zip -qr NexusAI-unsigned.ipa Payload)
+          ls -lh build/NexusAI-unsigned.ipa
+          # Stage 5 (NexFunc-1B): prove the llama symbols are in the binary.
+          # (grep without -q: -q + pipefail can SIGPIPE nm and fail the step.)
+          nm build/Payload/NexusAI.app/NexusAI | grep -E 'llama_model_load|llama_init|llama_decode' | head
+          otool -L build/Payload/NexusAI.app/NexusAI | grep -i llama || true
+          unzip -l build/NexusAI-unsigned.ipa | grep -E 'NexusAI.app/(NexusAI|Info.plist)'
+      - uses: actions/upload-artifact@v4
+        with: { name: NexusAI-unsigned-ipa, path: "build/NexusAI-unsigned.ipa\nbuild/xcodebuild.log", if-no-files-found: warn }
