@@ -22,7 +22,11 @@ jobs:
       # NexFunc-1B: pinned llama.cpp xcframework (official
       # release asset). Checksum must match before staging;
       # a mismatch fails the build loudly, never silently.
-      # (Staged before checkout — proven order, do not change.)
+      # Checkout first: actions/checkout cleans the workspace,
+      # so staging before it deletes vendor/llama.
+      - name: Checkout nexusai-ios (self)
+        uses: actions/checkout@v4
+
       - name: Stage llama.cpp xcframework (NexFunc-1B)
         run: |
           set -euo pipefail
@@ -35,9 +39,6 @@ jobs:
           unzip -q /tmp/llama-xcframework.zip -d /tmp/llama-xc
           cp -R /tmp/llama-xc/build-apple/llama.xcframework vendor/llama/
           ls vendor/llama/llama.xcframework
-
-      - name: Checkout nexusai-ios (self)
-        uses: actions/checkout@v4
 
       - run: brew install xcodegen
       - run: xcodegen generate
