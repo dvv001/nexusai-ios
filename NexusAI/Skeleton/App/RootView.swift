@@ -7,6 +7,7 @@ import SwiftUI
 /// stale alert cannot approve the next request).
 struct RootView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.colorScheme) private var systemScheme
     @State private var confirmQueue:
         [(id: String, title: String, body: String)] = []
     @State private var currentConfirm:
@@ -29,7 +30,7 @@ struct RootView: View {
             NavigationStack {
                 SettingsView()
             }
-            .preferredColorScheme(store.appearance.colorScheme)
+            .preferredColorScheme(store.appearance.colorScheme ?? systemScheme)
         }
         .onAppear {
             NativeInbox.shared.onNativePrompt = { text in

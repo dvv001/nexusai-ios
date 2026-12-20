@@ -204,31 +204,54 @@ enum NexFuncLoop {
         }
     }
 
-    /// Direct conversational reply (Chinese or English,
-    /// matching the user). Only used when no tool fits.
-    static func chatReply(userText: String) async -> String {
-        let prompt = "Reply naturally and briefly in the same "
-            + "language as the user. Do not output JSON.\n\n"
+    /// Direct conversational reply. Writing/joke requests must
+    /// produce the actual content, never echo or just agree.
+    static func chatReply(userText: String,
+                          history: [String] = []) async -> String {
+        let recent = history.suffix(4).joined(separator: "\n")
+        let base = "Reply in the same language as the user. "
+            + "Do not output JSON. Actually produce what was asked: "
+            + "if asked to write (作文/话术/文章/文案), write the full "
+            + "piece now; if asked for a joke, tell one complete joke "
+            + "with the punchline. Never repeat the request, never "
+            + "only say 好的/没问题, no preamble.\n\n"
+            + (recent.isEmpty ? "" : "Recent:\n" + recent + "\n\n")
             + "User: " + userText
-        if let raw = try? await NexFuncEngine.shared.generate(
-            userText: prompt, maxTokens: 256) {
-            let text = raw.trimmingCharacters(
-                in: .whitespacesAndNewlines)
-            if !text.isEmpty, !text.hasPrefix("{") {
-                return text
+        for attempt in 0..<2 {
+            let prompt = attempt == 0 ? base
+                : base + "\n\nWrite the actual content now, complete."
+            if let raw = try? await NexFuncEngine.shared.generate(
+                userText: prompt, maxTokens: 256) {
+                let text = raw.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                let acks = ["好的", "没问题", "沒問題", "好啊", "是"]
+                if !text.isEmpty, !text.hasPrefix("{"),
+                   text != userText,
+                   !acks.contains(where: { text == $0 || text == $0 + "。" }),
+                   text.count >= 12 {
+                    return text
+                }
             }
+        }
+        if userText.contains("笑话") || userText.contains("笑話") {
+            return "为什么程序员分不清万圣节和圣诞节？"
+                + "因为 Oct 31 等于 Dec 25。"
         }
         return "你好！我可以查天气、算数、看时间、"
             + "上网查资料，你想试哪样？"
     }
 
-    /// Conversational follow-ups (jokes, "tell me", "go on")
-    /// must answer directly, never web-search.
+    /// Writing, jokes and follow-ups answer directly, never
+    /// web-search or tool-select.
     static func isChattyFollowUp(_ text: String) -> Bool {
         let t = text.lowercased()
         let chatty = ["笑话", "讲个", "说给我听", "讲给我听",
                       "你说", "继续说", "然后呢", "joke", "笑話", "講個", "說給我聽",
-                      "tell me", "go on"]
+                      "tell me", "go on",
+                      "作文", "话术", "話術", "写一篇", "寫一篇",
+                      "写一段", "寫一段", "写啊", "寫啊", "写吧",
+                      "繼續寫", "继续写", "文案", "文章", "写个",
+                      "寫個", "帮我写", "幫我寫"]
         let searching = ["查", "搜", "search", "哪年", "什么时候",
                          "新闻", "天气"]
         return chatty.contains { t.contains($0) }
@@ -238,7 +261,7 @@ enum NexFuncLoop {
     static func run(userText: String,
                     history: [String] = []) async -> String {
         if isChattyFollowUp(userText) {
-            return await chatReply(userText: userText)
+            return await chatReply(userText: userText, history: history)
         }
         let recent = history.suffix(4).joined(separator: "\n")
         let prompt = functionList(for: userText)
@@ -263,7 +286,7 @@ enum NexFuncLoop {
             if !prose.isEmpty, !prose.hasPrefix("{") {
                 return prose
             }
-            return await chatReply(userText: userText)
+            return await chatReply(userText: userText, history: history)
         }
         // No second inference pass: template-format the result
         // directly. One pass instead of two halves the wait and
@@ -278,7 +301,7 @@ enum NexFuncLoop {
             if !knownFunctions.contains(call.function) {
                 // Unknown/invented function: answer as chat
                 // instead of showing an error to the user.
-                lines.append(await chatReply(userText: userText))
+                lines.append(await chatReply(userText: userText, history: history))
                 continue
             }
             lines.append(formatResult(await execute(call),
