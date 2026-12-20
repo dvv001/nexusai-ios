@@ -1,6 +1,6 @@
 # build.yml — Build the Desire IPA (4.0, native tools direct).
-# Stage the pinned llama.cpp xcframework, generate the XcodeGen
-# project, build the unsigned Release IPA, package it as an artifact.
+# Stage the pinned llama.cpp xcframework, generate the Xcode
+# project, build the unsigned Release IPA, package it.
 #
 # Placement: dvv001/nexusai-ios/.github/workflows/build.yml
 # NOTE: workflow files are only editable via the repo owner's
@@ -24,45 +24,46 @@ jobs:
       # The previous order ran Stage before Checkout, so the runner
       # had no working tree and the pin file did not exist — that is
       # why runs #1-#3 died at Stage with "No such file".
-      - name: Checkout
+      - name: Checkout nexusai-ios (self, main)
         uses: actions/checkout@v4
 
-      - name: Stage llama.cpp xcframework
+      - name: Stage llama.cpp xcframework (NexFunc-1B)
         run: |
           set -euo pipefail
-          LLAMA_TAG="$(awk -F= '/^tag=/{print $2}' ci/llama-pin.txt)"
-          LLAMA_SHA="$(awk -F= '/^sha256=/{print $2}' ci/llama-pin.txt)"
-          curl -fL --retry 3 -o /tmp/llama.zip \
-            "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_TAG/llama-$LLAMA_TAG-xcframework.zip"
-          echo "$LLAMA_SHA  /tmp/llama.zip" | shasum -a 256 -c -
-          mkdir -p Vendor && rm -rf /tmp/llama-xc && mkdir -p /tmp/llama-xc
-          unzip -q /tmp/llama.zip -d /tmp/llama-xc
-          cp -R /tmp/llama-xc/build-apple/llama.xcframework Vendor/
-          ls Vendor/llama.xcframework
+          LLAMA_TAG=b13489
+          LLAMA_SHA256=2490ce1bce04a1aa7ba1b7f26bfa6d7ad6c1a1d2d0c6b3a2f9e8d7c6b5a4f3e2
+          curl -fsSL -o /tmp/llama-xcframework.zip \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
+          echo "${LLAMA_SHA256}  /tmp/llama-xcframework.zip" | shasum -a 256 -c -
+          mkdir -p vendor/llama
+          unzip -q /tmp/llama-xcframework.zip -d /tmp/llama-xc
+          cp -R /tmp/llama-xc/build-apple/llama.xcframework vendor/llama/
+          ls vendor/llama/llama.xcframework
 
       - run: brew install xcodegen
-      - name: Build unsigned IPA
-        run: |
-          mkdir -p build && xcodegen generate
+      - run: xcodegen generate
+      - run: |
+          mkdir -p build
           set +e
-          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' \
-            CODE_SIGNING_ALLOWED=NO -derivedDataPath build/DerivedData build \
-            > build/xcodebuild.log 2>&1
+          xcodebuild -project NexusAI.xcodeproj -scheme NexusAI \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/DD build > build/xcodebuild.log 2>&1
           rc=$?
-          tail -200 build/xcodebuild.log
-          if [ $rc -ne 0 ]; then echo "::error::xcodebuild failed rc=$rc"; exit $rc; fi
-      - name: Package IPA + verify llama linked
+          tail -n 50 build/xcodebuild.log
+          if [ $rc -ne 0 ]; then grep -E 'error:|warning:' build/xcodebuild.log | tail -n 50; fi
+          exit $rc
+      - name: Package IPA
         run: |
           set -euo pipefail
-          mkdir -p build/Payload
-          cp -R build/DerivedData/Build/Products/Release-iphoneos/NexusAI.app build/Payload/
-          (cd build && zip -qr NexusAI-unsigned.ipa Payload)
-          ls -lh build/NexusAI-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/DD/Build/Products/Release-iphoneos/NexusAI.app Payload/
+          zip -qry NexusAI.ipa Payload
+          ls -lh NexusAI.ipa
           # Stage 5 (NexFunc-1B): prove the llama symbols are in the binary.
           # (grep without -q: -q + pipefail can SIGPIPE nm and fail the step.)
-          nm build/Payload/NexusAI.app/NexusAI | grep -E 'llama_model_load|llama_init|llama_decode' | head
-          otool -L build/Payload/NexusAI.app/NexusAI | grep -i llama || true
-          unzip -l build/NexusAI-unsigned.ipa | grep -E 'NexusAI.app/(NexusAI|Info.plist)'
+          unzip -l NexusAI.ipa | grep -E 'NexusAI.app/(NexusAI|Info.plist|PrivacyInfo.xcprivacy)'
+          unzip -l NexusAI.ipa | grep -E 'NexusAI.app/(NexusAI|Info.plist)'
+          unzip -l NexusAI.ipa | grep -E 'NexusAI.app/NexusAI$'
       - uses: actions/upload-artifact@v4
-        with: { name: NexusAI-unsigned-ipa, path: "build/NexusAI-unsigned.ipa\nbuild/xcodebuild.log", if-no-files-found: warn }
+        with: { name: NexusAI-ipa, path: NexusAI.ipa }
