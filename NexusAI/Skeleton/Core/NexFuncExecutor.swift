@@ -242,6 +242,7 @@ enum NexFuncLoop {
         }
         let recent = history.suffix(4).joined(separator: "\n")
         let prompt = functionList(for: userText)
+            + "\nExample: {\"function\":\"weather_get\",\"arguments\":{\"city\":\"深圳\"}}"
             + (recent.isEmpty ? "" : "\n\nRecent:\n" + recent)
             + "\n\nDefault city: Shenzhen (深圳). "
             + "If the task does not name a city, use Shenzhen."
@@ -1100,8 +1101,8 @@ enum NexFuncLoop {
         }
         if !rows.isEmpty {
             let snippetPatterns = [
-                "class=\\"b_caption\\"[\\s\\S]*?<p[^>]*>(.*?)</p>",
-                "class=\\"result__snippet\\"[^>]*>(.*?)</a>",
+                #"class="b_caption"[\s\S]*?<p[^>]*>(.*?)</p>"#,
+                #"class="result__snippet"[^>]*>(.*?)</a>"#,
             ]
             var snippets: [String] = []
             for pattern in snippetPatterns where snippets.isEmpty {
