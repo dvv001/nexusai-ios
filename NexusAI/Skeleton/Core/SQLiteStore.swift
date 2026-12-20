@@ -294,7 +294,7 @@ actor SQLiteStore {
     /// Delete every session row (messages cascade via the
     /// foreign key, PRAGMA foreign_keys = ON) plus attachment
     /// metadata rows. kv_settings (providers/Key, appearance,
-    /// migration flags) and sandbox files are untouched.
+    /// migration flags) and app files are untouched.
     func deleteAllSessions() throws {
         try openIfNeeded()
         try execute("BEGIN IMMEDIATE;")

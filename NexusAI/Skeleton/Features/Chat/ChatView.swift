@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 /// wiring: Gemini Live compact voice bar above the composer
 /// (never full-screen), real attachments (PhotosPicker /
 /// fileImporter / camera via AttachmentPipeline), in-place
-/// selection, floating shell terminal, provider switcher.
+/// selection, provider switcher.
 struct ChatView: View {
     @Environment(AppStore.self) private var store
     let sessionID: UUID
@@ -40,9 +40,8 @@ struct ChatView: View {
         }
     }
 
-    /// New-chat empty state (build 36): sparkle icon over a
-    /// plain command cheat-sheet, no title text. Every apple-*
-    /// row is a registered offload command (ISHKernelBridge).
+    /// New-chat empty state: sparkle icon over a plain
+    /// native-tool cheat-sheet, no title text.
     private var emptyStateCommands: some View {
         let rows: [(String, String)] = [
             ("apple-weather", "当前位置天气"),
@@ -52,12 +51,6 @@ struct ChatView: View {
             ("apple-contacts", "通讯录"),
             ("apple-speak 你好", "朗读"),
             ("apple-clipboard", "剪贴板"),
-            ("uname -a", "系统信息"),
-            ("ls / pwd / cd", "文件目录"),
-            ("python3 / node", "跑脚本"),
-            ("apk add 包名", "装软件"),
-            ("curl 网址", "抓网页"),
-            ("git clone", "拉代码"),
         ]
         return VStack(spacing: 18) {
             Image(systemName: "sparkle")
@@ -79,7 +72,7 @@ struct ChatView: View {
                     }
                 }
             }
-            Text("输入 /shell 空格加命令直接跑，如 /shell uname -a")
+            Text("直接说就行，如「深圳天气」「我在哪里」")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -110,20 +103,6 @@ struct ChatView: View {
                             .padding(.top, 32)
                     }
 
-                    if let cmd = store.floatingShellCommand,
-                       let started = store.floatingShellStartedAt {
-                        FloatingTerminalView(
-                            command: cmd,
-                            output: store.floatingShellOutput,
-                            startedAt: started,
-                            finishedAt: store.floatingShellFinishedAt
-                        ) {
-                            store.floatingShellCommand = nil
-                            store.floatingShellOutput = ""
-                            store.floatingShellStartedAt = nil
-                            store.floatingShellFinishedAt = nil
-                        }
-                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -309,12 +288,6 @@ struct ChatView: View {
                     Button("打开浏览器（登录用）", systemImage: "safari") {
                         Task { try? await store.bridge.showBrowser() }
                     }
-                    Button("快捷命令：/shell uname -a") {
-                        draft = "/shell uname -a"
-                    }
-                    Button("打开全屏终端") {
-                        store.isShowingTerminal = true
-                    }
                 } label: {
                     Image(systemName: "plus.circle.fill")
                         .font(.system(size: 28))
@@ -322,7 +295,7 @@ struct ChatView: View {
                 }
                 .accessibilityLabel("附件与更多操作")
 
-                TextField("输入消息或 /shell 命令…", text: $draft, axis: .vertical)
+                TextField("输入消息…", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .focused($composerFocused)
                     .padding(.horizontal, 12)

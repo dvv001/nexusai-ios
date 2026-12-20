@@ -56,10 +56,10 @@ struct MessageBubbleView: View {
                     if message.role == .tool {
                         // Tool-produced images (photos, screenshots)
                         // show as big inline previews, tap fullscreen.
-                        SandboxImagePreviews(
+                        AppImagePreviews(
                             paths: message.attachments
                                 .filter { $0.kind == "image" }
-                                .map { $0.guestPath })
+                                .map { $0.filePath })
                             .allowsHitTesting(!selectionActive)
                     } else {
                         AttachmentChips(records: message.attachments)

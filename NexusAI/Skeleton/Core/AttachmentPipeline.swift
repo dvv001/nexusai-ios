@@ -1,7 +1,7 @@
 // AttachmentPipeline — user v2 engine. SHA-256 dedup, ImageIO
 // downsample thumbnails, NSCache, orphan GC (v2 core).
-// Pure-v2 wiring additions: inbox staging into the sandbox
-// workspace (guestPath contract), read-back of the stored image
+// Pure-v2 wiring additions: inbox staging into app files
+// app files (filePath contract), read-back of the stored image
 // for the vision request, GIF/WebP kept as original files, and
 // the single-file cap raised to the existing 50 MB intake limit.
 
@@ -204,9 +204,9 @@ actor AttachmentPipeline {
         return removed
     }
 
-    /// Register a file already staged in the sandbox inbox:
+    /// Register a file already staged in the app inbox:
     /// hash, dedup against SQLite, thumbnail for images. The file
-    /// itself stays in the inbox (guest path contract unchanged).
+    /// itself stays in the inbox.
     @discardableResult
     func registerExistingFile(at url: URL, filename: String) async -> AttachmentRecord? {
         guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe])
@@ -241,7 +241,7 @@ actor AttachmentPipeline {
             byteSize: Int64(data.count),
             relativePath: "inbox/\(filename)",
             thumbnailRelativePath: thumbRel, width: width, height: height,
-            guestPath: "/var/nexus/inbox/\(filename)",
+            filePath: "inbox/\(filename)",
             kind: AttachmentKind.kind(forExtension: ext))
         try? await sqlite.upsertAttachment(record)
         return record
@@ -250,14 +250,14 @@ actor AttachmentPipeline {
 
     // MARK: - Pure-v2 wiring (inbox staging + read-back)
 
-    /// Copy the stored file into the sandbox workspace inbox and
-    /// stamp the guest path tools use. Idempotent when the inbox
-    /// copy already exists.
+    /// Copy the stored file into the app inbox and stamp the
+    /// relative path tools use. Idempotent when the inbox copy
+    /// already exists.
     func stageInInbox(_ record: AttachmentRecord) async
         -> AttachmentRecord {
         var record = record
-        if !record.guestPath.isEmpty,
-           let host = ISHOffload.hostPath(forGuestPath: record.guestPath),
+        if !record.filePath.isEmpty,
+           let host = NativeToolSupport.hostPath(forAppPath: record.filePath),
            FileManager.default.fileExists(atPath: host) {
             return record
         }
@@ -265,9 +265,9 @@ actor AttachmentPipeline {
         if !record.relativePath.isEmpty,
            !record.relativePath.hasPrefix("inbox/") {
             source = rootDir.appendingPathComponent(record.relativePath)
-        } else if !record.guestPath.isEmpty,
-                  let host = ISHOffload.hostPath(
-                      forGuestPath: record.guestPath) {
+        } else if !record.filePath.isEmpty,
+                  let host = NativeToolSupport.hostPath(
+                      forAppPath: record.filePath) {
             source = URL(fileURLWithPath: host)
         } else {
             source = nil
@@ -276,7 +276,7 @@ actor AttachmentPipeline {
               FileManager.default.fileExists(atPath: source.path) else {
             return record
         }
-        let inbox = ISHOffload.workspaceHostURL
+        let inbox = NativeToolSupport.filesHostURL
             .appendingPathComponent("inbox", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: inbox, withIntermediateDirectories: true)
@@ -304,7 +304,7 @@ actor AttachmentPipeline {
         } catch {
             return record
         }
-        record.guestPath = "/var/nexus/inbox/\(name)"
+        record.filePath = "inbox/\(name)"
         if record.byteSize == 0,
            let attrs = try? FileManager.default
                .attributesOfItem(atPath: dest.path),
@@ -325,8 +325,8 @@ actor AttachmentPipeline {
                 return data
             }
         }
-        if !record.guestPath.isEmpty,
-           let host = ISHOffload.hostPath(forGuestPath: record.guestPath) {
+        if !record.filePath.isEmpty,
+           let host = NativeToolSupport.hostPath(forAppPath: record.filePath) {
             return try? Data(contentsOf: URL(fileURLWithPath: host),
                              options: [.mappedIfSafe])
         }

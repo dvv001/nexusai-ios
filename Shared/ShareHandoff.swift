@@ -7,7 +7,7 @@
 // Normal path: the extension writes a payload JSON (plus an optional
 // attachment file) into the App Group container under inbox/, then opens
 // nexusai://share?id=<uuid>. The app reads pending payloads, copies any
-// attachment into its own workspace, and deletes the payload JSON.
+// attachment into its own app files, and deletes the payload JSON.
 //
 // Degraded path: AltStore auto-provisions ONE app group for a free Apple
 // ID and preserves the share extension, but if the group entitlement is
@@ -220,7 +220,7 @@ enum ShareHandoff {
                 onMainSync { UIPasteboard.general.image = image }
             } else {
                 // Keep image and text together in one pasteboard item;
-                // the app reads both back (ISHInbox.consumePasteboard).
+                // the app reads both back (NativeInbox.consumePasteboard).
                 let item: [String: Any] = [
                     "public.png": image.pngData() ?? data,
                     "public.utf8-plain-text": combined,
@@ -264,7 +264,7 @@ enum ShareHandoff {
     }
 
     /// Mark a payload consumed by deleting its JSON. The attachment file
-    /// is kept: the app copies it into its own workspace first, and the
+    /// is kept: the app copies it into its own app files first, and the
     /// group copy remains as a fallback if that copy later turns out bad.
     static func consume(_ payload: Payload) {
         guard let container = containerURL else { return }

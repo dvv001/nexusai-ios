@@ -105,46 +105,6 @@ struct MemoryListView: View {
     }
 }
 
-struct EnvVarsView: View {
-    @Environment(AppStore.self) private var store
-    @State private var key = ""
-    @State private var val = ""
-
-    var body: some View {
-        List {
-            Section("添加环境变量") {
-                TextField("KEY", text: $key)
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled(true)
-                TextField("VALUE", text: $val)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                Button("保存变量") {
-                    let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !k.isEmpty else { return }
-                    store.envVars[k] = val
-                    store.saveAsync()
-                    key = ""
-                    val = ""
-                }
-            }
-            Section("当前变量") {
-                ForEach(store.envVars.keys.sorted(), id: \.self) { k in
-                    LabeledContent(k, value: store.envVars[k] ?? "")
-                }
-                .onDelete { offsets in
-                    let sorted = store.envVars.keys.sorted()
-                    for idx in offsets {
-                        store.envVars.removeValue(forKey: sorted[idx])
-                    }
-                    store.saveAsync()
-                }
-            }
-        }
-        .navigationTitle("环境变量")
-    }
-}
-
 struct SchedulesView: View {
     @Environment(AppStore.self) private var store
     @State private var items: [ScheduledTaskItem] = []

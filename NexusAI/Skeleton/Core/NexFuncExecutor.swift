@@ -2,11 +2,10 @@
 //
 // Loop: user text -> training-format prompt (Available
 // functions + Task) -> local model JSON -> execute -> result
-// back to the model to phrase the answer in Chinese. Weather
-// goes to Open-Meteo (free, no API key; logic ported from the
-// verified ~/workspace/nexfunc-executor/executor.py prototype).
-// file/shell go through the existing ToolEngine into the real
-// iSH sandbox, same path as cloud tools.
+// formatted for the chat. Weather goes to Open-Meteo (free,
+// no API key). Native apple-* tools run directly in-process
+// (NativeToolDispatcher); file/memory/schedule/browser share
+// the ToolEngine path cloud models use. Direct in-process tools.
 
 import Foundation
 
@@ -29,30 +28,19 @@ enum NexFuncLoop {
     - web_fetch(url)
     """
 
-    /// apple-* native commands advertised inside the shared
-    /// registry's shell_execute description, parsed out so
-    /// NexFunc shares exactly what cloud models get — no
-    /// second hand-written list to drift.
-    static let appleCommands: [String] = {
-        guard let shell = ToolEngine.registry.first(
-            where: { $0.name == "shell_execute" }) else {
-            return []
-        }
-        var seen: [String] = []
-        let pattern = "apple-[a-z]+"
-        if let regex = try? NSRegularExpression(
-            pattern: pattern) {
-            let text = shell.description
-            let range = NSRange(text.startIndex..., in: text)
-            for match in regex.matches(in: text, range: range) {
-                if let r = Range(match.range, in: text) {
-                    let cmd = String(text[r])
-                    if !seen.contains(cmd) { seen.append(cmd) }
-                }
-            }
-        }
-        return seen
-    }()
+    /// Canonical apple-* native tools (direct dispatcher).
+    static let appleCommands: [String] = [
+        "apple-weather", "apple-calendar", "apple-reminders",
+        "apple-contacts", "apple-speak", "apple-clipboard",
+        "apple-location", "apple-photos", "apple-notes",
+        "apple-mail", "apple-message", "apple-call",
+        "apple-torch", "apple-battery", "apple-brightness",
+        "apple-wifi", "apple-files", "apple-camera", "apple-qr",
+        "apple-translate", "apple-shortcuts", "apple-music",
+        "apple-vision", "apple-maps", "apple-alarm",
+        "apple-bluetooth", "apple-listen", "apple-health",
+        "apple-home", "apple-nfc",
+    ]
 
     /// Function name for an apple-* command (underscores,
     /// matching the model's training format).
@@ -65,7 +53,6 @@ enum NexFuncLoop {
     /// executor still knows every shared tool, so a model
     /// naming one unadvertised still executes.
     static let toolKeywords: [String: [String]] = [
-        "shell_execute": ["shell", "命令", "终端", "脚本", "运行"],
         "file_read": ["读文件", "打开文件", "查看文件", "read file"],
         "file_write": ["写文件", "保存文件", "写入", "write file"],
         "browser_use": ["浏览器", "打开网页", "browser"],
@@ -99,7 +86,6 @@ enum NexFuncLoop {
         "apple_alarm": ["闹钟", "alarm"],
         "apple_bluetooth": ["蓝牙", "bluetooth"],
         "apple_listen": ["听写", "语音转文字", "listen"],
-        "apple_drive": ["云盘", "drive", "网盘"],
     ]
 
     /// Compact advertised list for one task: local core
@@ -273,6 +259,10 @@ enum NexFuncLoop {
             if let reason = payload["reason"] as? String {
                 return reason
             }
+            if let output = payload["output"] as? String,
+               !output.isEmpty {
+                return output
+            }
             return payload["error"] as? String
                 ?? "执行失败（\(call.function)）。"
         }
@@ -326,15 +316,17 @@ enum NexFuncLoop {
             return payload["output"] as? String ?? "（文件为空）"
         case "file_write":
             return "已写入文件。"
-        case "shell_execute":
-            let output = (payload["output"] as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return output.isEmpty ? "命令已执行，无输出。" : output
         default:
+            // Native tool envelope -> human text, never raw JSON
+            // (location used to dump the whole envelope).
             let output = (payload["output"] as? String ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return output.isEmpty
-                ? "已执行 \(call.function)。" : output
+            if output.isEmpty {
+                return "已执行 \(call.function)。"
+            }
+            return NativeToolDispatcher.humanText(
+                NativeToolDispatcher.Result(
+                    stdout: output, stderr: "", exitCode: 0))
         }
     }
 
@@ -427,40 +419,37 @@ enum NexFuncLoop {
             return await weather(city: city,
                                  forecastDays: min(max(days, 1), 7),
                                  call: call)
+        case "native_execute":
+            let tool = stringArg(call, "tool")
+            guard NativeToolDispatcher.handlers[tool] != nil else {
+                return result(call, ok: false, payload: [
+                    "error": "未知原生工具：\(tool)。"])
+            }
+            let list = (call.arguments["arguments"] as? [Any])?
+                .compactMap { $0 as? String } ?? []
+            let result = await NativeToolDispatcher.run(
+                tool: tool, arguments: list, timeout: 120)
+            return result(call, ok: !result.isError, payload: [
+                "output": NativeToolDispatcher.humanText(result)])
         case "file_read", "file_write", "browser_use",
              "memory_write", "memory_get", "schedule_task",
              "ask_user":
             // Shared registry tools, same ToolEngine path
             // cloud models use. No reimplementation.
-            return await sandboxTool(call)
-        case "shell_execute":
-            let command = stringArg(call, "command")
-            if let blocked = dangerousReason(command) {
-                return result(call, ok: false, payload: [
-                    "blocked": true, "reason": blocked])
-            }
-            return await sandboxTool(call)
+            return await sharedTool(call)
         default:
             if appleCommands.contains(where: {
                 appleFunctionName($0) == call.function
             }) {
                 let command = call.function
                     .replacingOccurrences(of: "_", with: "-")
-                let extra = stringArg(call, "args")
-                var shellCall = call
-                shellCall.function = "shell_execute"
-                shellCall.arguments = [
-                    "command": extra.isEmpty
-                        ? command : command + " " + extra,
-                    "tool_title": "NexFunc \(command)",
-                ]
-                if let blocked = dangerousReason(
-                    shellCall.arguments["command"]
-                        as? String ?? "") {
-                    return result(call, ok: false, payload: [
-                        "blocked": true, "reason": blocked])
-                }
-                return await sandboxTool(shellCall)
+                let result = await NativeToolDispatcher.run(
+                    tool: command,
+                    arguments: nativeArguments(call),
+                    timeout: 120)
+                let text = NativeToolDispatcher.humanText(result)
+                return result(call, ok: !result.isError, payload: [
+                    "output": text])
             }
             return result(call, ok: false, payload: [
                 "error": "这个功能我暂时不会，"
@@ -468,7 +457,48 @@ enum NexFuncLoop {
         }
     }
 
-    private static func sandboxTool(_ call: Call) async
+    /// Map model arguments to a native tool's argument list.
+    private static func nativeArguments(_ call: Call) -> [String] {
+        let argsText = stringArg(call, "args")
+        if !argsText.isEmpty {
+            return ToolEngine.splitArguments(argsText)
+        }
+        switch call.function {
+        case "apple_notes":
+            var out = ["create"]
+            let title = stringArg(call, "title")
+            let body = stringArg(call, "body")
+            if !title.isEmpty { out += ["--title", title] }
+            if !body.isEmpty { out += ["--body", body] }
+            return out
+        case "apple_translate":
+            var out: [String] = []
+            let to = stringArg(call, "to")
+            if !to.isEmpty { out += ["--to", to] }
+            let text = stringArg(call, "text")
+            if !text.isEmpty { out.append(text) }
+            return out
+        case "apple_shortcuts":
+            let name = stringArg(call, "name")
+            return name.isEmpty ? [] : ["run", "--name", name]
+        case "apple_speak", "apple_clipboard":
+            let text = stringArg(call, "text")
+            return text.isEmpty ? [] : [text]
+        case "apple_call":
+            let number = stringArg(call, "number")
+            return number.isEmpty ? [] : [number]
+        case "apple_calendar", "apple_reminders",
+             "apple_photos", "apple_music", "apple_maps",
+             "apple_alarm", "apple_vision", "apple_files",
+             "apple_qr", "apple_torch", "apple_brightness":
+            let action = stringArg(call, "action")
+            return action.isEmpty ? [] : [action]
+        default:
+            return []
+        }
+    }
+
+    private static func sharedTool(_ call: Call) async
         -> [String: Any] {
         // ToolEngine requires tool_title on every real tool.
         var args = call.arguments
@@ -486,30 +516,6 @@ enum NexFuncLoop {
         -> [String: Any] {
         ["ok": ok, "function": call.function,
          "arguments": call.arguments, "result": payload]
-    }
-
-    // MARK: - Dangerous shell blocklist (from the prototype)
-
-    static func dangerousReason(_ command: String) -> String? {
-        let lower = command.lowercased()
-        let patterns: [(String, String)] = [
-            ("rm -rf /", "递归删除根目录"),
-            ("mkfs", "格式化文件系统"),
-            ("dd if=", "dd 写设备"),
-            ("shutdown", "关机"),
-            ("reboot", "重启"),
-            ("sudo", "提权"),
-            ("| sh", "管道执行远程脚本"),
-            ("|sh", "管道执行远程脚本"),
-            ("| bash", "管道执行远程脚本"),
-            (":(){", "fork bomb"),
-            (".env", "读取密钥文件"),
-            (".ssh", "读取 SSH 密钥"),
-        ]
-        for (needle, reason) in patterns where lower.contains(needle) {
-            return "已拦截危险命令（\(reason)），未执行。"
-        }
-        return nil
     }
 
     // MARK: - Open-Meteo weather (free, no key)

@@ -16,7 +16,7 @@ import UniformTypeIdentifiers
 /// loop (multi-round tool echo, 边说边干 early tools, image
 /// first-round ride + strip, thought_signature, repeat/budget
 /// guards, context halving) is driven here over LLMTransport +
-/// ToolEngine, against the retained sandbox bridge.
+/// ToolEngine, against the direct native tools.
 @MainActor
 @Observable
 final class AppStore {
@@ -34,26 +34,12 @@ final class AppStore {
 
     var navigationPath: [UUID] = []
     var isShowingSettings = false
-    var isShowingTerminal = false
-    var isShowingSandboxFiles = false
     var isStreaming = false
     var runningSessionID: UUID?
     var currentToolTitle: String?
     var searchQuery = ""
 
-    // Floating terminal state
-    var floatingShellCommand: String?
-    var floatingShellOutput: String = ""
-    var floatingShellStartedAt: Date?
-    /// Set when the /shell command finishes; the card timer
-    /// freezes at the total elapsed time (build 36).
-    var floatingShellFinishedAt: Date?
-
-    // Full-screen terminal history (command mode)
-    var terminalLog: String =
-        "Alpine Linux (Desire 真沙盒)\n输入命令开始交互，/var/nexus 为持久工作区。\n"
-
-    let bridge: any NativeSandboxBridge
+    let bridge: any NativeToolBridge
     private let runtime: AgentRuntime
     private let sqlite = SQLiteStore.shared
     private let attachmentPipeline = AttachmentPipeline.shared
@@ -76,7 +62,7 @@ final class AppStore {
     private var streamingSessionID: UUID?
     private var lastStreamPublish = Date.distantPast
 
-    init(bridge: any NativeSandboxBridge) {
+    init(bridge: any NativeToolBridge) {
         self.bridge = bridge
         self.runtime = AgentRuntime(bridge: bridge)
     }
@@ -141,14 +127,7 @@ final class AppStore {
     }
 
     private func wireContextProviders() async {
-        if let real = bridge as? RealSandboxBridge {
-            real.envProvider = { [weak self] in self?.envVars ?? [:] }
-        }
-        TerminalSession.shared.environmentProvider = { [weak self] in
-            self?.envVars ?? [:]
-        }
         await ToolEngine.shared.configure(
-                envProvider: { [weak self] in self?.envVars ?? [:] },
                 memoryProvider: { [weak self] in
                     self?.memoryLines ?? []
                 },
@@ -398,9 +377,9 @@ final class AppStore {
                 let keeping = Set(sessions
                     .flatMap { $0.messages }
                     .flatMap { $0.attachments }
-                    .map { $0.guestPath })
+                    .map { $0.filePath })
                 removeUnreferencedInboxFiles(
-                    refs, keepingGuestPaths: keeping)
+                    refs, keepingFilePaths: keeping)
             }
         }
     }
@@ -410,7 +389,7 @@ final class AppStore {
     /// refreshes immediately) and delete all session rows from
     /// SQLite on the persist chain, so queued upserts land
     /// first and cannot resurrect cleared sessions. Providers/
-    /// Key, settings, memories and sandbox files are untouched;
+    /// Key, settings, memories and app files are untouched;
     /// the migration flag stays set, so legacy store.json is
     /// not re-imported on next launch.
     func clearAllSessions() {
@@ -452,7 +431,7 @@ final class AppStore {
         persistSession(sessions[index])
     }
 
-    /// Voice tool produced sandbox images (e.g. apple-photos
+    /// Voice tool produced app images (e.g. apple-photos
     /// export): post them into the chat as an image message so
     /// the user actually sees the photo, and persist it.
     func appendToolImages(sessionID: UUID, imagePaths: [String]) {
@@ -476,7 +455,7 @@ final class AppStore {
                 mimeType: UTType(filenameExtension:
                     (path as NSString).pathExtension)?
                     .preferredMIMEType ?? "image/png",
-                byteSize: 0, relativePath: "", guestPath: path,
+                byteSize: 0, relativePath: "", filePath: path,
                 kind: "image")
         }
     }
@@ -685,13 +664,6 @@ extension AppStore {
         guard !clean.isEmpty || !attachments.isEmpty else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
-        if clean.hasPrefix("/shell ") || clean.hasPrefix("$ ") {
-            let cmd = clean.hasPrefix("/shell ")
-                ? String(clean.dropFirst(7)) : String(clean.dropFirst(2))
-            executeSlashShell(command: cmd)
-            return
-        }
-
         if isStreaming {
             guard promptQueue.count < 20 else {
                 log("error", "排队已满（20），消息未接受")
@@ -750,28 +722,6 @@ extension AppStore {
         let next = promptQueue.removeFirst()
         startTurn(sessionID: next.sessionID, text: next.text,
                   attachments: next.attachments)
-    }
-
-    private func executeSlashShell(command: String) {
-        floatingShellCommand = command
-        floatingShellOutput = ""
-        floatingShellStartedAt = .now
-        floatingShellFinishedAt = nil
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await runtime.runQuickShell(
-                    command: command)
-                floatingShellOutput = result.stderr.isEmpty
-                    ? result.stdout
-                    : "\(result.stdout)\n\(result.stderr)"
-                log("info", "/shell \(command) 退出码 \(result.exitCode)")
-            } catch {
-                floatingShellOutput = "[error] \(error.localizedDescription)"
-                log("error", error.localizedDescription)
-            }
-            floatingShellFinishedAt = .now
-        }
     }
 
     // MARK: Turn execution
@@ -1497,37 +1447,10 @@ extension AppStore {
             toolCallID: call.id, toolName: call.name))
     }
 
-    // MARK: Terminal / external / export
-
-    func runTerminalCommand(_ command: String) {
-        let clean = command.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        if clean == "clear" {
-            terminalLog = ""
-            return
-        }
-        terminalLog += "\nroot@nexus:~# \(clean)\n"
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let res = try await runtime.runQuickShell(
-                    command: clean, timeoutSeconds: 180)
-                if !res.stdout.isEmpty { terminalLog += res.stdout + "\n" }
-                if !res.stderr.isEmpty {
-                    terminalLog += "[stderr] " + res.stderr + "\n"
-                }
-                if res.exitCode != 0 {
-                    terminalLog += "[退出码 \(res.exitCode)]\n"
-                }
-            } catch {
-                terminalLog += "[error] \(error.localizedDescription)\n"
-            }
-        }
-    }
+    // MARK: External / export
 
     func handleIncomingURL(_ url: URL) {
-        _ = ISHInbox.shared.handle(url: url)
+        _ = NativeInbox.shared.handle(url: url)
     }
 
     func handleExternalPrompt(_ text: String) {

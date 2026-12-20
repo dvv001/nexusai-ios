@@ -1,18 +1,18 @@
 import Foundation
 
 /// v2 AgentRuntime actor: tool batching, tool output stream and
-/// plain-text streaming over the sandbox bridge. Pure-v2 wiring
+/// plain-text streaming over the native tool bridge. Pure-v2 wiring
 /// helpers below it carry the agent-loop guardrails the v2
 /// package lacked (history wire building with tool pairing,
 /// repeat/family guard, early-tool box for 边说边干, watchdog,
 /// token estimation, argument stubbing, context shrinking);
 /// AppStore drives the loop itself.
 actor AgentRuntime {
-    private let bridge: any NativeSandboxBridge
+    private let bridge: any NativeToolBridge
     private let transport = LLMTransport()
     private let toolEngine = ToolEngine.shared
 
-    init(bridge: any NativeSandboxBridge) {
+    init(bridge: any NativeToolBridge) {
         self.bridge = bridge
     }
 
@@ -27,12 +27,6 @@ actor AgentRuntime {
                                       timeoutSeconds: timeoutSeconds)
     }
 
-    func runQuickShell(command: String,
-                       timeoutSeconds: TimeInterval = 60) async throws
-        -> BridgeShellResult {
-        try await bridge.execShell(command: command,
-                                   timeoutSeconds: timeoutSeconds)
-    }
 
     /// Plain-text SSE probe (Settings "测试连接"). Never mock.
     func streamReply(
@@ -60,7 +54,7 @@ enum AgentLoopLimits {
     static let blockForceFinishLimit = 3
     static let inlineImageTotalCapBytes = 8 * 1024 * 1024
     static let earlyToolNames: Set<String> = [
-        "shell_execute", "file_read", "memory_get"
+        "native_execute", "file_read", "memory_get"
     ]
 }
 
@@ -208,14 +202,15 @@ final class RepeatGuard {
 
     static func familySignature(name: String,
                                 argumentsJSON: String) -> String? {
-        guard name == "shell_execute" else { return nil }
+        guard name == "native_execute" else { return nil }
         let args = LLMTransport.jsonObject(from: argumentsJSON)
-        guard let command = args["command"] as? String,
-              firstCapture(pattern: "apple-vision\\s+(\\w+)",
-                           in: command) != nil else { return nil }
-        let rawImage = firstCapture(
-            pattern: "([^\\s\"'()\\[\\]{}<>|;]+\\.(?:jpe?g|png|heic|heif|webp|gif|bmp|tiff?))",
-            in: command) ?? ""
+        guard (args["tool"] as? String) == "apple-vision" else { return nil }
+        let argList = (args["arguments"] as? [Any])?
+            .compactMap { $0 as? String } ?? []
+        let rawImage = argList.first {
+            $0.range(of: "\\.(?:jpe?g|png|heic|heif|webp|gif|bmp|tiff?)$",
+                     options: [.regularExpression, .caseInsensitive]) != nil
+        } ?? ""
         let basename = rawImage.split(separator: "/").last
             .map(String.init) ?? rawImage
         return "apple-vision:\(basename.lowercased())"
@@ -625,7 +620,7 @@ enum AgentWire {
                 nanoseconds: UInt64(limit * 1_000_000_000))
             guard !Task.isCancelled else { return }
             race.resume(ToolOutcome(
-                text: "工具 \(name) 超过 \(Int(limit)) 秒未返回，已放弃等待并请求取消（沙盒命令会被终止，结果已丢弃）。请换方法或缩小任务重试。",
+                text: "工具 \(name) 超过 \(Int(limit)) 秒未返回，已放弃等待（结果已丢弃）。请换方法或缩小任务重试。",
                 isError: true))
         }
         let outcome = await withTaskCancellationHandler {
@@ -633,7 +628,7 @@ enum AgentWire {
         } onCancel: {
             toolTask.cancel()
             race.resume(ToolOutcome(
-                text: "（已停止，沙盒命令已请求取消，结果已丢弃）",
+                text: "（已停止，结果已丢弃）",
                 isError: true))
         }
         toolTask.cancel()

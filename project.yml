@@ -21,15 +21,13 @@ targets:
     platform: iOS
     sources:
       - path: NexusAI
-        # 2026-12-18 pure-v2: the user's v2 source does
-        # everything (UI, state, LLMTransport, ToolEngine,
-        # SQLiteStore, AttachmentPipeline, Models) under
-        # NexusAI/Skeleton. Only the true iSH/Alpine sandbox
-        # (ISH*.swift + PTY + sandbox files) and Gemini Live
-        # voice (Native/VoiceLive.swift) are retained from
-        # before. Old engine/UI files are deleted locally, but
-        # push-files cannot delete repo files, so exclude them
-        # from the build here.
+        # 4.0: the user's v2 source does everything (UI, state,
+        # LLMTransport, ToolEngine, SQLiteStore,
+        # AttachmentPipeline, Models) under NexusAI/Skeleton;
+        # native apple-* tools run directly in-process
+        # (Native*.swift) and Gemini Live voice is retained.
+        # Deleted/renamed files may still exist in the repo
+        # (push-files cannot delete), so exclude them here.
         excludes:
           - "WebApp/**"
           - "WebView.swift"
@@ -52,29 +50,22 @@ targets:
           - "Native/Tools.swift"
           - "Skeleton/Core/Models.swift"  # renamed SkeletonModels.swift (duplicate filename)
           - "Skeleton/Core/PersistenceActor.swift"  # v1 skeleton leftover, not v2
+          - "ISH*.swift"  # 4.0: renamed Native*.swift / deleted
+          - "ISH*.h"
+          - "ISH*.m"
+          - "NexusAI-Bridging-Header.h"
+          - "Native/PTYTerminal.swift"
+          - "Native/PTYTerminalView.swift"
+          - "Native/SandboxFilesView.swift"
+          - "Skeleton/Features/Terminal/**"
+          - "Skeleton/Features/Chat/FloatingTerminalView.swift"
+          - "Skeleton/Core/SandboxBridge.swift"  # renamed NativeToolBridge.swift
       # Batch D: share-handoff model compiled into BOTH app and share
       # extension (Minis pattern: shared file listed in two targets, no
       # shared framework). Explicit single-file path so the NexusAI/
       # group source never sweeps ShareExtension/ in.
       - path: Shared/ShareHandoff.swift
-      # iSH runtime payloads (phase 1). vendor/ is populated in CI by
-      # .github/workflows/build.yml (staged from the pinned OpenMinis
-      # checkout / shared deps cache); it is not committed to the repo.
-      # vendor/ sits OUTSIDE NexusAI/ on purpose: the group source above
-      # must never sweep it in. These two entries are explicit, so only
-      # exactly these payloads ship.
-      # Traps (build 7 lesson): only WebApp may be a folder source over
-      # code — a folder source over sources ships no executable.
-      # RootfsPatch.bundle is safe as a folder resource: it contains no
-      # sources, only patch files copied verbatim into the .app.
-      # libvdso.so.elf is deliberately NOT listed here: it is incbin'ed
-      # into libish at compile time, not a runtime resource.
-      - path: vendor/ish/resources/alpine-rootfs.zip
-        buildPhase: resources
-      - path: vendor/ish/resources/RootfsPatch.bundle
-        type: folder
-        buildPhase: resources
-    # Build 32 icon (white terminal window, user-picked): binary PNGs
+    # App icon (user-picked): binary PNGs
     # cannot go through push-files, so the 1024 master ships as
     # base64 text at repo root and is decoded + resized here before
     # the asset catalog compiles (WeatherApp-proven route).
@@ -93,36 +84,8 @@ targets:
           sips -z 120 120 "$ICON/AppIcon1024.png" --out "$ICON/icon-40@3x.png" >/dev/null
           sips -z 120 120 "$ICON/AppIcon1024.png" --out "$ICON/icon-60@2x.png" >/dev/null
           sips -z 180 180 "$ICON/AppIcon1024.png" --out "$ICON/icon-60@3x.png" >/dev/null
-    # Batch B native deps, staged in CI (never committed):
-    # vendor/ffmpeg/frameworks/*.xcframework — FFmpeg 6.1.2 LGPL dynamic
-    # frameworks built by pinned OpenMinis deps/build_lame.sh +
-    # build_ffmpeg.sh; embedded + code-signed on copy (LGPL relinking
-    # shape, Minis parity). vendor/rclone/Rclone.xcframework — static
-    # c-archive (rclone+tsnet+nethub, one Go runtime), link-only.
+    # Native deps staged in CI (never committed):
     dependencies:
-      - framework: vendor/ffmpeg/frameworks/FFmpeg.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/ffmpeg/frameworks/libavcodec.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/ffmpeg/frameworks/libavformat.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/ffmpeg/frameworks/libavutil.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/ffmpeg/frameworks/libavfilter.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/ffmpeg/frameworks/libswresample.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/ffmpeg/frameworks/libswscale.xcframework
-        embed: true
-        codeSign: true
-      - framework: vendor/rclone/Rclone.xcframework
-        embed: false
       # NexFunc-1B local inference: pinned llama.cpp b13489
       # official xcframework, staged in CI into vendor/llama
       # (checksum-verified download, never committed).
@@ -166,44 +129,40 @@ targets:
         NSRemindersFullAccessUsageDescription: "Desire 需要访问提醒事项，以便智能体查看和创建提醒。"
         # Build 26: write-only calendar access (iOS 17+ EventKit
         # split) so adding an event does not demand full access, and
-        # local-network access for LAN services the agent connects to
-        # (rclone/LAN file services). No NSBonjourServices: nothing
+        # local-network access for LAN services. No NSBonjourServices: nothing
         # browses Bonjour, and declaring unused service types would
         # only widen the prompt.
-        NSCalendarsWriteOnlyAccessUsageDescription: "Desire 需要把日程写入你的日历，以便智能体通过 apple-calendar 添加日程。只写入，不读取已有日程。"
+        NSCalendarsWriteOnlyAccessUsageDescription: "Desire 需要把日程写入你的日历，以便智能体添加日程。只写入，不读取已有日程。"
         NSLocalNetworkUsageDescription: "Desire 需要访问本地网络，以便智能体连接你局域网内的设备和服务（例如局域网文件服务）。"
-        # Phase 2 apple-weather: CoreLocation when-in-use only. No
-        # entitlement needed (unlike WeatherKit, which a free sideload
-        # profile cannot carry — see ISHWeatherCommand.swift header).
-        NSLocationWhenInUseUsageDescription: "Desire 需要使用你的位置，以便智能体通过 apple-weather 查询你所在地的天气。不授权也可以用地名查天气。"
-        # Batch A native offload commands: one usage string per
-        # permission-gated framework. HealthKit/HomeKit/NFC additionally
-        # need paid-account capability entitlements a free sideload
-        # profile cannot carry — deliberately NO entitlements are added
-        # here (they would break free signing); those commands compile
-        # and degrade with honest unavailable errors. See README-CHANGES.
-        NSContactsUsageDescription: "Desire 需要访问通讯录，以便智能体通过 apple-contacts 查找联系人。"
-        NSMicrophoneUsageDescription: "Desire 需要使用麦克风，以便语音模式边听边干（实时把你的语音发给 Gemini Live）和智能体通过 apple-listen 把语音转成文字。"
-        NSSpeechRecognitionUsageDescription: "Desire 需要语音识别权限，以便智能体通过 apple-listen 把语音转成文字。"
-        NSPhotoLibraryUsageDescription: "Desire 需要访问照片，以便你从相册选择照片和视频发给智能体，以及智能体通过 apple-photos 查看和导出照片。"
+        NSLocationWhenInUseUsageDescription: "Desire 需要使用你的位置，以便智能体查询你所在地的天气和位置。不授权也可以用地名查天气。"
+        # Native tools: one usage string per permission-gated
+        # framework. HealthKit/HomeKit/NFC additionally need
+        # paid-account capability entitlements a free sideload
+        # profile cannot carry — deliberately NO entitlements
+        # are added here (they would break free signing); those
+        # tools degrade with honest unavailable errors.
+        NSContactsUsageDescription: "Desire 需要访问通讯录，以便智能体查找联系人。"
+        NSMicrophoneUsageDescription: "Desire 需要使用麦克风，以便语音模式边听边干（实时把你的语音发给 Gemini Live）和智能体把语音转成文字。"
+        NSSpeechRecognitionUsageDescription: "Desire 需要语音识别权限，以便智能体把语音转成文字。"
+        NSPhotoLibraryUsageDescription: "Desire 需要访问照片，以便你从相册选择照片和视频发给智能体，以及智能体查看和导出照片。"
         # Attachment menu (build 22): 拍照 via WKWebView capture input.
         # Without NSCameraUsageDescription iOS kills the app on tap.
         NSCameraUsageDescription: "Desire 需要使用相机，以便你拍照发给智能体查看和分析。"
         NSPhotoLibraryAddUsageDescription: "Desire 需要把智能体生成或处理好的图片保存到你的相册。"
-        NSAppleMusicUsageDescription: "Desire 需要访问媒体库，以便智能体通过 apple-music 查看和控制播放。"
-        NSBluetoothAlwaysUsageDescription: "Desire 需要蓝牙权限，以便智能体通过 apple-bluetooth 查看蓝牙状态和附近设备。"
-        NSHealthShareUsageDescription: "Desire 需要读取健康数据（步数、睡眠、心率），以便智能体通过 apple-health 汇报。需要付费开发者账号的 HealthKit 能力，免费侧载可能不可用。"
-        NSHomeKitUsageDescription: "Desire 需要访问家庭配件，以便智能体通过 apple-home 查看和控制智能家居。需要付费开发者账号的 HomeKit 能力，免费侧载可能不可用。"
-        NFCReaderUsageDescription: "Desire 需要使用 NFC 读取标签，以便智能体通过 apple-nfc 读取内容。需要付费开发者账号的 NFC 能力，免费侧载可能不可用。"
+        NSAppleMusicUsageDescription: "Desire 需要访问媒体库，以便智能体查看和控制播放。"
+        NSBluetoothAlwaysUsageDescription: "Desire 需要蓝牙权限，以便智能体查看蓝牙状态和附近设备。"
+        NSHealthShareUsageDescription: "Desire 需要读取健康数据（步数、睡眠、心率），以便智能体汇报。需要付费开发者账号的 HealthKit 能力，免费侧载可能不可用。"
+        NSHomeKitUsageDescription: "Desire 需要访问家庭配件，以便智能体查看和控制智能家居。需要付费开发者账号的 HomeKit 能力，免费侧载可能不可用。"
+        NFCReaderUsageDescription: "Desire 需要使用 NFC 读取标签，以便智能体读取内容。需要付费开发者账号的 NFC 能力，免费侧载可能不可用。"
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # Batch D system integration:
-        # - nexusai:// URL scheme (prompt/shell/share deep links)
-        # - audio background mode: required for PiP terminal preview
-        #   continuation; fetch: BGAppRefreshTask for scheduled tasks.
+        # - nexusai:// URL scheme (prompt/share deep links)
+        # - audio background mode for voice; fetch:
+        #   BGAppRefreshTask for scheduled tasks.
         #   Both are Info.plist declarations, no entitlement, free
         #   signing carries them.
-        # - BGTaskScheduler identifier must match ISHScheduler.
+        # - BGTaskScheduler identifier must match NativeScheduler.
         CFBundleURLTypes:
           - CFBundleURLName: com.example.nexusai
             CFBundleURLSchemes:
@@ -218,48 +177,25 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        # No new usage strings for the shell, and no ATS exception:
-        # guest networking is raw sockets, not URLSession.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        MARKETING_VERSION: "3.0"
-        CURRENT_PROJECT_VERSION: "44"
-        # iSH host glue (phase 1): Swift <-> ObjC/C bridging header for
-        # the engine-facing glue in NexusAI/.
-        SWIFT_OBJC_BRIDGING_HEADER: NexusAI/NexusAI-Bridging-Header.h
+        MARKETING_VERSION: "4.0"
+        CURRENT_PROJECT_VERSION: "45"
         CLANG_ENABLE_OBJC_ARC: "YES"
-        GCC_C_LANGUAGE_STANDARD: gnu17
-        # Macros are mandatory, not optional: ISH_INTERNAL exposes the
-        # engine internals the glue compiles against; GUEST_ARM64 selects
-        # the arm64 guest arch headers. Device-arm64 only — there is no
-        # simulator slice of these libs.
-        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", "ISH_INTERNAL=1", "GUEST_ARM64=1"]
-        LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/libs"]
-        HEADER_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ish/include", "$(SRCROOT)/vendor/ish/include/ish", "$(SRCROOT)/vendor/ffmpeg/frameworks/FFmpeg.framework/Headers"]
-        FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/ffmpeg/frameworks", "$(SRCROOT)/vendor/rclone", "$(SRCROOT)/vendor/llama"]
+        FRAMEWORK_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/vendor/llama"]
         LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@executable_path/Frameworks"]
-        # Link order emu -> ish -> fakefs mirrors the Minis pbxproj.
-        # Only libish_aot.a is force-loaded (AOT self-registration; it is
-        # a stub when no AOT images are present). sqlite3 backs fakefs's
-        # meta.db; resolv + SystemConfiguration serve guest DNS.
-        # CoreLocation: phase 2 apple-weather (explicit; Swift autolink
-        # would also find it, but deterministic beats implicit here).
-        # Batch A frameworks linked explicitly (Swift autolink would find
-        # most, deterministic beats implicit): EventKit/Contacts (calendar,
-        # reminders, contacts), AVFoundation/Speech (speak/listen), Vision,
-        # Photos, MapKit, MediaPlayer, CoreBluetooth, HealthKit, HomeKit,
-        # CoreNFC, UserNotifications (alarm), UIKit (clipboard/picker).
-        # Batch B: Security (Keychain for drive/proxy credentials).
-        # Batch C: WebKit (local multi-tab browser, minis-browser-use).
-        # No entitlement/usage string: WKWebView needs neither.
-        # Batch D: AVKit (PiP), BackgroundTasks (scheduled refresh),
-        # AppIntents (Shortcuts).
-        # FFmpeg system frameworks (VideoToolbox etc.) link transitively
-        # via the umbrella dylib; Rclone.xcframework is static.
-        OTHER_LDFLAGS: ["$(inherited)", "-lish_emu", "-lish", "-lfakefs", "-force_load", "$(SRCROOT)/vendor/ish/libs/libish_aot.a", "-lsqlite3", "-lresolv", "-framework", "SystemConfiguration", "-framework", "CoreLocation", "-framework", "EventKit", "-framework", "Contacts", "-framework", "AVFoundation", "-framework", "Speech", "-framework", "Vision", "-framework", "Photos", "-framework", "MapKit", "-framework", "MediaPlayer", "-framework", "CoreBluetooth", "-framework", "HealthKit", "-framework", "HomeKit", "-framework", "CoreNFC", "-framework", "UserNotifications", "-framework", "UIKit", "-framework", "Security", "-framework", "WebKit", "-framework", "AVKit", "-framework", "BackgroundTasks", "-framework", "AppIntents", "-framework", "Metal", "-framework", "Accelerate"]
+        # Native-tool frameworks linked explicitly (Swift autolink
+        # would find most, deterministic beats implicit):
+        # CoreLocation, EventKit, Contacts, AVFoundation, Speech,
+        # Vision, Photos, MapKit, MediaPlayer, CoreBluetooth,
+        # HealthKit, HomeKit, CoreNFC, UserNotifications, UIKit,
+        # Security, WebKit (built-in browser), AVKit,
+        # BackgroundTasks (scheduled refresh), AppIntents
+        # (Shortcuts), Metal/Accelerate (llama.cpp), sqlite3.
+        OTHER_LDFLAGS: ["$(inherited)", "-lsqlite3", "-framework", "CoreLocation", "-framework", "EventKit", "-framework", "Contacts", "-framework", "AVFoundation", "-framework", "Speech", "-framework", "Vision", "-framework", "Photos", "-framework", "MapKit", "-framework", "MediaPlayer", "-framework", "CoreBluetooth", "-framework", "HealthKit", "-framework", "HomeKit", "-framework", "CoreNFC", "-framework", "UserNotifications", "-framework", "UIKit", "-framework", "Security", "-framework", "WebKit", "-framework", "AVKit", "-framework", "BackgroundTasks", "-framework", "AppIntents", "-framework", "Metal", "-framework", "Accelerate"]
   # Batch D share extension. Activation: text / 1 web URL / 1 image /
   # 1 file (handler takes first attachment; counts match honestly,
   # Minis allows 10/5 — widen only with multi-attachment handling). Principal class is programmatic UI,
@@ -301,7 +237,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.nexusai.share
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "3.0"
-        CURRENT_PROJECT_VERSION: "44"
+        MARKETING_VERSION: "4.0"
+        CURRENT_PROJECT_VERSION: "45"
         CLANG_ENABLE_OBJC_ARC: "YES"
         SKIP_INSTALL: "YES"

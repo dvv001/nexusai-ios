@@ -64,9 +64,6 @@ struct SettingsView: View {
                 NavigationLink("长期记忆（\(store.memories.count) 条）") {
                     MemoryListView()
                 }
-                NavigationLink("环境变量（\(store.envVars.count) 项）") {
-                    EnvVarsView()
-                }
                 NavigationLink("定时任务") {
                     SchedulesView()
                 }
@@ -106,7 +103,7 @@ struct SettingsView: View {
                     }
                     Button("取消", role: .cancel) {}
                 } message: {
-                    Text("将删除全部 \(store.sessions.count) 条会话及其消息，不可恢复。模型 Key、设置和沙盒文件不受影响。")
+                    Text("将删除全部 \(store.sessions.count) 条会话及其消息，不可恢复。模型 Key、设置和 app 文件不受影响。")
                 }
             }
 

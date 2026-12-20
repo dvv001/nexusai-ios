@@ -1,12 +1,12 @@
 // ToolEngine — user v2 engine: actor concurrency gate, per-tool
-// timeout, live output stream, native dispatch. Pure-v2 wiring:
+// timeout, live output stream, native dispatch. 4.0 wiring:
 // the registry is the real 8 tools (every one requires
-// tool_title) and dispatch runs them against the retained
-// sandbox / browser / scheduler, with env vars and memories
-// injected by AppStore. Sandbox-touching tools
-// (shell_execute / file_write / browser_use) pass a serial gate
-// (max 1) because iSH executes one command at a time.
-// v2's extra native tools stay dispatchable but unadvertised.
+// tool_title); native_execute runs apple-* tools directly
+// in-process (NativeToolDispatcher), file tools use the app
+// documents directory, browser_use drives the built-in
+// browser directly. Direct in-process tools. UI-presenting native
+// tools pass a serial gate (max 1). v2's extra native tools
+// stay dispatchable but unadvertised.
 
 import Foundation
 import UIKit
@@ -15,7 +15,7 @@ enum ToolExecutionError: LocalizedError, Sendable {
     case unknownTool(String)
     case invalidArguments(String)
     case timeout(tool: String, seconds: TimeInterval)
-    case sandboxViolation(String)
+    case pathViolation(String)
     case executionFailed(String)
 
     var errorDescription: String? {
@@ -24,7 +24,7 @@ enum ToolExecutionError: LocalizedError, Sendable {
         case .invalidArguments(let msg): return "工具参数错误：\(msg)"
         case .timeout(let tool, let sec):
             return "工具 \(tool) 执行超时（\(Int(sec))s）"
-        case .sandboxViolation(let path):
+        case .pathViolation(let path):
             return "越界路径访问被拒绝：\(path)"
         case .executionFailed(let msg): return "工具执行失败：\(msg)"
         }
@@ -58,7 +58,7 @@ struct ToolOutcome: Sendable {
     var text: String
     var isError: Bool = false
     var askQuestion: String? = nil
-    /// Sandbox image paths (guest paths) for chat previews.
+    /// App image paths (relative) for chat previews.
     var imagePaths: [String] = []
 }
 
@@ -66,50 +66,40 @@ actor ToolEngine {
     static let shared = ToolEngine()
 
     let maxConcurrency: Int
-    private let workspaceURL: URL
+    private let filesURL: URL
     private var runningCount = 0
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    private var sandboxRunning = false
-    private var sandboxWaiters: [CheckedContinuation<Void, Never>] = []
+    private var nativeRunning = false
+    private var nativeWaiters: [CheckedContinuation<Void, Never>] = []
     private var outputContinuations:
         [UUID: AsyncStream<ToolOutputChunk>.Continuation] = [:]
 
     // Wiring context injected by AppStore (env / memories live in
     // the v2 state layer, not in the tool engine).
-    private var envProvider: (@MainActor () -> [String: String])?
     private var memoryProvider: (@MainActor () -> [String])?
     private var memoryWriter: (@MainActor (String) -> Bool)?
 
-    private static let sandboxSerialTools: Set<String> = [
-        "shell_execute", "file_write", "browser_use"
+    private static let nativeSerialTools: Set<String> = [
+        "native_execute", "browser_use"
     ]
     private static let realTools: Set<String> = [
-        "shell_execute", "file_read", "file_write", "browser_use",
+        "native_execute", "file_read", "file_write", "browser_use",
         "memory_write", "memory_get", "schedule_task", "ask_user"
     ]
 
     static let resultCapChars = 4000
     private static let fileReadCapBytes = 256 * 1024
     private static let fileWriteHostCapBytes = 2 * 1024 * 1024
-    private static let fileWriteShellCapChars = 384 * 1024
 
     init(maxConcurrency: Int = 4) {
         self.maxConcurrency = max(1, maxConcurrency)
-        let docs = FileManager.default.urls(
-            for: .documentDirectory, in: .userDomainMask)[0]
-        let ws = docs.appendingPathComponent("Workspace",
-                                             isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: ws, withIntermediateDirectories: true)
-        self.workspaceURL = ws
+        self.filesURL = NativeToolSupport.filesHostURL
     }
 
     func configure(
-        envProvider: @escaping @MainActor () -> [String: String],
         memoryProvider: @escaping @MainActor () -> [String],
         memoryWriter: @escaping @MainActor (String) -> Bool
     ) {
-        self.envProvider = envProvider
         self.memoryProvider = memoryProvider
         self.memoryWriter = memoryWriter
     }
@@ -118,18 +108,19 @@ actor ToolEngine {
 
     static let registry: [AgentToolDefinition] = [
         AgentToolDefinition(
-            name: "shell_execute",
-            description: "在 Alpine Linux 沙盒里执行 shell 命令。原生能力都是命令：apple-weather（天气，裸跑按定位）、apple-calendar list、apple-reminders list、apple-contacts、apple-speak \"文字\"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-notes create（新建备忘录，分享面板确认）、apple-mail send（发邮件，系统面板确认）、apple-message send（发短信，面板确认）、apple-call 号码（拨号确认）、apple-torch on/off（手电筒）、apple-battery（电量）、apple-brightness get/set（亮度）、apple-wifi（网络状态，读不到 SSID）、apple-files import/export（选文件进出沙盒）、apple-camera（拍照贴聊天）、apple-qr generate/scan（二维码）、apple-translate --to en 文字（离线翻译，语言包需已下载）、apple-shortcuts run --name 名字（启动快捷指令，拿不到结果）、apple-music、apple-vision ocr/classify <图片路径>、apple-maps、apple-alarm、apple-bluetooth、apple-listen、ffmpeg、minis-browser-use navigate <url> / screenshot / snapshot、apple-drive（网盘）、nexus-proxy。每个命令加 --help 看用法。工作区 /var/nexus 持久化。",
+            name: "native_execute",
+            description: "直接运行原生工具。tool 取值：apple-weather（天气，arguments 为空按定位，或 [城市名]）、apple-calendar（[list] 日程）、apple-reminders（[list] 提醒）、apple-contacts、apple-speak（[文字] 朗读）、apple-clipboard（[get]/[set,文字]）、apple-location、apple-photos（[latest]/[list]/[export,--id,id]）、apple-notes（[create,--title,标题,--body,内容] 新建备忘录，分享面板确认）、apple-mail（[send] 发邮件，系统面板确认）、apple-message（[send] 发短信，面板确认）、apple-call（[号码] 拨号确认）、apple-torch（[on]/[off] 手电筒）、apple-battery（电量）、apple-brightness（[get]/[set,0-1] 亮度）、apple-wifi（网络状态，读不到 SSID）、apple-files（[import]/[export,相对路径] 选文件进出 app 文件目录）、apple-camera（拍照贴聊天）、apple-qr（[generate]/[scan] 二维码）、apple-translate（[--to,en,文字] 离线翻译，语言包需已下载）、apple-shortcuts（[run,--name,名字] 启动快捷指令，拿不到结果）、apple-music、apple-vision（[ocr,图片相对路径]/[classify,图片相对路径]）、apple-maps、apple-alarm、apple-bluetooth、apple-listen、apple-health、apple-home、apple-nfc。arguments 是字符串数组，如 [\"list\"]；传 [\"--help\"] 看用法。文件路径用相对路径，如 inbox/photo.jpg。",
             parametersSchemaJSON: """
-            {"type":"object","properties":{\
+            {"type":"object","properties":\
             "tool_title":{"type":"string","description":"给用户看的简短标题，5-10 个字，如「获取当前天气」"},\
-            "command":{"type":"string","description":"要执行的 shell 命令"},\
+            "tool":{"type":"string","description":"原生工具名，如 apple-weather"},\
+            "arguments":{"type":"array","items":{"type":"string"},"description":"工具参数数组，可省略"},\
             "timeout_seconds":{"type":"number","description":"超时秒数，默认 120，上限 300"}},\
-            "required":["tool_title","command"]}
+            "required":["tool_title","tool"]}
             """),
         AgentToolDefinition(
             name: "file_read",
-            description: "读取沙盒里的文本文件（如 /var/nexus/...）。",
+            description: "读取 app 文件目录里的文本文件（相对路径，如 inbox/notes.txt）。",
             parametersSchemaJSON: """
             {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
@@ -138,7 +129,7 @@ actor ToolEngine {
             """),
         AgentToolDefinition(
             name: "file_write",
-            description: "把文本写入沙盒文件（覆盖），父目录自动创建。",
+            description: "把文本写入 app 文件目录（相对路径，覆盖），父目录自动创建。",
             parametersSchemaJSON: """
             {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
@@ -148,7 +139,7 @@ actor ToolEngine {
             """),
         AgentToolDefinition(
             name: "browser_use",
-            description: "操作内置浏览器：navigate 打开网址，snapshot 看页面结构，screenshot 截图存 /var/nexus/browser/，click/type/fill 需先 snapshot 拿 ref，show 把浏览器打开给用户看/登录。需要登录时不要索要密码/验证码/手机号，引导用户点「+」→「打开浏览器」自己登录。",
+            description: "操作内置浏览器：navigate 打开网址，snapshot 看页面结构，screenshot 截图存 browser/，click/type/fill 需先 snapshot 拿 ref，show 把浏览器打开给用户看/登录。需要登录时不要索要密码/验证码/手机号，引导用户点「+」→「打开浏览器」自己登录。",
             parametersSchemaJSON: """
             {"type":"object","properties":{\
             "tool_title":{"type":"string","description":"给用户看的简短标题"},\
@@ -237,19 +228,19 @@ actor ToolEngine {
         if !waiters.isEmpty { waiters.removeFirst().resume() }
     }
 
-    private func acquireSandbox() async {
-        if !sandboxRunning {
-            sandboxRunning = true
+    private func acquireNative() async {
+        if !nativeRunning {
+            nativeRunning = true
             return
         }
-        await withCheckedContinuation { sandboxWaiters.append($0) }
-        sandboxRunning = true
+        await withCheckedContinuation { nativeWaiters.append($0) }
+        nativeRunning = true
     }
 
-    private func releaseSandbox() {
-        sandboxRunning = false
-        if !sandboxWaiters.isEmpty {
-            sandboxWaiters.removeFirst().resume()
+    private func releaseNative() {
+        nativeRunning = false
+        if !nativeWaiters.isEmpty {
+            nativeWaiters.removeFirst().resume()
         }
     }
 
@@ -258,20 +249,20 @@ actor ToolEngine {
     /// Agent-path entry: run one real tool through the gates.
     func executeRealTool(name: String, argumentsJSON: String) async
         -> ToolOutcome {
-        let serial = Self.sandboxSerialTools.contains(name)
-        if serial { await acquireSandbox() }
+        let serial = Self.nativeSerialTools.contains(name)
+        if serial { await acquireNative() }
         await acquireSlot()
         var outcome = await executeInner(name: name,
                                          argumentsJSON: argumentsJSON)
         releaseSlot()
-        if serial { releaseSandbox() }
-        // Merge preset + scanned sandbox image paths for previews.
+        if serial { releaseNative() }
+        // Merge preset + scanned app image paths for previews.
         var merged: [String] = []
         for raw in outcome.imagePaths
             + Self.existingImagePaths(in: outcome.text) {
             let path = Self.canonicalImagePath(raw)
             guard !merged.contains(path),
-                  let host = ISHOffload.hostPath(forGuestPath: path),
+                  let host = NativeToolSupport.hostPath(forAppPath: path),
                   FileManager.default.fileExists(atPath: host)
             else { continue }
             merged.append(path)
@@ -383,12 +374,6 @@ actor ToolEngine {
 
     // MARK: - Real tool dispatch (wiring)
 
-    private func envPrefix() async -> String {
-        guard let envProvider else { return "" }
-        let env = await envProvider()
-        return EnvWiring.envPrefix(env)
-    }
-
     private func executeInner(name: String, argumentsJSON: String) async
         -> ToolOutcome {
         // Malformed arguments must fail loudly, never degrade to
@@ -400,26 +385,46 @@ actor ToolEngine {
         }
         let args = LLMTransport.jsonObject(from: argumentsJSON)
         switch name {
-        case "shell_execute":
-            // Build 33: models sometimes send the command as
-            // "script" instead of the schema's "command" (seen
-            // on device, 7 failed retries). Accept both,
-            // "command" first.
-            var command = ((args["command"] as? String) ?? "")
+        case "native_execute":
+            let tool = ((args["tool"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if command.isEmpty {
-                command = ((args["script"] as? String) ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !tool.isEmpty else {
+                return ToolOutcome(text: "缺少 tool，未执行。",
+                                   isError: true)
             }
-            guard !command.isEmpty else {
-                return ToolOutcome(text: "命令为空，未执行。", isError: true)
+            guard NativeToolDispatcher.handlers[tool] != nil else {
+                return ToolOutcome(
+                    text: "未知原生工具：\(tool)，未执行。可用：\(NativeToolDispatcher.toolNames.joined(separator: "、"))",
+                    isError: true)
+            }
+            var toolArguments: [String] = []
+            if let raw = args["arguments"] {
+                if let list = raw as? [Any] {
+                    toolArguments = list.compactMap { item in
+                        (item as? String)
+                            ?? (item as? NSNumber)?.stringValue
+                    }
+                    guard toolArguments.count == list.count else {
+                        return ToolOutcome(
+                            text: "arguments 须为字符串数组，未执行。",
+                            isError: true)
+                    }
+                } else if let text = raw as? String {
+                    toolArguments = Self.splitArguments(text)
+                } else {
+                    return ToolOutcome(
+                        text: "arguments 须为字符串数组，未执行。",
+                        isError: true)
+                }
             }
             let rawTimeout = (args["timeout_seconds"] as? NSNumber)?
                 .doubleValue ?? 120
             let timeout = rawTimeout.isFinite
                 ? min(300, max(1, rawTimeout)) : 120
-            return await Self.shell(await envPrefix() + command,
-                                    timeout: timeout)
+            let result = await NativeToolDispatcher.run(
+                tool: tool, arguments: toolArguments,
+                timeout: timeout)
+            return Self.nativeOutcome(result)
 
         case "file_read":
             guard let path = args["path"] as? String, !path.isEmpty else {
@@ -499,7 +504,7 @@ actor ToolEngine {
                 }
                 weekdays = Array(Set(parsed)).sorted()
             }
-            let task = ISHScheduler.shared.create(
+            let task = NativeScheduler.shared.create(
                 title: title, kind: "prompt", payload: prompt,
                 hour: hour, minute: minute, weekdays: weekdays)
             let when = weekdays.isEmpty ? "每天"
@@ -539,151 +544,75 @@ actor ToolEngine {
         }
         if rawAction == "show" {
             let shown = await MainActor.run {
-                ISHBrowserManager.shared.present()
+                NativeBrowserManager.shared.present()
             }
             return ToolOutcome(text: shown
                 ? "浏览器已打开给用户。需要登录时让用户在浏览器里自己完成，登录完关闭浏览器回来发「好了」。"
                 : "浏览器打开失败（无可用窗口）。", isError: !shown)
         }
-        var command = "minis-browser-use \(rawAction)"
+        var toolArguments = [rawAction]
         if let url = args["url"] as? String, !url.isEmpty {
-            command += " " + EnvWiring.shellQuote(url)
+            toolArguments.append(url)
         }
         if let extra = args["args"] as? String, !extra.isEmpty {
-            command += " " + extra
+            toolArguments.append(contentsOf: Self.splitArguments(extra))
         }
-        return await Self.shell(await envPrefix() + command, timeout: 180)
+        let result = await NativeToolDispatcher.run(
+            tool: "browser-use", arguments: toolArguments,
+            timeout: 180)
+        return Self.nativeOutcome(result)
     }
 
-    // MARK: - Sandbox shell (stop-aware)
+    // MARK: - Native result + argument splitting
 
-    private final class ResumeBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var resumed = false
-        private var continuation: CheckedContinuation<ToolOutcome, Never>?
-        private var pending: ToolOutcome?
-        private var handle: SandboxExecHandle?
-        private var cancelRequested = false
-
-        func setHandle(_ handle: SandboxExecHandle) {
-            lock.lock()
-            self.handle = handle
-            let cancel = cancelRequested
-            lock.unlock()
-            if cancel { handle.cancel() }
-        }
-
-        func cancelSandbox() {
-            lock.lock()
-            cancelRequested = true
-            let handle = self.handle
-            lock.unlock()
-            handle?.cancel()
-        }
-
-        func install(
-            _ continuation: CheckedContinuation<ToolOutcome, Never>
-        ) {
-            lock.lock()
-            if let pending {
-                self.pending = nil
-                lock.unlock()
-                continuation.resume(returning: pending)
-                return
-            }
-            self.continuation = continuation
-            lock.unlock()
-        }
-
-        func resume(_ outcome: ToolOutcome) {
-            lock.lock()
-            guard !resumed else { lock.unlock(); return }
-            resumed = true
-            guard let continuation else {
-                pending = outcome
-                lock.unlock()
-                return
-            }
-            self.continuation = nil
-            lock.unlock()
-            continuation.resume(returning: outcome)
-        }
-    }
-
-    static func shell(_ command: String, timeout: TimeInterval) async
-        -> ToolOutcome {
-        let box = ResumeBox()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                box.install(continuation)
-                let handle = ISHSandbox.shared.exec(
-                    command: command, timeout: timeout) { result in
-                    switch result {
-                    case .success(let shellResult):
-                        box.resume(ToolOutcome(
-                            text: formatShellResult(
-                                shellResult, command: command),
-                            isError: shellResult.exitCode != 0
-                                || shellResult.cancelled))
-                    case .failure(let error):
-                        box.resume(ToolOutcome(
-                            text: "沙盒执行失败：\(error.localizedDescription)",
-                            isError: true))
-                    }
-                }
-                box.setHandle(handle)
-            }
-        } onCancel: {
-            box.cancelSandbox()
-            box.resume(ToolOutcome(
-                text: "（已停止，沙盒命令已请求取消，结果已丢弃）",
-                isError: true))
-        }
-    }
-
-    private static func formatShellResult(
-        _ result: ShellResult, command: String
-    ) -> String {
+    /// Cloud-model outcome: keep the structured envelope so the
+    /// model can use the data, with stderr/exit noted. (NexFunc
+    /// formats its own human text and never shows raw JSON.)
+    static func nativeOutcome(
+        _ result: NativeToolDispatcher.Result
+    ) -> ToolOutcome {
         var parts: [String] = []
         if !result.stdout.isEmpty { parts.append(result.stdout) }
         if !result.stderr.isEmpty {
             parts.append("[stderr]\n" + result.stderr)
         }
         if result.cancelled { parts.append("[已取消]") }
-        if result.timedOut { parts.append("[超时，已被沙盒终止]") }
-        if result.truncated { parts.append("[输出过长，已在源头截断]") }
+        if result.timedOut { parts.append("[超时，已放弃等待]") }
+        if result.truncated { parts.append("[输出过长，已截断]") }
         parts.append("[exit \(result.exitCode)]")
-        var text = parts.joined(separator: "\n")
-        if command.contains("apple-vision") {
-            text = compactVisionResult(text)
-        }
-        return text
+        return ToolOutcome(
+            text: parts.joined(separator: "\n"),
+            isError: result.isError)
     }
 
-    static func compactVisionResult(_ text: String) -> String {
-        guard let start = text.firstIndex(of: "{"),
-              let end = text.lastIndex(of: "}"), start < end else {
-            return text
+    /// Split a free-form argument string honoring single/double
+    /// quotes (no expansion of any kind).
+    static func splitArguments(_ text: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var quote: Character?
+        var escaped = false
+        for ch in text {
+            if escaped {
+                current.append(ch)
+                escaped = false
+            } else if ch == "\\", quote != "'" {
+                escaped = true
+            } else if let q = quote {
+                if ch == q { quote = nil } else { current.append(ch) }
+            } else if ch == "'" || ch == "\"" {
+                quote = ch
+            } else if ch.isWhitespace {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+            } else {
+                current.append(ch)
+            }
         }
-        let jsonPart = String(text[start...end])
-        guard let data = jsonPart.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data),
-              let dict = obj as? [String: Any] else { return text }
-        var keep: [String: Any] = [:]
-        for key in ["text", "summary_zh", "summary", "label", "labels",
-                    "classification", "classifications", "results",
-                    "faces", "count"] {
-            if let value = dict[key] { keep[key] = value }
-        }
-        let exitNote = text.contains("[exit ") ? "\n[exit 见原文]" : ""
-        guard !keep.isEmpty else {
-            return String(jsonPart.prefix(1200)) + exitNote
-        }
-        guard let outData = try? JSONSerialization
-            .data(withJSONObject: keep) else { return text }
-        var out = String(decoding: outData, as: UTF8.self)
-        if out.count > 1500 { out = String(out.prefix(1500)) + "…" }
-        return out + exitNote
+        if !current.isEmpty { result.append(current) }
+        return result
     }
 
     // MARK: - File read / write
@@ -698,17 +627,21 @@ actor ToolEngine {
             (path as NSString).pathExtension.lowercased())
     }
 
+    /// Normalize to an app-relative path. Legacy pre-4.0
+    /// absolute prefixes in stored records are stripped so old
+    /// image previews keep resolving.
     static func canonicalImagePath(_ path: String) -> String {
         var path = path.trimmingCharacters(in: .whitespaces)
         if path.hasPrefix("nexus://") {
-            path = "/var/nexus/" + String(path.dropFirst("nexus://".count))
-        } else if path == "/root/workspace" {
-            path = "/var/nexus"
-        } else if path.hasPrefix("/root/workspace/") {
-            path = "/var/nexus"
-                + String(path.dropFirst("/root/workspace".count))
-        } else if !path.hasPrefix("/") {
-            path = "/var/nexus/" + path
+            path = String(path.dropFirst("nexus://".count))
+        }
+        for prefix in ["/var/nexus/", "/root/workspace/"] {
+            if path.hasPrefix(prefix) {
+                path = String(path.dropFirst(prefix.count))
+            }
+        }
+        if path == "/var/nexus" || path == "/root/workspace" {
+            path = ""
         }
         return path
     }
@@ -718,11 +651,12 @@ actor ToolEngine {
             ? String(text.prefix(16_000)) + "\n"
                 + String(text.suffix(16_000))
             : text
-        guard text.contains("nexus") || text.contains("/var/external")
-        else { return [] }
         var found: [String] = []
-        let pattern = "(?:/var/nexus|/root/workspace|/var/external|nexus://)"
-            + "[^\\s\"')\\]，。；：、<>]+?\\."
+        // App-relative image paths (inbox/, browser/, photos/,
+        // exports/) plus legacy absolute forms in old records.
+        let pattern = "(?:/var/nexus/|/root/workspace/|nexus://)?"
+            + "(?:inbox|browser|photos|exports|results)/"
+            + "[^\\s\"'()\\[\\]{}<>|;，。；：、]+?\\."
             + "(?:png|jpe?g|gif|webp|heic|heif|bmp|tiff?)(?![\\w.])"
         guard let regex = try? NSRegularExpression(
             pattern: pattern, options: [.caseInsensitive]) else {
@@ -733,7 +667,7 @@ actor ToolEngine {
             guard let r = Range(match.range, in: text) else { continue }
             let path = canonicalImagePath(String(text[r]))
             guard !found.contains(path),
-                  let host = ISHOffload.hostPath(forGuestPath: path),
+                  let host = NativeToolSupport.hostPath(forAppPath: path),
                   FileManager.default.fileExists(atPath: host)
             else { continue }
             found.append(path)
@@ -744,7 +678,7 @@ actor ToolEngine {
 
     private static func readFile(path: String) async -> ToolOutcome {
         if isImagePath(path) {
-            if let hostPath = ISHOffload.hostPath(forGuestPath: path),
+            if let hostPath = NativeToolSupport.hostPath(forAppPath: path),
                FileManager.default.fileExists(atPath: hostPath) {
                 let size = (try? FileManager.default
                     .attributesOfItem(atPath: hostPath))?[.size]
@@ -756,7 +690,7 @@ actor ToolEngine {
             }
             return ToolOutcome(text: "图片不存在：\(path)", isError: true)
         }
-        if let hostPath = ISHOffload.hostPath(forGuestPath: path) {
+        if let hostPath = NativeToolSupport.hostPath(forAppPath: path) {
             let url = URL(fileURLWithPath: hostPath)
             guard FileManager.default.fileExists(atPath: hostPath) else {
                 return ToolOutcome(text: "文件不存在：\(path)",
@@ -773,7 +707,7 @@ actor ToolEngine {
                     ?? data.count
                 if data.contains(0) {
                     return ToolOutcome(
-                        text: "二进制文件 \(path)（\(size) 字节），不是文本，未返回内容。需要时用 shell 处理（如 file/xxd/ffmpeg）。")
+                        text: "二进制文件 \(path)（\(size) 字节），不是文本，未返回内容。")
                 }
                 var text = String(decoding: data, as: UTF8.self)
                 if size > data.count {
@@ -786,14 +720,14 @@ actor ToolEngine {
                     isError: true)
             }
         }
-        return await shell(
-            "head -c \(fileReadCapBytes) -- \(EnvWiring.shellQuote(path))",
-            timeout: 60)
+        return ToolOutcome(
+            text: "路径不在 app 文件目录内，未读取：\(path)",
+            isError: true)
     }
 
     private static func writeFile(path: String, content: String) async
         -> ToolOutcome {
-        if let hostPath = ISHOffload.hostPath(forGuestPath: path) {
+        if let hostPath = NativeToolSupport.hostPath(forAppPath: path) {
             let bytes = content.utf8.count
             guard bytes <= fileWriteHostCapBytes else {
                 return ToolOutcome(
@@ -814,17 +748,9 @@ actor ToolEngine {
                     isError: true)
             }
         }
-        guard content.count <= fileWriteShellCapChars else {
-            return ToolOutcome(
-                text: "内容超过 384KB，单次写入会超 shell 参数上限。请分段追加写入（cat >> heredoc 或拆多个文件）。",
-                isError: true)
-        }
-        let dir = (path as NSString).deletingLastPathComponent
-        let parent = dir.isEmpty ? "/" : dir
-        let b64 = Data(content.utf8).base64EncodedString()
-        return await shell(
-            "mkdir -p \(EnvWiring.shellQuote(parent)) && printf %s \(EnvWiring.shellQuote(b64)) | base64 -d > \(EnvWiring.shellQuote(path))",
-            timeout: 60)
+        return ToolOutcome(
+            text: "路径不在 app 文件目录内，未写入：\(path)",
+            isError: true)
     }
 
     // MARK: - Result cap + watchdog (wiring)
@@ -836,15 +762,15 @@ actor ToolEngine {
         let tail = String(text.suffix(half))
         var note = "\n…[中间省略 \(text.count - resultCapChars) 字符]…\n"
         if text.count <= 512 * 1024 {
-            let dir = ISHOffload.workspaceHostURL
-                .appendingPathComponent("offloads", isDirectory: true)
-            let name = ISHOffload.uniqueFileName(extension: "txt")
+            let dir = NativeToolSupport.filesHostURL
+                .appendingPathComponent("results", isDirectory: true)
+            let name = NativeToolSupport.uniqueFileName(extension: "txt")
             do {
                 try FileManager.default.createDirectory(
                     at: dir, withIntermediateDirectories: true)
                 try text.write(to: dir.appendingPathComponent(name),
                                atomically: true, encoding: .utf8)
-                note += "[全文已存 /var/nexus/offloads/\(name)，需要时用 file_read 读]\n"
+                note += "[全文已存 results/\(name)，需要时用 file_read 读]\n"
             } catch {
                 note += "[全文存档失败]\n"
             }
@@ -857,7 +783,7 @@ actor ToolEngine {
     static func watchdogSeconds(name: String,
                                 argumentsJSON: String) -> Double {
         switch name {
-        case "shell_execute":
+        case "native_execute":
             let args = LLMTransport.jsonObject(from: argumentsJSON)
             let raw = (args["timeout_seconds"] as? NSNumber)?
                 .doubleValue ?? 120
@@ -900,8 +826,8 @@ actor ToolEngine {
 
         case "file_list":
             let rel = (args["path"] as? String) ?? ""
-            let dir = rel.isEmpty ? workspaceURL
-                : try resolveWorkspaceURL(rel)
+            let dir = rel.isEmpty ? filesURL
+                : try resolveFilesURL(rel)
             let items = try FileManager.default
                 .contentsOfDirectory(atPath: dir.path)
             return items.sorted().joined(separator: "\n")
@@ -977,18 +903,18 @@ actor ToolEngine {
         }
     }
 
-    private func resolveWorkspaceURL(_ relativePath: String) throws -> URL {
+    private func resolveFilesURL(_ relativePath: String) throws -> URL {
         let cleaned = relativePath
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !cleaned.isEmpty, !cleaned.contains("..") else {
-            throw ToolExecutionError.sandboxViolation(relativePath)
+            throw ToolExecutionError.pathViolation(relativePath)
         }
-        let candidate = workspaceURL.appendingPathComponent(cleaned)
+        let candidate = filesURL.appendingPathComponent(cleaned)
             .standardizedFileURL
         guard candidate.path.hasPrefix(
-            workspaceURL.standardizedFileURL.path) else {
-            throw ToolExecutionError.sandboxViolation(relativePath)
+            filesURL.standardizedFileURL.path) else {
+            throw ToolExecutionError.pathViolation(relativePath)
         }
         return candidate
     }

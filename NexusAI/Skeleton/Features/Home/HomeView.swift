@@ -23,12 +23,24 @@ struct HomeView: View {
     var body: some View {
         @Bindable var store = store
 
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Desire")
+                .font(.largeTitle.weight(.bold))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [.orange, .pink, .purple],
+                        startPoint: .leading,
+                        endPoint: .trailing))
+                .padding(.horizontal, 20)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+            Group {
             if filteredSessions.isEmpty {
                 ContentUnavailableView {
                     Label(store.searchQuery.isEmpty ? "还没有对话" : "没有匹配的对话", systemImage: "sparkles")
                 } description: {
-                    Text(store.searchQuery.isEmpty ? "点击右下角新建对话，或从右上角打开沙盒终端。" : "换个关键词试试。")
+                    Text(store.searchQuery.isEmpty ? "点击右下角新建对话，开始聊天。" : "换个关键词试试。")
                 } actions: {
                     if store.searchQuery.isEmpty {
                         Button("开始新对话") {
@@ -58,8 +70,10 @@ struct HomeView: View {
                 }
                 .listStyle(.insetGrouped)
             }
+            }
         }
-        .navigationTitle("Desire")
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $store.searchQuery, prompt: "搜索对话")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -71,20 +85,6 @@ struct HomeView: View {
                 .accessibilityLabel("设置")
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    store.isShowingSandboxFiles = true
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .accessibilityLabel("沙盒文件")
-
-                Button {
-                    store.isShowingTerminal = true
-                } label: {
-                    Image(systemName: "terminal")
-                }
-                .accessibilityLabel("终端")
-
                 Button {
                     _ = store.createSession()
                 } label: {

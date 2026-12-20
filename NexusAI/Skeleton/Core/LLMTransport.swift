@@ -3,7 +3,7 @@
 // core plus the three completions the plain-text v2 stream
 // lacked, added as wiring in this file —
 //   1. image attachments in the request (vision: OpenAI image_url
-//      data URLs / Anthropic base64 image blocks, guestPath note
+//      data URLs / Anthropic base64 image blocks, filePath note
 //      contract in AgentPrompt),
 //   2. tool-result echo for multi-round tool loops (OpenAI tool
 //      messages / Anthropic tool_result blocks, strict merging),

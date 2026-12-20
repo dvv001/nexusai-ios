@@ -6,7 +6,7 @@ import UIKit
 import AVFoundation
 
 // Chat rendering components (pure-v2): in-place selection,
-// markdown, tool pills, attachment chips, sandbox image
+// markdown, tool pills, attachment chips, app image
 // previews/viewer. Attachment chips take v2 AttachmentRecords.
 
 /// Copy a PhotosPicker-materialized file to our own staging file
@@ -760,7 +760,7 @@ struct ToolResultPill: View {
 }
 
 /// Sent-attachment chips inside a message; image thumbnails load from
-/// the workspace inbox when the file is still there.
+/// the app inbox when the file is still there.
 struct AttachmentChips: View {
     let records: [AttachmentRecord]
     @State private var viewerItem: ImagePreviewItem? = nil
@@ -774,7 +774,7 @@ struct AttachmentChips: View {
                         Text(ref.filename)
                             .font(.caption)
                             .lineLimit(1)
-                        Text("\(nxBytes(ref.sizeBytes)) · \(ref.guestPath)")
+                        Text("\(nxBytes(ref.sizeBytes)) · \(ref.filePath)")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                             .lineLimit(1)
@@ -787,13 +787,13 @@ struct AttachmentChips: View {
                 .onTapGesture {
                     if ref.kind == "image" {
                         viewerItem = ImagePreviewItem(
-                            path: ref.guestPath)
+                            path: ref.filePath)
                     }
                 }
             }
         }
         .fullScreenCover(item: $viewerItem) { item in
-            SandboxImageViewer(item: item)
+            AppImageViewer(item: item)
         }
     }
 
@@ -802,7 +802,7 @@ struct AttachmentChips: View {
         if ref.kind == "image" {
             // Fix 35: bounded ImageIO thumbnail, decoded once and
             // cached — never a full-file decode inside body.
-            NXFileThumbnail(guestPath: ref.guestPath, maxPixel: 120)
+            NXFileThumbnail(filePath: ref.filePath, maxPixel: 120)
                 .frame(width: 40, height: 40)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         } else {
@@ -813,7 +813,7 @@ struct AttachmentChips: View {
     }
 }
 
-// MARK: - Sandbox image previews (build 25)
+// MARK: - App image previews (build 25)
 
 struct ImagePreviewItem: Identifiable {
     let path: String
@@ -825,13 +825,13 @@ struct ImagePreviewItem: Identifiable {
     let id: String
     init(path: String) {
         self.path = path
-        self.id = path + "|" + nxFileStamp(forGuestPath: path)
+        self.id = path + "|" + nxFileStamp(forAppPath: path)
     }
 }
 
-/// "mtime-size" stamp for a guest path, "missing" when absent.
-func nxFileStamp(forGuestPath guestPath: String) -> String {
-    guard let host = ISHOffload.hostPath(forGuestPath: guestPath),
+/// "mtime-size" stamp for a file path, "missing" when absent.
+func nxFileStamp(forAppPath filePath: String) -> String {
+    guard let host = NativeToolSupport.hostPath(forAppPath: filePath),
           let attrs = try? FileManager.default
               .attributesOfItem(atPath: host) else {
         return "missing"
@@ -842,9 +842,9 @@ func nxFileStamp(forGuestPath guestPath: String) -> String {
     return "\(mtime)-\(size)"
 }
 
-/// Inline previews for sandbox images (browser screenshots, generated
+/// Inline previews for app images (browser screenshots, generated
 /// pictures). Tap opens the fullscreen viewer.
-struct SandboxImagePreviews: View {
+struct AppImagePreviews: View {
     let paths: [String]
     @State private var viewerItem: ImagePreviewItem? = nil
 
@@ -852,27 +852,27 @@ struct SandboxImagePreviews: View {
         if !paths.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(paths, id: \.self) { path in
-                    SandboxImageThumbnail(guestPath: path)
+                    AppImageThumbnail(filePath: path)
                         .onTapGesture {
                             viewerItem = ImagePreviewItem(path: path)
                         }
                 }
             }
             .fullScreenCover(item: $viewerItem) { item in
-                SandboxImageViewer(item: item)
+                AppImageViewer(item: item)
             }
         }
     }
 }
 
-private struct SandboxImageThumbnail: View {
-    let guestPath: String
+private struct AppImageThumbnail: View {
+    let filePath: String
     @State private var image: UIImage? = nil
     @State private var missing = false
 
     /// Recomputed per render (one stat) so a replaced file changes
     /// the task identity and reloads (fix 36).
-    private var stamp: String { nxFileStamp(forGuestPath: guestPath) }
+    private var stamp: String { nxFileStamp(forAppPath: filePath) }
 
     var body: some View {
         Group {
@@ -898,7 +898,7 @@ private struct SandboxImageThumbnail: View {
                             .padding(8)
                     }
             } else if missing {
-                Label("图片文件已不在沙盒：\((guestPath as NSString).lastPathComponent)",
+                Label("图片文件已不在 app 文件目录：\((filePath as NSString).lastPathComponent)",
                       systemImage: "photo.badge.exclamationmark")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -909,7 +909,7 @@ private struct SandboxImageThumbnail: View {
                     .overlay { ProgressView() }
             }
         }
-        .task(id: guestPath + "|" + stamp) {
+        .task(id: filePath + "|" + stamp) {
             image = nil
             missing = false
             // Fix 36: the file may still be flushing when the
@@ -917,8 +917,8 @@ private struct SandboxImageThumbnail: View {
             // it missing.
             for attempt in 0..<4 {
                 if Task.isCancelled { return }
-                if let host = ISHOffload.hostPath(
-                    forGuestPath: guestPath),
+                if let host = NativeToolSupport.hostPath(
+                    forAppPath: filePath),
                    FileManager.default.fileExists(atPath: host) {
                     // Decode off the main actor: several visible
                     // previews decoding serially on main janks
@@ -1013,7 +1013,7 @@ enum NXThumbnailCache {
 
 /// Small file thumbnail for attachment chips (fix 35).
 private struct NXFileThumbnail: View {
-    let guestPath: String
+    let filePath: String
     let maxPixel: Int
     @State private var image: UIImage? = nil
 
@@ -1028,10 +1028,10 @@ private struct NXFileThumbnail: View {
                     .background(Color(.secondarySystemGroupedBackground))
             }
         }
-        .task(id: guestPath + "|"
-              + nxFileStamp(forGuestPath: guestPath)) {
-            guard let host = ISHOffload.hostPath(
-                forGuestPath: guestPath) else { return }
+        .task(id: filePath + "|"
+              + nxFileStamp(forAppPath: filePath)) {
+            guard let host = NativeToolSupport.hostPath(
+                forAppPath: filePath) else { return }
             let pixel = maxPixel
             let thumb = await Task.detached(
                 priority: .userInitiated) {
@@ -1092,9 +1092,9 @@ struct ChatBottomKey: PreferenceKey {
     }
 }
 
-private struct SandboxImageViewer: View {
+private struct AppImageViewer: View {
     let item: ImagePreviewItem
-    private var guestPath: String { item.path }
+    private var filePath: String { item.path }
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage? = nil
     @State private var scale: CGFloat = 1
@@ -1106,7 +1106,7 @@ private struct SandboxImageViewer: View {
     @State private var loadFailed = false
 
     private var hostURL: URL? {
-        ISHOffload.hostPath(forGuestPath: guestPath)
+        NativeToolSupport.hostPath(forAppPath: filePath)
             .map { URL(fileURLWithPath: $0) }
     }
 
@@ -1212,9 +1212,9 @@ private struct SandboxImageViewer: View {
             Image(systemName: "photo.badge.exclamationmark")
                 .font(.largeTitle)
                 .foregroundColor(.secondary)
-            Text("图片文件已不在沙盒里")
+            Text("图片文件已不在 app 文件目录里")
                 .foregroundColor(.secondary)
-            Text(guestPath)
+            Text(filePath)
                 .font(.caption.monospaced())
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
@@ -1242,7 +1242,7 @@ private struct SandboxImageViewer: View {
             Button("完成") { dismiss() }
         }
         ToolbarItem(placement: .principal) {
-            Text((guestPath as NSString).lastPathComponent)
+            Text((filePath as NSString).lastPathComponent)
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .lineLimit(1)

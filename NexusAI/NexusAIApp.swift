@@ -11,12 +11,12 @@ final class NexusAppDelegate: NSObject, UIApplicationDelegate,
                               UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        ISHScheduler.registerBackgroundTasks()
+        NativeScheduler.registerBackgroundTasks()
         UNUserNotificationCenter.current().delegate = self
         return true
     }
 
-    /// Scheduled-task / shell-result notifications should show even when
+    /// Scheduled-task notifications should show even when
     /// the app is in the foreground (the user asked for the result).
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
@@ -37,9 +37,9 @@ final class NexusAppDelegate: NSObject, UIApplicationDelegate,
 struct NexusAIApp: App {
     @UIApplicationDelegateAdaptor(NexusAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
-    // v2 @Observable AppStore over the real sandbox bridge
-    // (no mock bridge anywhere).
-    @State private var store = AppStore(bridge: RealSandboxBridge())
+    // v2 @Observable AppStore over the direct native-tool
+    // bridge (no mock bridge anywhere).
+    @State private var store = AppStore(bridge: RealNativeToolBridge())
 
     var body: some Scene {
         WindowGroup {
@@ -49,8 +49,8 @@ struct NexusAIApp: App {
                 .task {
                     await store.bootstrap()
                 }
-                // nexusai:// URL scheme (Batch D): prompt / shell / share
-                // deep links land in ISHInbox; see ISHInbox.handle(url:).
+                // nexusai:// URL scheme (Batch D): prompt / share
+                // deep links land in NativeInbox; see NativeInbox.handle(url:).
                 .onOpenURL { url in
                     store.handleIncomingURL(url)
                 }
@@ -60,9 +60,9 @@ struct NexusAIApp: App {
             // Foreground: start scheduler (catch-up missed runs, arm
             // timer), consume any share-extension payloads, flush
             // queued prompts into the chat.
-            ISHScheduler.shared.start()
-            ISHInbox.shared.consumeSharePayloads()
-            ISHInbox.shared.flush()
+            NativeScheduler.shared.start()
+            NativeInbox.shared.consumeSharePayloads()
+            NativeInbox.shared.flush()
         }
     }
 }

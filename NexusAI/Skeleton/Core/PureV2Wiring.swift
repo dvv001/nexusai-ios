@@ -4,12 +4,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// Pure-v2 wiring layer (2026-12-18): the minimum glue the v2
-// source package lacked to run against the retained sandbox /
-// voice and the user's existing data — legacy store.json /
-// SQLite payload migration shapes, tool titles, the system
-// prompt + attachment note contract, env prefix, attachment
-// intake limits/errors, camera picker, inbox GC. No old engine
+// Pure-v2 wiring layer (2026-12-18; 4.0 native-tool update):
+// the minimum glue the v2 source package lacked to run
+// against the direct native tools / voice and the user's
+// existing data — legacy store.json / SQLite payload
+// migration shapes, tool titles, the system prompt +
+// attachment note contract, attachment intake limits/errors,
+// camera picker, inbox GC. No old engine
 // types are referenced; legacy shapes below exist only to decode
 // old data once and convert it into v2 models.
 
@@ -222,12 +223,13 @@ struct LegacyMessage: Decodable {
 struct LegacyAttachment: Decodable {
     var id: String = UUID().uuidString
     var name: String = "附件"
-    var guestPath: String = ""
+    var filePath: String = ""
     var sizeBytes: Int = 0
     var kind: String = "file"
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, guestPath, sizeBytes, kind
+        case id, name, sizeBytes, kind
+        case filePath = "guestPath"
     }
 
     init(from decoder: Decoder) throws {
@@ -235,7 +237,7 @@ struct LegacyAttachment: Decodable {
         id = try c.decodeIfPresent(String.self, forKey: .id)
             ?? UUID().uuidString
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "附件"
-        guestPath = try c.decodeIfPresent(String.self, forKey: .guestPath)
+        filePath = try c.decodeIfPresent(String.self, forKey: .filePath)
             ?? ""
         sizeBytes = min(max(0, try c.decodeIfPresent(
             Int.self, forKey: .sizeBytes) ?? 0), 2_000_000_000)
@@ -348,7 +350,7 @@ enum PureV2Migration {
             sessionID: sessionID, messageID: messageID,
             sha256: "", filename: legacy.name, mimeType: mime,
             byteSize: Int64(legacy.sizeBytes), relativePath: "",
-            guestPath: legacy.guestPath, kind: legacy.kind)
+            filePath: legacy.filePath, kind: legacy.kind)
     }
 
     static func memoryEntry(fromLine line: String) -> MemoryEntry {
@@ -367,7 +369,7 @@ enum PureV2Migration {
 enum ToolTitles {
     static func defaultTitle(for name: String) -> String {
         switch name {
-        case "shell_execute": return "执行命令"
+        case "native_execute": return "原生工具"
         case "file_read": return "读取文件"
         case "file_write": return "写入文件"
         case "browser_use": return "操作浏览器"
@@ -412,32 +414,6 @@ enum ToolTitles {
     }
 }
 
-// MARK: - Env vars
-
-enum EnvWiring {
-    static func validEnv(_ env: [String: String]) -> [String: String] {
-        env.filter { key, value in
-            key.count <= 128 && value.count <= 8192
-                && key.range(of: "^[A-Za-z_][A-Za-z0-9_]*$",
-                             options: .regularExpression) != nil
-        }
-    }
-
-    static func shellQuote(_ s: String) -> String {
-        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    /// `export K='v' ...; ` prefix for sandbox commands.
-    static func envPrefix(_ env: [String: String]) -> String {
-        let valid = validEnv(env)
-        guard !valid.isEmpty else { return "" }
-        let pairs = valid.keys.sorted().map {
-            "\($0)=\(shellQuote(valid[$0] ?? ""))"
-        }
-        return "export " + pairs.joined(separator: " ") + "; "
-    }
-}
-
 // MARK: - System prompt + attachment note
 
 enum AgentPrompt {
@@ -448,13 +424,13 @@ enum AgentPrompt {
         let dateStr = formatter.string(from: Date())
 
         var prompt = """
-        你是 Desire，运行在用户 iPhone 上的个人智能体，带一个 Alpine Linux 沙盒和原生系统能力。
+        你是 Desire，运行在用户 iPhone 上的个人智能体，带原生系统工具能力。
         今天是 \(dateStr)。用户在深圳（除非工具结果显示别处）。
 
         ## 工具
-        用 shell_execute 跑命令。原生命令：apple-weather（裸跑按定位查天气）、apple-calendar list（日程）、apple-reminders list（提醒）、apple-contacts、apple-speak "文字"（朗读）、apple-clipboard get/set、apple-location、apple-photos、apple-notes create --title 标题 --body 内容（新建备忘录，弹分享面板需用户点备忘录保存；读不了已有备忘录）、apple-mail send（发邮件，系统面板确认）、apple-message send（发短信，面板确认）、apple-call 号码（拨号确认）、apple-torch on/off（手电筒）、apple-battery（电量）、apple-brightness get/set（亮度）、apple-wifi（网络状态，读不到 SSID）、apple-files import/export（选文件进出沙盒）、apple-camera（拍照贴聊天）、apple-qr generate/scan（二维码）、apple-translate --to en 文字（离线翻译，语言包需已下载）、apple-shortcuts run --name 名字（启动快捷指令，拿不到结果）、apple-music、apple-vision ocr/classify <图片路径>、apple-maps、apple-alarm、apple-bluetooth、apple-listen、ffmpeg、minis-browser-use（浏览器）、apple-drive（网盘）、nexus-proxy。命令 --help 看用法。工作区 /var/nexus 持久化，/root/workspace 是同一目录。
+        用 native_execute 直接运行原生工具：tool 是工具名，arguments 是字符串数组。工具：apple-weather（arguments 为空按定位查天气，或 [城市名]）、apple-calendar [list]（日程）、apple-reminders [list]（提醒）、apple-contacts、apple-speak [文字]（朗读）、apple-clipboard [get]/[set,文字]、apple-location、apple-photos [latest]/[list]/[export,--id,id]、apple-notes [create,--title,标题,--body,内容]（新建备忘录，弹分享面板需用户点备忘录保存；读不了已有备忘录）、apple-mail [send]（发邮件，系统面板确认）、apple-message [send]（发短信，面板确认）、apple-call [号码]（拨号确认）、apple-torch [on]/[off]（手电筒）、apple-battery（电量）、apple-brightness [get]/[set,0-1]（亮度）、apple-wifi（网络状态，读不到 SSID）、apple-files [import]/[export,相对路径]（选文件进出 app 文件目录）、apple-camera（拍照贴聊天）、apple-qr [generate]/[scan]（二维码）、apple-translate [--to,en,文字]（离线翻译，语言包需已下载）、apple-shortcuts [run,--name,名字]（启动快捷指令，拿不到结果）、apple-music、apple-vision [ocr,图片相对路径]/[classify,图片相对路径]、apple-maps、apple-alarm、apple-bluetooth、apple-listen、apple-health、apple-home、apple-nfc。arguments 传 ["--help"] 看用法。文件用相对路径，如 inbox/photo.jpg。
         每个工具调用必须带 tool_title：5-10 个字、中文、给用户看，如「获取当前天气」。
-        用户通过「+」添加的附件存在沙盒 /var/nexus/inbox/，消息末尾会列出路径；按路径用工具读取，不要让用户重新发。
+        用户通过「+」添加的附件存在 app 文件目录 inbox/，消息末尾会列出相对路径；按路径用工具读取，不要让用户重新发。
 
         ## 执行纪律
         - 需要数据就立刻调工具，不要描述意图，不要说「我来帮你查」然后停下。
@@ -466,17 +442,17 @@ enum AgentPrompt {
         - 信息不足必须用户决定时用 ask_user。
 
         ## 图片（硬规则）
-        - 附件图片若已随消息发送，你能直接看，不要再跑 OCR。图片只随本轮第一条请求发送，之后会从请求中剥离；剥离后不要声称现在还能直接看到图，需要细节时按沙盒路径读取或 OCR 一次。
+        - 附件图片若已随消息发送，你能直接看，不要再跑 OCR。图片只随本轮第一条请求发送，之后会从请求中剥离；剥离后不要声称现在还能直接看到图，需要细节时按文件路径读取或 OCR 一次。
         - 标注「未内联」的图片（超过 8MB 内联上限）没有随消息发送，你看不到它：对每张这样的图最多跑一次全图 apple-vision ocr 加一次 apple-vision classify，然后立刻根据结果回答。
         - 历史消息里的附件图片不会随新一轮请求重发，消息里会标注路径；不要因为看到历史附件标注就重新 OCR，只有用户本轮问到那张图时才按路径处理。
         - 严禁反复裁剪、分段、换区域/参数重试 OCR——裁剪识别不会变清楚，只会烧步数和 token。
         - OCR/classify 结果不足以确定答案时，如实说看不清、给出基于已有文字的推测并标注不确定，建议用户换视觉模型或补一张更清晰的图；不要继续调工具硬猜。
 
         ## 展示图片（硬规则）
-        - 工具结果里出现的沙盒图片（浏览器截图 /var/nexus/browser/*.png、生成的图表/照片等）会自动在聊天中显示预览，用户能直接看到、点开全屏、分享、存相册。你只需报出路径并说明图里是什么。
+        - 工具结果里出现的 app 图片（浏览器截图 browser/*.png、照片导出等）会自动在聊天中显示预览，用户能直接看到、点开全屏、分享、存相册。你只需报出路径并说明图里是什么。
         - 严禁声称「已打开/已展示/就是刚才那张」而实际没有图片预览出现；严禁拿打开网页冒充展示截图（browser_use show 打开的是网页，不是截图图片）。
-        - 用户要看某张已有图片时，用 file_read 读它的沙盒路径即可触发预览，不要重新截图、不要打开浏览器。
-        - 用户要看相册照片时，用 shell_execute 跑 apple-photos：最新一张跑 apple-photos latest；指定某张先 apple-photos list 拿 id 再 apple-photos export --id <id>。导出到 /var/nexus 的照片会自动贴进聊天显示。不要只 list 就口头描述照片，必须 export/latest 把图贴出来。
+        - 用户要看某张已有图片时，用 file_read 读它的文件路径即可触发预览，不要重新截图、不要打开浏览器。
+        - 用户要看相册照片时，用 native_execute 跑 apple-photos：最新一张 arguments ["latest"]；指定某张先 ["list"] 拿 id 再 ["export","--id",id]。导出的照片会自动贴进聊天显示。不要只 list 就口头描述照片，必须 export/latest 把图贴出来。
 
         ## 登录网站（硬规则）
         - 绝不索要用户的密码、验证码、手机号，也不要让用户把这些发到聊天里。
@@ -490,7 +466,7 @@ enum AgentPrompt {
         }
         let skills = skillNames()
         if !skills.isEmpty {
-            prompt += "\n\n## 技能\n沙盒 /var/nexus/skills/ 下有技能文件："
+            prompt += "\n\n## 技能\napp 文件目录 skills/ 下有技能文件："
                 + skills.joined(separator: "、")
                 + "。任务相关时先用 file_read 读对应 .md 再照做。"
         }
@@ -502,7 +478,7 @@ enum AgentPrompt {
     }
 
     private static func skillNames() -> [String] {
-        let dir = ISHOffload.workspaceHostURL
+        let dir = NativeToolSupport.filesHostURL
             .appendingPathComponent("skills", isDirectory: true)
         let names = (try? FileManager.default
             .contentsOfDirectory(atPath: dir.path)) ?? []
@@ -535,20 +511,20 @@ enum AgentPrompt {
                 } else if let inlinedImageFlags,
                           index < inlinedImageFlags.count,
                           inlinedImageFlags[index] {
-                    how = "图片已随消息发送，可直接看；沙盒里也有原文件"
+                    how = "图片已随消息发送，可直接看；app 文件目录里也有原文件"
                 } else {
                     how = "未内联：超过 8MB 内联上限，未随消息发送，你看不到这张图。最多跑一次全图 apple-vision ocr 加一次 apple-vision classify 就直接回答；严禁裁剪/分段/换参数反复 OCR。结果不足就如实说看不清、标注不确定"
                 }
             case "video":
-                how = "视频文件；需要时用 ffmpeg 抽帧/转码/提取音频"
+                how = "视频文件（本机无转码工具，只能按文件引用）"
             default:
-                how = "用 file_read 或 shell 读取"
+                how = "用 file_read 读取"
             }
-            let path = item.guestPath.isEmpty ? item.filename
-                : item.guestPath
+            let path = item.filePath.isEmpty ? item.filename
+                : item.filePath
             return "- \(path)（\(formatSize(Int(clamping: item.byteSize)))）\(how)"
         }
-        return "\n\n[附件已存入沙盒]\n" + lines.joined(separator: "\n")
+        return "\n\n[附件已存入 app 文件目录]\n" + lines.joined(separator: "\n")
     }
 
     private static func formatSize(_ bytes: Int) -> String {
@@ -620,21 +596,30 @@ enum AttachmentKind {
 // MARK: - Inbox GC
 
 /// Delete inbox files for `records` that no session message
-/// still references. Only /var/nexus/inbox/ paths are touched,
-/// and symlink escapes are never followed.
+/// still references. Only inbox/ paths (plus legacy pre-4.0
+/// absolute forms) are touched, and symlink escapes are never
+/// followed.
 func removeUnreferencedInboxFiles(
     _ records: [AttachmentRecord],
-    keepingGuestPaths: Set<String>
+    keepingFilePaths: Set<String>
 ) {
-    let inboxHost = ISHOffload.workspaceHostURL
+    let inboxHost = NativeToolSupport.filesHostURL
         .appendingPathComponent("inbox", isDirectory: true).path
     let inboxResolved = URL(fileURLWithPath: inboxHost)
         .standardizedFileURL.resolvingSymlinksInPath().path
     for record in records {
-        let guestPath = record.guestPath
-        guard guestPath.hasPrefix("/var/nexus/inbox/"),
-              !keepingGuestPaths.contains(guestPath) else { continue }
-        let name = String(guestPath.dropFirst("/var/nexus/inbox/".count))
+        let filePath = record.filePath
+        let name: String
+        if filePath.hasPrefix("inbox/") {
+            name = String(filePath.dropFirst("inbox/".count))
+        } else if filePath.hasPrefix("/var/nexus/inbox/") {
+            name = String(filePath.dropFirst("/var/nexus/inbox/".count))
+        } else {
+            continue
+        }
+        guard !keepingFilePaths.contains(filePath),
+              !keepingFilePaths.contains("inbox/" + name)
+        else { continue }
         guard !name.isEmpty, !name.contains("/") else { continue }
         let url = URL(fileURLWithPath: inboxHost)
             .appendingPathComponent(name)

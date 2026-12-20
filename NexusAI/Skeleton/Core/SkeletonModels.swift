@@ -5,7 +5,7 @@ import SwiftUI
 // approval, to avoid the duplicate-filename clash in the repo).
 // Pure-v2 wiring fields are marked as such: they carry what the
 // v2 shapes alone could not (tool-call pairing, thought
-// signature, sandbox guest path, quote/reaction) so migrated
+// signature, app file path, quote/reaction) so migrated
 // sessions lose nothing. Decoding is tolerant throughout:
 // missing fields fall back to defaults.
 
@@ -53,9 +53,9 @@ struct AttachmentRecord: Identifiable, Codable, Hashable, Sendable {
     var width: Int?
     var height: Int?
     var createdAt: Date = .now
-    /// Wiring: path inside the sandbox (e.g.
-    /// /var/nexus/inbox/photo.jpg) so tools can read the file.
-    var guestPath: String = ""
+    /// Wiring: app-relative file path (e.g. inbox/photo.jpg)
+    /// so tools can read the file. Legacy JSON key kept.
+    var filePath: String = ""
     /// Wiring: "image" | "video" | "file".
     var kind: String = "file"
 
@@ -70,7 +70,10 @@ struct AttachmentRecord: Identifiable, Codable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, sessionID, messageID, sha256, filename, mimeType,
              byteSize, relativePath, thumbnailRelativePath, width,
-             height, createdAt, guestPath, kind
+             height, createdAt, kind
+        // Legacy storage key (pre-4.0 name); value is now an
+        // app-relative file path.
+        case filePath = "guestPath"
     }
 
     init(id: UUID = UUID(), sessionID: UUID? = nil,
@@ -78,7 +81,7 @@ struct AttachmentRecord: Identifiable, Codable, Hashable, Sendable {
          mimeType: String, byteSize: Int64, relativePath: String,
          thumbnailRelativePath: String? = nil, width: Int? = nil,
          height: Int? = nil, createdAt: Date = .now,
-         guestPath: String = "", kind: String = "file") {
+         filePath: String = "", kind: String = "file") {
         self.id = id
         self.sessionID = sessionID
         self.messageID = messageID
@@ -91,7 +94,7 @@ struct AttachmentRecord: Identifiable, Codable, Hashable, Sendable {
         self.width = width
         self.height = height
         self.createdAt = createdAt
-        self.guestPath = guestPath
+        self.filePath = filePath
         self.kind = kind
     }
 
@@ -114,7 +117,7 @@ struct AttachmentRecord: Identifiable, Codable, Hashable, Sendable {
         height = try c.decodeIfPresent(Int.self, forKey: .height)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
             ?? .now
-        guestPath = try c.decodeIfPresent(String.self, forKey: .guestPath)
+        filePath = try c.decodeIfPresent(String.self, forKey: .filePath)
             ?? ""
         kind = try c.decodeIfPresent(String.self, forKey: .kind)
             ?? (mimeType.hasPrefix("image/") ? "image"
@@ -472,12 +475,13 @@ struct AgentToolInfo: Identifiable, Hashable, Sendable {
     let summary: String
     let symbolName: String
 
-    /// The real advertised tool set (8), wired to the sandbox.
+    /// The real advertised tool set (8), direct native tools.
     static let builtIn: [AgentToolInfo] = [
-        .init(id: "shell_execute", displayName: "shell_execute",
-              summary: "在 Alpine Linux 沙盒执行命令", symbolName: "terminal"),
+        .init(id: "native_execute", displayName: "native_execute",
+              summary: "直接运行原生工具（天气/位置/日历等）",
+              symbolName: "bolt"),
         .init(id: "file_read", displayName: "file_read",
-              summary: "读取沙盒或共享工作区文件", symbolName: "doc.text"),
+              summary: "读取 app 文件目录文件", symbolName: "doc.text"),
         .init(id: "file_write", displayName: "file_write",
               summary: "写入文本或代码文件",
               symbolName: "square.and.pencil"),
@@ -589,16 +593,6 @@ struct PersistedState: Codable, Sendable {
     var usage: UsageStats = UsageStats()
     var logs: [LogEntry] = []
     var useMockWhenNoKey: Bool = false
-}
-
-struct BridgeShellResult: Sendable {
-    let stdout: String
-    let stderr: String
-    let exitCode: Int32
-    let elapsedMs: Int
-    var timedOut: Bool = false
-    var cancelled: Bool = false
-    var truncated: Bool = false
 }
 
 /// Wiring: one staged attachment waiting in the composer.
