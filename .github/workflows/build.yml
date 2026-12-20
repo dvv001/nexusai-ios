@@ -1,6 +1,6 @@
 # build.yml — Build the Desire IPA (4.0, native tools direct).
-# Stage the pinned llama.cpp xcframework, generate the Xcode
-# project, build the unsigned Release IPA, package it.
+# Stage the pinned llama.cpp xcframework, generate the XcodeGen
+# project, build the unsigned Release IPA, package it as an artifact.
 #
 # Placement: dvv001/nexusai-ios/.github/workflows/build.yml
 # NOTE: workflow files are only editable via the repo owner's
@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           LLAMA_TAG=b13489
-          LLAMA_SHA256=2490ce1bce04a1aa7ba1b7f26bfa6d7ad6c1a1d2d0c6b3a2f9e8d7c6b5a4f3e2
+          LLAMA_SHA256=2490ce1bce04a1aa72d8ed9987741fd4cf879728c2dfeb43ef5f8318f48a468f
           curl -fsSL -o /tmp/llama-xcframework.zip \
             "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-xcframework.zip"
           echo "${LLAMA_SHA256}  /tmp/llama-xcframework.zip" | shasum -a 256 -c -
@@ -62,8 +62,8 @@ jobs:
           ls -lh NexusAI.ipa
           # Stage 5 (NexFunc-1B): prove the llama symbols are in the binary.
           # (grep without -q: -q + pipefail can SIGPIPE nm and fail the step.)
-          unzip -l NexusAI.ipa | grep -E 'NexusAI.app/(NexusAI|Info.plist|PrivacyInfo.xcprivacy)'
+          nm Payload/NexusAI.app/NexusAI | grep -E 'llama_model_load|llama_init|llama_decode' | head
+          otool -L Payload/NexusAI.app/NexusAI | grep -i llama || true
           unzip -l NexusAI.ipa | grep -E 'NexusAI.app/(NexusAI|Info.plist)'
-          unzip -l NexusAI.ipa | grep -E 'NexusAI.app/NexusAI$'
       - uses: actions/upload-artifact@v4
         with: { name: NexusAI-ipa, path: NexusAI.ipa }
