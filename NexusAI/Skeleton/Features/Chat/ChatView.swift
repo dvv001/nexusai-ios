@@ -21,6 +21,8 @@ struct ChatView: View {
     @State private var showCamera = false
     @StateObject private var voiceSession = VoiceLiveSession()
     @State private var voiceOn = false
+    @State private var activeProviderHasKey = true
+    @State private var voiceNotice: String?
     @StateObject private var selection = InlineSelectionController()
     @State private var selectingMessageId: UUID?
 
@@ -108,6 +110,7 @@ struct ChatView: View {
                 .padding(.vertical, 12)
             }
             .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 0) {
                     if voiceOn {
@@ -123,9 +126,7 @@ struct ChatView: View {
             }
             .onChange(of: session?.messages.last?.content) { _, _ in
                 if let lastID = session?.messages.last?.id {
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
+                    proxy.scrollTo(lastID, anchor: .bottom)
                 }
             }
             .onChange(of: session?.messages.count) { _, _ in
@@ -186,12 +187,24 @@ struct ChatView: View {
             }
             .ignoresSafeArea()
         }
+        .alert("语音未启用", isPresented: Binding(get:{voiceNotice != nil}, set:{if !$0 {voiceNotice=nil}})) {
+            Button("好", role: .cancel) { voiceNotice = nil }
+        } message: { Text(voiceNotice ?? "") }
         .alert("附件未添加", isPresented: attachErrorBinding) {
             Button("好", role: .cancel) { attachError = nil }
         } message: {
             Text(attachError ?? "")
         }
-        .onAppear { configureVoice() }
+        .onAppear { configureVoice(); refreshKeyState() }
+        .onChange(of: store.activeProviderID) { _, _ in
+            refreshKeyState()
+            // Provider exclusivity: only selected model runs.
+            if store.activeProvider.apiProtocol == .localNexFunc {
+                if voiceOn { voiceSession.stop(); voiceOn = false }
+            } else {
+                Task { await NexFuncEngine.shared.unload() }
+            }
+        }
         .onDisappear {
             if voiceOn {
                 voiceSession.stop()
@@ -199,6 +212,11 @@ struct ChatView: View {
             }
             exitSelection()
         }
+    }
+
+    private func refreshKeyState() {
+        activeProviderHasKey = !KeychainStore
+            .loadAPIKey(for: store.activeProvider.id).isEmpty
     }
 
     private var attachErrorBinding: Binding<Bool> {
@@ -236,7 +254,7 @@ struct ChatView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if store.activeProvider.apiProtocol != .localNexFunc,
-                   KeychainStore.loadAPIKey(for: store.activeProvider.id).isEmpty {
+                   !activeProviderHasKey {
                     Text("未填 API Key")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.orange)
@@ -308,7 +326,10 @@ struct ChatView: View {
                     if voiceOn {
                         voiceSession.stop()
                         voiceOn = false
+                    } else if store.activeProvider.apiProtocol == .localNexFunc {
+                        voiceNotice = "当前选的是 NexFunc-1B 本地模型，Gemini Live 语音已停用。切换到云端 Gemini 供应商后才能用实时语音。"
                     } else {
+                        composerFocused = false
                         configureVoice()
                         voiceOn = true
                         voiceSession.start()

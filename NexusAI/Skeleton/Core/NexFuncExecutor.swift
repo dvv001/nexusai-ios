@@ -191,7 +191,23 @@ enum NexFuncLoop {
             + "上网查资料，你想试哪样？"
     }
 
+    /// Conversational follow-ups (jokes, "tell me", "go on")
+    /// must answer directly, never web-search.
+    static func isChattyFollowUp(_ text: String) -> Bool {
+        let t = text.lowercased()
+        let chatty = ["笑话", "讲个", "说给我听", "讲给我听",
+                      "你说", "继续说", "然后呢", "joke",
+                      "tell me", "go on"]
+        let searching = ["查", "搜", "search", "哪年", "什么时候",
+                         "新闻", "天气"]
+        return chatty.contains { t.contains($0) }
+            && !searching.contains { t.contains($0) }
+    }
+
     static func run(userText: String) async -> String {
+        if isChattyFollowUp(userText) {
+            return await chatReply(userText: userText)
+        }
         let prompt = functionList(for: userText)
             + "\n\nDefault city: Shenzhen (深圳). "
             + "If the task does not name a city, use Shenzhen."
@@ -277,11 +293,14 @@ enum NexFuncLoop {
             if rows.isEmpty { return "没有搜到结果。" }
             var lines = ["搜到这些："]
             for (index, row) in rows.enumerated() {
+                let domain = URL(string: row["url"] as? String ?? "")?
+                    .host ?? ""
+                let snippet = row["snippet"] as? String ?? ""
                 lines.append(
                     "\(index + 1). "
-                    + "\(row["title"] as? String ?? "")\n"
-                    + "\(row["snippet"] as? String ?? "")\n"
-                    + "\(row["url"] as? String ?? "")")
+                    + "\(row["title"] as? String ?? "")"
+                    + (domain.isEmpty ? "" : "（\(domain)）")
+                    + (snippet.isEmpty ? "" : "\n\(snippet)"))
             }
             return lines.joined(separator: "\n\n")
         case "web_fetch":
